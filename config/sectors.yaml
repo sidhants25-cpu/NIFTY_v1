@@ -1,0 +1,4 @@
+# Constituent groups the breadth analyst compares with the rest of the index
+# (BR.BANKS vs BR.REST). Symbols must match NIFTY_FF.xlsx / the Upstox instrument master.
+# Update after an index rebalance.
+banks: [HDFCBANK, ICICIBANK, SBIN, KOTAKBANK, AXISBANK]

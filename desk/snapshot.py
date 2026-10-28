@@ -7,7 +7,7 @@ Pure function of already-fetched data. Produces:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time
 from typing import Any
 
@@ -38,6 +38,8 @@ class Inputs:
     stocks: pd.DataFrame           # symbol, ltp, prev_close, vwap, weight
     weights_source: str            # e.g. "LIVE_FREE_FLOAT"
     events: list[dict]             # [{"name":..., "time": "HH:MM"}] for today
+    groups: dict[str, list[str]] = field(default_factory=dict)   # e.g. {"BANKS": [...]} (config/sectors.yaml)
+    health: dict | None = None     # DATA section: input ages and section status (desk.marketdata.data_health)
 
 
 @dataclass
@@ -95,6 +97,9 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     fut_vwap = float(ind.session_vwap(fut_today).iloc[-1])
     vwap = fut_vwap - (fut - spot)            # futures VWAP shifted by the live basis
     or_high, or_low = ind.opening_range(spot_today, minutes=15)
+    # Before the first 15 minutes are over the range is still forming (opening reviews from 09:16).
+    session_start = pd.Timestamp(spot_today["ts"].iloc[0]).tz_localize(None)
+    or_complete = pd.Timestamp(now) - session_start >= pd.Timedelta(minutes=15)
 
     prev = x.spot_daily.iloc[-1]
     cpr = ind.cpr(float(prev["high"]), float(prev["low"]), float(prev["close"]))
@@ -143,6 +148,12 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     prev_index_close = float(prev["close"])
     b = br.breadth(x.stocks, prev_index_close)
     contrib = br.contributions(x.stocks, prev_index_close).head(5)
+    groups = {}
+    for name, members in x.groups.items():
+        inside = br.group_breadth(x.stocks, prev_index_close, set(members))
+        rest = br.group_breadth(x.stocks, prev_index_close, set(x.stocks["symbol"]) - set(members))
+        if inside and rest:
+            groups[name.upper()], groups["REST"] = inside, rest
 
     # --- calendar -------------------------------------------------------------------
     is_expiry_day = x.expiry.date() == now.date()
@@ -164,6 +175,7 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
             "SPOT": spot, "FUT": fut, "VWAP": vwap, "EMA9_5M": ema9, "EMA21_5M": ema21, "EMA50_5M": ema50,
             "ADX_15M": adx15, "OR_HIGH": or_high, "OR_LOW": or_low,
             "OR_BREAK": "ABOVE" if spot > or_high else "BELOW" if spot < or_low else "INSIDE",
+            "OR_COMPLETE": or_complete,
             "PREV_HIGH": float(prev["high"]), "PREV_LOW": float(prev["low"]), "PREV_CLOSE": prev_index_close,
             "CPR_PIVOT": cpr["pivot"], "CPR_BC": cpr["bc"], "CPR_TC": cpr["tc"],
             "FUT_PRICE_CHG_PCT": price_chg, "FUT_OI_CHG_PCT": oi_chg, "FUT_BUILDUP": buildup,
@@ -184,7 +196,7 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
         "BR": {**{k.upper(): v for k, v in b.items()}, "WEIGHTS_SOURCE": x.weights_source,
                "WEIGHTS": dict(zip(x.stocks["symbol"], x.stocks["weight"])),
                "CONTRIBUTIONS": {r.symbol: {"chg_pct": r.chg_pct, "contribution_pts": r.contribution_pts}
-                                 for r in contrib.itertuples()}},
+                                 for r in contrib.itertuples()}, **groups},
         "BR_SUMMARY": {"PCT_ADVANCING": b["pct_advancing"], "PCT_ABOVE_VWAP": b["pct_above_vwap"],
                        "WEIGHTED_CONTRIBUTION_PTS": b["weighted_contribution_pts"]},
         "EV": {"TIME": now.strftime("%H:%M"), "IS_EXPIRY_DAY": is_expiry_day,
@@ -196,6 +208,8 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
         # Upstox's own numbers, journaled for comparison only; no agent or rule reads them.
         "VENDOR": {"ATM_IV": atm_iv_vendor},
     }
+    if x.health is not None:
+        market["DATA"] = x.health
     return Built(snap, regime, market, spot, atm_iv_pct / 100, forecast_vol, t_years,
                  em["expected_move"], step, is_expiry_day, ch, forward, rate)
 

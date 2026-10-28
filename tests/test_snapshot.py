@@ -78,3 +78,24 @@ def test_weighted_breadth_reaches_classifier_and_packet(inputs):
     assert built.market['BR_SUMMARY']['PCT_ADVANCING'] == pytest.approx(30)
     assert built.snapshot.pct_advancing == pytest.approx(30)
     assert built.regime.evidence['trend_votes']['BR.PCT_ADVANCING'] == -1
+
+
+def test_group_breadth_and_data_section(inputs):
+    inputs.groups = {"BANKS": ["A", "B"]}
+    inputs.health = {"STATUS": {"PX": "OK", "OC": "STALE", "VOL": "OK", "BR": "OK"}}
+    m = build(inputs, load_regime_config()).market
+    banks, rest = m["BR"]["BANKS"], m["BR"]["REST"]
+    assert banks["WEIGHT_PCT"] + rest["WEIGHT_PCT"] == pytest.approx(100)
+    assert banks["PCT_ADVANCING"] == 100 and rest["PCT_ADVANCING"] == pytest.approx(6 / 14 * 100)
+    assert banks["CONTRIBUTION_PTS"] + rest["CONTRIBUTION_PTS"] == pytest.approx(m["BR"]["WEIGHTED_CONTRIBUTION_PTS"])
+    assert m["DATA"]["STATUS"]["OC"] == "STALE"
+
+
+def test_opening_range_flagged_until_fifteen_minutes(inputs):
+    assert build(inputs, load_regime_config()).market["PX"]["OR_COMPLETE"] is True
+    early = datetime(2026, 10, 28, 9, 25)
+    inputs.now = early
+    for name in ("spot_5m", "fut_5m"):
+        df = getattr(inputs, name)
+        setattr(inputs, name, df[pd.to_datetime(df["ts"]) <= early])
+    assert build(inputs, load_regime_config()).market["PX"]["OR_COMPLETE"] is False
