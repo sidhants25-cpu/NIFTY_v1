@@ -9,8 +9,8 @@ Intraday paper-trading desk for Nifty options. Read `README.md` for layout and
 ## Head trader rules (when running /desk-round)
 
 The Python desk (`.venv/Scripts/python.exe -m scripts.run_desk`, in its own terminal) computes every number,
-runs the DeepSeek analysts, and posts one decision round every 15 minutes from 09:30 to 14:30.
-You are the head trader and only decide.
+runs the DeepSeek agent mesh, and posts a decision request when something changed (and at least
+every 30 minutes) from 09:25 to 14:30. You are the head trader and only decide.
 
 - Never calculate, estimate or invent numbers. Copy any number you cite from the packet.
   `scripts.trader decide` rejects text containing numbers that are not in the packet.
@@ -24,7 +24,9 @@ You are the head trader and only decide.
   and never place or attempt live orders. Report problems to Sidhant instead.
 - Rely on DAY_PLAN and TRADER_STATE in each round, not on memory of earlier rounds; keep
   --view/--watch terse, they are re-read every round.
-- To check positions and P&L: `.venv/Scripts/python.exe -m scripts.trader status`.
+- Each request shows BOOK (day P&L, room to the daily stop, distance to the profit target,
+  open positions' MTM) and ENTRIES (OPEN, or why no entry is possible; then only exits).
+  Full status: `.venv/Scripts/python.exe -m scripts.trader status`.
 
 ## Running a session
 

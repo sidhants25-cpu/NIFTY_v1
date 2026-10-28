@@ -69,6 +69,54 @@ def overlay_live(chain: pd.DataFrame, state: MarketState, oi_max_age_s: float = 
     return chain
 
 
+class QuoteBook:
+    """Bid/ask for marking and exits. While the feed is live, its quotes; when it is down,
+    REST quotes for the open legs (`refresh`, from a worker thread) while they are fresh;
+    otherwise the last quote the feed gave, so a dead feed never reads as a zero price."""
+
+    def __init__(self, state: MarketState, feed_live: Callable[[], bool], rest_max_age_s: float = 30.0,
+                 clock: Callable[[], float] = time.time):
+        self.state, self.feed_live, self.rest_max_age_s, self._clock = state, feed_live, rest_max_age_s, clock
+        self._rest: dict[str, tuple[float, float, float]] = {}      # key -> (bid, ask, fetched at)
+        self._lock = threading.Lock()
+
+    def _feed(self, key: str) -> tuple[float, float]:
+        t = self.state.get(key) or {}
+        return float(t.get("bid") or 0.0), float(t.get("ask") or 0.0)
+
+    def __call__(self, key: str) -> tuple[float, float]:
+        if not self.feed_live():
+            with self._lock:
+                r = self._rest.get(key)
+            if r and r[0] > 0 and r[1] > 0 and self._clock() - r[2] <= self.rest_max_age_s:
+                return r[0], r[1]
+        return self._feed(key)
+
+    def source(self) -> str:
+        """FEED, REST (feed down, REST quotes fresh for every key fetched) or STALE."""
+        if self.feed_live():
+            return "FEED"
+        with self._lock:
+            fresh = self._rest and all(self._clock() - r[2] <= self.rest_max_age_s for r in self._rest.values())
+        return "REST" if fresh else "STALE"
+
+    def refresh(self, fetch: Callable[[list[str]], dict], keys: list[str]) -> int:
+        """Fetch REST quotes for `keys` (blocking). Returns how many came back two-sided."""
+        if not keys:
+            with self._lock:
+                self._rest.clear()
+            return 0
+        got = fetch(sorted(keys))
+        now, n = self._clock(), 0
+        with self._lock:
+            self._rest = {k: v for k, v in self._rest.items() if k in keys}
+            for k, q in got.items():
+                if q.get("bid") and q.get("ask"):
+                    self._rest[k] = (float(q["bid"]), float(q["ask"]), now)
+                    n += 1
+        return n
+
+
 def naive_ist(ts: pd.Series) -> pd.Series:
     """Timestamps as naive IST (REST candles carry +05:30; the feed's bars are naive IST)."""
     ts = pd.to_datetime(ts)

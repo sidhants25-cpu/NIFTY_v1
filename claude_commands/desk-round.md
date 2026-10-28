@@ -7,8 +7,9 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
 
 1. Run `.venv/Scripts/python.exe -m scripts.trader pending`.
    - If it prints "No open decision round", reply with one line ("No open round.") and stop.
-2. Read the regime, the analyst views (ABSTAIN means that analyst failed validation), the
-   CANDIDATES table, DAY_PLAN (this morning's plan; each scenario's `st` is evaluated by Python
+2. Read TRIGGER, ENTRIES (OPEN, or why no entry is possible: then only an exit or NO_TRADE),
+   BOOK (day P&L against the daily stop and the profit target, open positions' MTM), the desk
+   (each specialist's stance, the lead's brief, the devil), the CANDIDATES table, DAY_PLAN (this morning's plan; each scenario's `st` is evaluated by Python
    this round: ACTIVE / ARMED / OFF) and TRADER_STATE (your own working view, recent round notes,
    and the thesis/invalidation of each open position). Rely on these, not on your memory of
    earlier rounds. Open the full packet file only if you need a field that is not shown.
@@ -24,7 +25,7 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
    If it prints REJECTED, fix what it names and submit again before the deadline.
 5. Reply with a two-line summary: the decision, and the one-sentence thesis.
 
-Mesh desk (the request starts with TRIGGER, SINCE YOU LOOKED and DESK instead of ANALYSTS):
+About the request:
 - Read TRIGGER first: it says why you were asked (OPENING, FIRST, a scenario or regime change,
   ESCALATE, POSITION <id>: an invalidation holds, HEARTBEAT, CHALLENGE). COVERAGE below 3 means
   an ENTER will be refused.

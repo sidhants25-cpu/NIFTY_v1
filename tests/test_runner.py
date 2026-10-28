@@ -1,12 +1,18 @@
 import json
+import tempfile
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
+from desk.agents.conductor import Conductor, MeshConfig, Trigger
+from desk.agents.mesh import Mesh
+from desk.board import Board
 from desk.config import load_settings
 from desk.regime import load_regime_config
 from desk.runner import Desk
 from desk.strategies import load_costs
+from desk.watches import Watches
 from tests.test_agents import ROLE_MARKERS, fake_analyst
 from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 
@@ -31,8 +37,8 @@ def lenient_analyst():
 ROLE_FIELDS = {"price": {"bias": "NEUTRAL"},
                "chain": {"bias": "NEUTRAL", "support_strike_ref": None, "resistance_strike_ref": None,
                          "positioning": "DISAGREE"},
-               "vol": {"vol_view": "NEUTRAL"}, "breadth": {"confirms_trend": "MIXED", "leaders": []},
-               "event": {"event_flags": [], "recommend_size": "HALF"}}
+               "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "HALF"},
+               "breadth": {"confirms_trend": "MIXED", "leaders": []}}
 
 
 def reading_analyst():
@@ -56,10 +62,23 @@ def make_desk(inp, trader, analyst=None):
     return desk, book
 
 
+def ask(desk, inp, streamable, kind="DECISION", lot_size=65):
+    """One head-trader request on the desk's own transports (a fresh board on the first call)."""
+    if not hasattr(desk, "conductor"):
+        d = Path(tempfile.mkdtemp())
+        b = Board(d / "desk.db", inp.now.date())
+        b.put("opening_opus", inp.now.isoformat())
+        desk.mesh = Mesh(b)
+        desk.conductor = Conductor(b, desk.mesh, Watches(d / "desk.db", inp.now.date()), desk.analyst, desk.trader,
+                                   desk.day, MeshConfig())
+    built = desk.prepare(inp)
+    return desk.request(desk.conductor, Trigger(kind, ["TEST"]), built, inp, lot_size, streamable)
+
+
 def test_cycle_enters_through_risk_gate_and_exits_at_close(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader())
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert out.agents.decision.action.value == "ENTER", out.agents.overridden
     assert out.gate.ok and out.entered is not None
     assert out.entered.lots >= 1 and desk.state.open[0].max_loss <= 10000
@@ -71,21 +90,21 @@ def test_cycle_enters_through_risk_gate_and_exits_at_close(inputs):
 def test_legs_off_feed_are_not_offered(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader())
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set())
+    out = ask(desk, inputs, set())
     assert all("leg not on live feed" in c.rejected for c in out.candidates)
     assert out.entered is None and out.agents.decision.action.value == "NO_TRADE"
 
 
 def test_no_trade_leaves_book_flat(inputs):
     desk, book = make_desk(inputs, picking_trader("NO_TRADE"))
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert out.entered is None and not desk.broker.open
 
 
 def test_kill_switch_flattens(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader())
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert out.entered
     desk.state.realized_today = -19950
     assert out.entered.cand.strategy == "S3"   # long debit spread in the UP regime
@@ -100,7 +119,7 @@ def test_restart_resumes_pnl_stop_and_open_positions(inputs, tmp_path):
     state = tmp_path / "state.json"
     desk, book = make_desk(inputs, picking_trader())
     desk.state_path = str(state)
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert out.entered and state.exists()
     desk.state.realized_today, desk.state.consecutive_losses = -228.0, 1   # an earlier losing trade
     desk._save(inputs.now)
@@ -154,7 +173,7 @@ def test_condor_exit_uses_local_delta_not_vendor():
 def test_missing_quote_does_not_fire_stops_or_kill_switch(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader())
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert out.entered
     desk.manage_exits(datetime(2026, 10, 28, 11, 5), spot=out.built.spot)
     good_mtm = out.entered.last_mtm
@@ -181,14 +200,14 @@ def test_extra_sections_reach_the_analysts(inputs):
     desk, book = make_desk(inputs, picking_trader("NO_TRADE"))
     desk.analyst = analyst
     desk.extra_sections = lambda built, x: {"HIST_OC": {"T": ["10:55"], "PCR_OI": [1.1]}}
-    desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    ask(desk, inputs, set(book))
     assert "HIST_OC" in seen["keys"]
 
 
 def test_enter_needs_three_fresh_specialist_reads(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader(), analyst=lenient_analyst())
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert out.agents.decision.action.value == "ENTER" and out.entered is None
     assert out.blocked.startswith("only 0 of 4 specialists") and not desk.broker.open
 
@@ -197,7 +216,7 @@ def test_enter_refused_when_the_premium_moved(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader())
     desk.quote = lambda k: (book[k][0] * 1.5, book[k][1] * 1.5)
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert out.entered is None and out.blocked.startswith("re-price: net premium")
 
 
@@ -212,5 +231,88 @@ def test_trend_exit_needs_two_consecutive_minutes(inputs):
     assert not desk._trend_invalidated(pos)            # one minute against it
     desk.observe_regime(Trend.DOWN)
     assert desk._trend_invalidated(pos)
-    desk.decision_cycle(inputs, lot_size=65, streamable=set())
-    assert len(desk.trends) == 2 and desk.trends[-1] == Trend.DOWN   # rounds do not overwrite the per-minute view
+    ask(desk, inputs, set())
+    assert len(desk.trends) == 2 and desk.trends[-1] == Trend.DOWN   # requests do not touch the per-minute view
+
+
+def recording(trader):
+    """Wraps a trader transport and keeps every packet it was shown."""
+    seen = []
+
+    def t(system, user, schema):
+        seen.append(json.loads(user.split("\n\nYour previous reply")[0]))
+        return trader(system, user, schema)
+    return t, seen
+
+
+def test_an_open_structure_is_not_offered_again(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader())
+    first = ask(desk, inputs, set(book))
+    assert first.entered
+    second = ask(desk, inputs, set(book))
+    held = first.entered.cand.candidate_id
+    assert any(c.candidate_id == held and "already open" in c.rejected for c in second.candidates)
+    assert [p.cand.candidate_id for p in desk.broker.open].count(held) == 1
+    assert [o.candidate_id for o in desk.state.open].count(held) == 1
+
+
+def test_half_size_rescales_the_trade_it_enters(inputs):
+    inputs.events = []
+
+    def half(system, user, schema):
+        out = json.loads(picking_trader()(system, user, schema))
+        return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
+
+    desk, book = make_desk(inputs, half)
+    desk.gate.trade_limit = 20000                           # room for a multi-lot candidate
+    out = ask(desk, inputs, set(book))
+    offered = next(c for c in out.candidates if c.candidate_id == out.entered.cand.candidate_id)
+    assert offered.lots == 3 and out.entered.lots == 1
+    one = out.entered.cand
+    assert one.lots == 1 and one.max_profit < offered.max_profit / 2 and one.max_loss < offered.max_loss / 2
+    # The S3 target (a share of max profit) is now reachable: it is computed for the 1 lot held.
+    assert one.max_profit / one.lots * out.entered.lots == pytest.approx(one.max_profit)
+    assert desk.state.open[0].max_loss == one.max_loss
+
+
+def test_half_of_one_lot_is_refused(inputs):
+    inputs.events = []
+
+    def half(system, user, schema):
+        out = json.loads(picking_trader()(system, user, schema))
+        return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
+
+    desk, book = make_desk(inputs, half)
+    out = ask(desk, inputs, set(book))
+    assert out.entered is None and out.blocked == "HALF of 1 lot rounds to zero lots"
+
+
+def test_no_candidates_when_no_entry_is_possible_but_the_book_is_shown(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+    desk, book = make_desk(inputs, trader)
+    desk.state.halted_reason = "daily loss limit hit"
+    out = ask(desk, inputs, set(book))
+    assert out.entries.startswith("desk halted") and out.candidates == [] and out.entered is None
+    packet = seen[-1]
+    assert packet["CANDIDATES"] == [] and packet["HEADER"]["ENTRIES"].startswith("desk halted")
+    assert packet["BOOK"]["HALTED"] == "daily loss limit hit" and packet["BOOK"]["DAILY_STOP"] == 20000
+    assert desk.done_for_the_day(inputs.now)
+
+
+def test_head_trader_sees_the_book(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+    desk, book = make_desk(inputs, trader)
+    out = ask(desk, inputs, set(book))
+    held = out.entered.cand.candidate_id
+    desk.state.realized_today = -1500.0
+    desk.manage_exits(datetime(2026, 10, 28, 11, 1), spot=out.built.spot)
+    ask(desk, inputs, set(book))
+    b = seen[-1]["BOOK"]
+    assert b["REALISED_TODAY"] == -1500.0 and b["OPEN"][held]["LOTS"] == out.entered.lots
+    assert b["DAY_PNL"] == pytest.approx(-1500.0 + b["UNREALISED"], abs=0.01)
+    assert b["ROOM_TO_STOP"] == pytest.approx(20000 + b["DAY_PNL"], abs=0.01)
+    assert b["TO_TARGET"] == 11500.0 and b["OPEN"][held]["WORST_CASE"] == desk.state.open[0].max_loss
+    assert seen[-1]["HEADER"]["ENTRIES"] == "OPEN"

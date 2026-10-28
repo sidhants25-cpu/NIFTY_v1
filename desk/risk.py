@@ -6,7 +6,7 @@ their worst case, the day's loss stays within the daily stop.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 from desk.strategies import Candidate
 
@@ -32,7 +32,9 @@ class RiskState:
     halted_reason: str | None = None
 
     def record_close(self, candidate_id: str, pnl: float) -> None:
-        self.open = [o for o in self.open if o.candidate_id != candidate_id]
+        i = next((i for i, o in enumerate(self.open) if o.candidate_id == candidate_id), None)
+        if i is not None:
+            del self.open[i]
         self.realized_today += pnl
         self.realized_week += pnl
         self.consecutive_losses = self.consecutive_losses + 1 if pnl < 0 else 0
@@ -89,6 +91,31 @@ class RiskGate:
 
     # --- entry check -------------------------------------------------------------
 
+    def cutoff(self, is_expiry_day: bool) -> time:
+        return self.no_entry_after_expiry if is_expiry_day else self.no_entry_after
+
+    def account_blocks(self, st: RiskState, now: datetime, is_expiry_day: bool,
+                       decide_within_s: float = 0.0) -> list[str]:
+        """Why no new structure can be opened now, whatever it is. `decide_within_s` is the time a
+        decision may still take: an entry offered now must be able to land inside the window."""
+        reasons: list[str] = []
+        if st.halted_reason:
+            reasons.append(f"desk halted: {st.halted_reason}")
+        if self.profit_target is not None and st.realized_today >= self.profit_target:
+            reasons.append(f"daily profit target reached ({st.realized_today:.0f} >= {self.profit_target:.0f})")
+        cutoff = self.cutoff(is_expiry_day)
+        latest = (now + timedelta(seconds=decide_within_s)).time()
+        if now.time() < self.no_entry_before or latest > cutoff:
+            reasons.append(f"outside entry window {self.no_entry_before:%H:%M}-{cutoff:%H:%M}")
+        if len(st.open) >= self.max_open:
+            reasons.append(f"{len(st.open)} structures open (max {self.max_open})")
+        return reasons
+
+    def done_for_the_day(self, st: RiskState, now: datetime, is_expiry_day: bool) -> bool:
+        """No entry is possible for the rest of today (halted, target reached or past the cutoff)."""
+        return bool(st.halted_reason) or (self.profit_target is not None and st.realized_today >= self.profit_target) \
+            or now.time() > self.cutoff(is_expiry_day)
+
     def check(
         self,
         cand: Candidate,
@@ -99,23 +126,13 @@ class RiskGate:
         margin_required: float,
         margin_in_use: float,
     ) -> Decision:
-        reasons: list[str] = []
-        if st.halted_reason:
-            reasons.append(f"desk halted: {st.halted_reason}")
+        reasons = self.account_blocks(st, now, is_expiry_day)
         if cand.rejected:
             reasons.append(f"candidate rejected by engine: {cand.rejected}")
-        if self.profit_target is not None and st.realized_today >= self.profit_target:
-            reasons.append(f"daily profit target reached ({st.realized_today:.0f} >= {self.profit_target:.0f})")
-
-        t = now.time()
-        cutoff = self.no_entry_after_expiry if is_expiry_day else self.no_entry_after
-        if t < self.no_entry_before or t > cutoff:
-            reasons.append(f"outside entry window {self.no_entry_before:%H:%M}-{cutoff:%H:%M}")
-
+        if any(o.candidate_id == cand.candidate_id for o in st.open):
+            reasons.append("this structure is already open")
         if not _is_defined_risk(cand):
             reasons.append("naked short option leg")
-        if len(st.open) >= self.max_open:
-            reasons.append(f"{len(st.open)} structures open (max {self.max_open})")
         if any(a > self.max_tick_age for a in leg_tick_ages_s):
             reasons.append("stale quotes on a leg")
 

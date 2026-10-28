@@ -5,9 +5,8 @@ from datetime import datetime
 import pytest
 
 import scripts.trader as trader
-from desk.agents.desk import run_cycle
 from desk.agents.handoff import InteractiveTraderTransport, pending_requests
-from tests.test_agents import CANDS, CID, ENTER, MARKET, NOW, fake_analyst
+from tests.test_agents import CID, ask_desk, fake_analyst
 
 
 def answer_when_posted(root, decide_args, timeout=5.0):
@@ -40,7 +39,7 @@ def test_round_trip_through_cli(root, capsys):
     t, rc = answer_when_posted(root, ["--action", "ENTER", "--candidate", CID, "--size", "FULL",
                                       "--thesis", "Puts defended at PUT_WALL_1 and IV rich.",
                                       "--invalidation", "Spot breaks PUT_WALL_1."])
-    r = run_cycle(MARKET, CANDS, fake_analyst(), transport, NOW)
+    r = ask_desk(root / "desk", fake_analyst(), transport)
     t.join()
     assert rc[-1] == 0 and r.decision.action.value == "ENTER" and r.decision.candidate_id == CID
     req = json.loads(next((root / "requests").glob("*.json")).read_text())
@@ -64,7 +63,7 @@ def test_cli_rejects_invented_numbers_then_accepts(root, capsys):
 
     t = threading.Thread(target=session)
     t.start()
-    r = run_cycle(MARKET, CANDS, fake_analyst(), transport, NOW)
+    r = ask_desk(root / "desk", fake_analyst(), transport)
     t.join()
     assert codes == [1, 0] and "REJECTED: numbers not present" in capsys.readouterr().out
     assert r.decision.action.value == "NO_TRADE" and r.overridden is None
@@ -72,14 +71,14 @@ def test_cli_rejects_invented_numbers_then_accepts(root, capsys):
 
 def test_missed_deadline_is_no_trade(root):
     transport = InteractiveTraderTransport(root, deadline_s=0.05, poll_s=0.01)
-    r = run_cycle(MARKET, CANDS, fake_analyst(), transport, NOW)
+    r = ask_desk(root / "desk", fake_analyst(), transport)
     assert r.decision.action.value == "NO_TRADE" and "no head-trader decision" in r.overridden
 
 
-def test_pending_shows_round(root, capsys):
+def test_pending_shows_request(root, capsys):
     transport = InteractiveTraderTransport(root, deadline_s=5, poll_s=0.02)
     t, rc = answer_when_posted(root, ["--action", "NO_TRADE", "--thesis", "Pass.", "--invalidation", "n/a"])
-    run_cycle(MARKET, CANDS, fake_analyst(), transport, NOW)
+    ask_desk(root / "desk", fake_analyst(), transport)
     t.join()
     assert trader.main(["pending"]) == 0
     assert "No open decision round" in capsys.readouterr().out  # answered rounds are not pending

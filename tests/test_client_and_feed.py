@@ -75,3 +75,47 @@ def test_open_position_legs_stay_subscribed_after_recentre(master, cfg):
     feed.subs, feed._centre = build_subscriptions(u, 25500, cfg, {held}), 25500
     feed._maybe_recentre(26500)                      # spot moves 20 strikes up
     assert feed._centre == 26500 and held in feed.subs.all_keys()
+
+
+def test_rest_quotes_parse_best_bid_and_ask():
+    import httpx
+
+    body = {"status": "success", "data": {"NSE_FO:NIFTY25500CE": {
+        "instrument_token": "NSE_FO|111", "last_price": 120.5, "oi": 900,
+        "depth": {"buy": [{"price": 120.0, "quantity": 75}, {"price": 119.95, "quantity": 75}],
+                  "sell": [{"price": 121.0, "quantity": 75}]}}}}
+    c = UpstoxClient("t")
+    c._http = httpx.Client(base_url="https://x", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
+    assert c.quotes(["NSE_FO|111"]) == {"NSE_FO|111": {"bid": 120.0, "ask": 121.0, "ltp": 120.5, "oi": 900}}
+
+
+def test_feed_retries_upstox_errors_but_not_a_refused_token(master, cfg):
+    import asyncio
+
+    from desk.upstox.client import UpstoxError
+    from desk.upstox.feed import MarketFeed
+
+    u = resolve_universe(master, cfg, today=TODAY)
+    cfg = {**cfg, "feed": {**cfg["feed"], "max_reconnect_backoff_s": 0}}
+    errors = [UpstoxError("GET -> 503", 503), UpstoxError("GET -> 500", 500), UpstoxError("GET -> 401", 401)]
+
+    class Client:
+        calls = 0
+
+        def feed_authorize_url(self):
+            Client.calls += 1
+            raise errors.pop(0)
+
+    async def run():
+        feed = MarketFeed(Client(), u, cfg, on_tick=lambda t: None)
+        orig = asyncio.sleep
+        asyncio.sleep = lambda s: orig(0)           # no real backoff in the test
+        try:
+            with pytest.raises(UpstoxError) as e:
+                await feed.run(25500)
+        finally:
+            asyncio.sleep = orig
+        return e.value
+
+    err = asyncio.run(run())
+    assert err.auth and Client.calls == 3            # two temporary failures retried, the 401 stops it

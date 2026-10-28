@@ -184,3 +184,61 @@ def test_fits_off_when_the_scenario_turns_off(tmp_path):
     day.update_scenarios(flat, at("09:31"))
     enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="FULL", thesis="t", invalidation="i")
     assert c.fits_off(enter) == "UP_TREND"
+
+
+def test_position_invalidation_reaches_the_head_trader_without_waiting_for_the_models(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, [], set(), at("09:25"))
+    enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="FULL", thesis="t", invalidation="i",
+                           inval=[{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}])
+    c.position_watches(enter, CID, MARKET, at("09:31"))
+    broken = json.loads(json.dumps(MARKET))
+    broken["PX"]["SPOT"] = 25390.0
+    n = len(d.calls)
+    for t in ("09:32", "09:33"):                       # observe only: the model calls are still busy
+        snaps.append(at(t), broken)
+        obs = c.observe(broken, at(t), {CID})
+    assert obs.fired and len(d.calls) == n             # no model was called
+    trig = c.position_trigger()
+    assert trig.position and trig.reasons[0].startswith(f"POSITION {CID}")
+    assert "price" in obs.woken                        # queued for the next work
+    res = c.work(broken, at("09:33"))
+    assert "price" in res.woken and d.called(n)[0] == "price"
+
+
+def test_quiet_desk_wakes_nobody(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, [], set(), at("09:25"))
+    n = len(d.calls)
+    snaps.append(at("14:45"), MARKET)
+    r = c.tick(MARKET, at("14:45"), set(), quiet=True)      # heartbeats are due, but nothing can trade
+    assert r.woken == {} and r.trigger is None and len(d.calls) == n
+
+
+def test_a_refresh_waits_for_the_running_review_instead_of_calling_twice(tmp_path):
+    import threading
+    import time
+    from datetime import timedelta
+
+    c, d, snaps, day = make(tmp_path)
+    snaps.append(at("10:00"), MARKET)
+    release, inside = threading.Event(), threading.Event()
+    slow = d.analyst
+
+    def analyst(system, user, schema):
+        inside.set()
+        release.wait(5)
+        return slow(system, user, schema)
+    c.analyst = analyst
+    t1 = threading.Thread(target=c._run, args=({"price": ["HEARTBEAT"]}, MARKET, at("10:00")))
+    t1.start()
+    inside.wait(5)
+    t2 = threading.Thread(target=c._run, args=({"price": ["REFRESH"]}, MARKET, at("10:00")),
+                          kwargs={"older_than": timedelta(minutes=10)})
+    t2.start()
+    time.sleep(0.1)
+    release.set()
+    t1.join(5), t2.join(5)
+    assert d.called().count("price") == 1              # the refresh found a fresh read and skipped it

@@ -62,3 +62,20 @@ def test_data_health_marks_stale_sections(monkeypatch):
 def test_stale_limits_overridable_from_settings():
     assert stale_limits({"feed": {"stale_after_s": {"spot": 3}}})["spot"] == 3
     assert stale_limits({"feed": {}})["option_oi"] == STALE_AFTER_S["option_oi"]
+
+
+def test_quote_book_falls_back_to_rest_while_the_feed_is_down():
+    from desk.marketdata import QuoteBook
+
+    state, live, clock = MarketState(), [True], [1000.0]
+    state.apply({"instrument_key": "L", "bid": 10.0, "ask": 11.0, "ltp": 10.5})
+    q = QuoteBook(state, lambda: live[0], rest_max_age_s=30, clock=lambda: clock[0])
+    assert q("L") == (10.0, 11.0) and q.source() == "FEED"
+    live[0] = False                                    # feed dies; its last quote is frozen
+    assert q("L") == (10.0, 11.0) and q.source() == "STALE"
+    assert q.refresh(lambda keys: {"L": {"bid": 14.0, "ask": 15.0}}, ["L"]) == 1
+    assert q("L") == (14.0, 15.0) and q.source() == "REST"
+    clock[0] += 31                                     # REST quote too old: back to the last known
+    assert q("L") == (10.0, 11.0) and q.source() == "STALE"
+    live[0] = True
+    assert q("L") == (10.0, 11.0) and q.source() == "FEED"

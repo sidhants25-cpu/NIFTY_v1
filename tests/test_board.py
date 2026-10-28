@@ -3,12 +3,13 @@ from datetime import datetime
 
 import pytest
 
-from desk.agents.desk import run_cycle
+from desk.agents.conductor import Conductor, MeshConfig, Trigger
 from desk.agents.mesh import Mesh
 from desk.agents.schemas import PriceView
 from desk.agents.validator import AgentOutputError, validate
 from desk.board import Board, ThreadLimit
 from desk.history import SnapshotLog
+from desk.watches import Watches
 from tests.test_agents import CANDS, ENTER, MARKET, NOW, ROLE_MARKERS, VIEWS, fake_trader
 
 
@@ -110,15 +111,22 @@ def analyst_with(extra: dict, seen: dict):
     return t
 
 
-def test_cycle_keeps_reviews_notebooks_and_messages(tmp_path):
+def request(b, mesh, analyst, market, t, tmp_path):
+    """One head-trader request: stale specialists refresh, the devil attacks, the head trader decides."""
+    b.put("opening_opus", t.isoformat())
+    c = Conductor(b, mesh, Watches(tmp_path / "desk.db", t.date()), analyst, fake_trader(ENTER), None, MeshConfig())
+    return c.decide(Trigger("DECISION", ["TEST"]), market, CANDS, set(), t)
+
+
+def test_requests_keep_reviews_notebooks_and_messages(tmp_path):
     b = board(tmp_path)
     snaps = SnapshotLog()
     snaps.append(at("10:44"), MARKET)
     mesh = Mesh(b, snaps)
     seen: dict = {}
     first = {"price": {"hypotheses": [{"text": "Trend holds", "kill_ref": "PX.VWAP"}]}}
-    run_cycle(MARKET, CANDS, analyst_with(first, seen), fake_trader(ENTER), at("10:45"), mesh=mesh)
-    assert seen["price"]["DESK"] == {"WAKE": "ROUND"}               # first call of the day: nothing yet
+    request(b, mesh, analyst_with(first, seen), MARKET, at("10:45"), tmp_path)
+    assert seen["price"]["DESK"] == {"WAKE": ["REFRESH: the head trader is about to decide"]}   # nothing yet
     nb = b.notebook("price")
     assert nb["stance"] == "BULL" and nb["review"] == "S1044" and nb["hyp"] == [["Trend holds", "PX.VWAP"]]
     assert b.notebook("devil")["stance"] == "OBJECTS"
@@ -131,7 +139,7 @@ def test_cycle_keeps_reviews_notebooks_and_messages(tmp_path):
     snaps.append(at("10:59"), moved)
     second = {"price": {"post": [{"k": "CHALLENGE", "to": "chain", "re": chain_claim, "refs": ["VWAP"],
                                   "say": "Spot 25512.35 is now below VWAP 25530.0; buyers are not there."}]}}
-    run_cycle(moved, CANDS, analyst_with(second, seen), fake_trader(ENTER), at("11:00"), mesh=mesh)
+    request(b, mesh, analyst_with(second, seen), moved, at("11:00"), tmp_path)
     desk = seen["chain"]["DESK"]
     assert desk["NOTEBOOK"]["stance"] == "BULL" and desk["SINCE_LAST_REVIEW"]["OC.PCR_OI"] == [1.18, 0.92]
     assert desk["TAPE"]["price"][:3] == ["BULL", "MED", "10:45"] and "chain" not in desk["TAPE"]
@@ -139,7 +147,7 @@ def test_cycle_keeps_reviews_notebooks_and_messages(tmp_path):
     challenge = [m for m in b.messages() if m["k"] == "CHALLENGE"][0]
     assert challenge["re"] == chain_claim and challenge["refs"] == {"PX.VWAP": 25530.0}
 
-    run_cycle(moved, CANDS, analyst_with({}, seen), fake_trader(ENTER), at("11:15"), mesh=mesh)
+    request(b, mesh, analyst_with({}, seen), moved, at("11:15"), tmp_path)
     thread = seen["chain"]["DESK"]["INBOX"][0]
     assert thread["thread"] == chain_claim and thread["msgs"][-1]["refs"] == {"PX.VWAP": [25530.0, 25530.0]}
     assert thread["msgs"][0]["refs"]["OC.PCR_OI"] == [1.18, 0.92]   # value then, value now
@@ -150,6 +158,28 @@ def test_bad_post_bounces_and_abstention_is_logged(tmp_path):
     b = board(tmp_path)
     mesh = Mesh(b)
     bad = {"vol": {"post": [{"k": "ANSWER", "re": "m77", "say": "Yes."}]}}
-    r = run_cycle(MARKET, CANDS, analyst_with(bad, {}), fake_trader(ENTER), at("10:45"), mesh=mesh)
-    assert r.views["vol"].startswith("ABSTAIN") and "unknown message" in b.rejects()[0]["error"]
+    r = request(b, mesh, analyst_with(bad, {}), MARKET, at("10:45"), tmp_path)
+    assert "vol" not in r.views and "unknown message" in b.rejects()[0]["error"]
     assert "vol" not in b.notebooks() and "price" in b.notebooks()
+
+
+def test_two_processes_posting_never_reuse_an_id(tmp_path):
+    # The desk and scripts.trader each open the board; posts at the same moment must not clash.
+    import threading
+
+    boards = [Board(tmp_path / "desk.db", NOW.date()) for _ in range(2)]
+    ids, errors = [], []
+
+    def post(b, who):
+        for i in range(40):
+            try:
+                ids.append(b.post(who, "OBS", f"note {i}", at("10:00")))
+            except Exception as exc:          # noqa: BLE001
+                errors.append(exc)
+
+    threads = [threading.Thread(target=post, args=(b, w)) for b, w in zip(boards, ("price", "opus"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(ids) == 80 and len(set(ids)) == 80

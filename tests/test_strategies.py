@@ -122,3 +122,18 @@ def test_non_positive_ev_rejected(costs):
     c = evaluate(gen_iron_condor(synthetic_chain(), "e", 50)[0], ctx(forecast_vol=0.6, max_loss_per_trade=1e9), costs)
     assert c.ev_after_costs <= 0 and "expected value not positive after costs" in c.rejected
     assert c not in tradeable([c])
+
+
+def test_resized_matches_a_fresh_evaluation_at_that_size(costs):
+    # Resizing (HALF, the lot cap, halving after losses) must rescale every rupee figure, or a
+    # target expressed as a share of max profit is computed against the wrong size.
+    chain = synthetic_chain()
+    legs = gen_debit_spreads(chain, "e", 50, "BULL")[0].legs
+    big = evaluate(Candidate("x", "S3", "DS", "BULL", "e", legs), ctx(max_loss_per_trade=1e9, max_lots=4), costs)
+    two = evaluate(Candidate("x", "S3", "DS", "BULL", "e", legs), ctx(max_loss_per_trade=1e9, max_lots=2), costs)
+    assert big.lots == 4 and two.lots == 2
+    half = big.resized(2, costs)
+    assert half.lots == 2 and big.lots == 4                         # a copy; the offered row is unchanged
+    for f in ("max_loss", "max_profit", "costs", "ev_after_costs", "reward_risk"):
+        assert getattr(half, f) == pytest.approx(getattr(two, f), abs=0.02), f
+    assert big.resized(4, costs) is big

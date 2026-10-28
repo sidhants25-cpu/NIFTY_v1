@@ -145,3 +145,28 @@ def test_profit_target_can_be_disabled(costs):
     risk = {**load_settings()["risk"], "daily_profit_target_pct": None}
     c, _ = condor(costs)
     assert check(RiskGate(risk), c, RiskState(realized_today=50000)).ok
+
+
+def test_an_open_structure_cannot_be_entered_again(gate, costs):
+    c, _ = condor(costs)
+    st = RiskState(open=[OpenRisk(c.candidate_id, c.max_loss)])
+    d = check(gate, c, st)
+    assert not d.ok and "this structure is already open" in d.reasons
+
+
+def test_closing_one_position_releases_only_its_own_risk():
+    st = RiskState(open=[OpenRisk("A", 5000), OpenRisk("A", 4000), OpenRisk("B", 3000)])
+    st.record_close("A", -100)
+    assert [(o.candidate_id, o.max_loss) for o in st.open] == [("A", 4000), ("B", 3000)]
+
+
+def test_entry_window_leaves_room_for_the_decision(gate):
+    # A request at 14:26 whose answer may take 5 minutes would land after the 14:30 cutoff.
+    st = RiskState()
+    assert gate.account_blocks(st, datetime(2026, 10, 28, 14, 24), False, 300) == []
+    assert gate.account_blocks(st, datetime(2026, 10, 28, 14, 26), False, 300)[0].startswith("outside entry window")
+    assert gate.account_blocks(st, datetime(2026, 10, 28, 13, 26), True, 300)      # expiry day: 13:30
+    assert not gate.done_for_the_day(st, datetime(2026, 10, 28, 14, 26), False)    # exits still matter
+    assert gate.done_for_the_day(st, datetime(2026, 10, 28, 14, 31), False)
+    assert gate.done_for_the_day(RiskState(realized_today=10000), NOON, False)     # profit target
+    assert gate.done_for_the_day(RiskState(halted_reason="daily loss limit hit"), NOON, False)
