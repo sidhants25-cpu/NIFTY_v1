@@ -50,16 +50,16 @@ class Scenario(_Strict):
 
 
 class MorningBrief(_Strict):
-    headline: str = Field(max_length=200)
+    headline: str = Field(max_length=250)
     lean: Lean
     conviction: Conviction
-    summary: str = Field(max_length=900, description="the three or four things that matter for the next session")
+    summary: str = Field(max_length=1200, description="the three or four things that matter for the next session")
     price_and_volatility: str = Field(max_length=1500)
     futures_and_options: str = Field(max_length=1500)
     institutional_flows: str = Field(max_length=1500)
     breadth_and_leaders: str = Field(max_length=1200)
-    levels: list[Level] = Field(min_length=2, max_length=8)
-    scenarios: list[Scenario] = Field(min_length=2, max_length=3)
+    levels: list[Level] = Field(min_length=2, max_length=10)
+    scenarios: list[Scenario] = Field(min_length=2, max_length=4)
     risks: str = Field(max_length=900)
     data_caveats: str = Field(max_length=600, description="what is stale or missing, from DATA_GAPS")
 
@@ -87,6 +87,9 @@ Hard rules:
   builds candidates. Speak to which kinds of structures the setup favours and what would
   change that.
 - Mention every item in DATA_GAPS in data_caveats (or write "None").
+- Length limits (longer replies are rejected): headline 250 characters, summary 1200,
+  each of the four section texts 1500 (breadth_and_leaders 1200), risks 900, data_caveats 600;
+  2 to 10 levels (why: 300); 2 to 4 scenarios (trigger 300, implication 400).
 - Plain, direct sentences for a busy trader. No hype. Reply with JSON only."""
 
 
@@ -103,13 +106,18 @@ def validate_brief(raw: str | dict, packet: dict) -> MorningBrief:
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
         brief = MorningBrief.model_validate(data)
-    except (json.JSONDecodeError, ValidationError) as exc:
-        raise AgentOutputError(f"schema: {exc}") from exc
+    except ValidationError as exc:
+        raise AgentOutputError("schema: " + "; ".join(
+            f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())) from exc
+    except json.JSONDecodeError as exc:
+        raise AgentOutputError(f"not JSON: {exc}") from exc
     keys = flatten(packet)
     for lv in brief.levels:
         if not isinstance(keys.get(lv.ref), (int, float)) or isinstance(keys.get(lv.ref), bool):
             raise AgentOutputError(f"level ref {lv.ref!r} is not a numeric value in the packet")
     allowed = packet_numbers(packet)
+    # "fell 50.9 points" cites the packet's -50.9; the desk validator only covers the reverse.
+    allowed |= {abs(n) for n in allowed}
     bad = sorted({n for t in _texts(brief) for n in foreign_numbers(t, allowed)})
     if bad:
         raise AgentOutputError(f"numbers not present in packet: {bad}")

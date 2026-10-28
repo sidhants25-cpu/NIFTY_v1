@@ -41,7 +41,7 @@ def render(packet: dict, brief: MorningBrief | None, error: str | None = None) -
                          [[lv.ref, keys.get(lv.ref), lv.kind, lv.why] for lv in brief.levels]), "",
                   "## Scenarios", ""]
         for s in brief.scenarios:
-            lines += [f"**{s.name}.** If {s.trigger} {s.implication}", ""]
+            lines += [f"**{s.name}**", "", f"- Trigger: {s.trigger}", f"- For the desk: {s.implication}", ""]
         lines += ["## Risks", "", brief.risks, "", "## Data caveats", "", brief.data_caveats, ""]
     else:
         lines += ["> The written brief could not be produced"
