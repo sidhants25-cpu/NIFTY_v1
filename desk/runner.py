@@ -19,6 +19,7 @@ from desk import persist
 from desk.agents.daycontext import DayContext
 from desk.agents.desk import CycleResult, run_cycle
 from desk.agents.llm import Transport
+from desk.agents.mesh import Mesh
 from desk.agents.schemas import Action, Size
 from desk.features import options as op
 from desk.paper import PaperBroker, Position, exit_signal
@@ -46,7 +47,8 @@ class Desk:
     def __init__(self, cfg: dict, regime_cfg: dict, costs: dict, analyst: Transport, trader: Transport,
                  quote: Quote, tick_age: Callable[[str], float], delta: Callable[[str], float | None] | None = None,
                  journal_dir: str | None = None, max_candidates: int = 8, state_path: str | None = None,
-                 day: DayContext | None = None, extra_sections: Callable[[Built, Inputs], dict] | None = None):
+                 day: DayContext | None = None, extra_sections: Callable[[Built, Inputs], dict] | None = None,
+                 mesh: Mesh | None = None):
         self.cfg, self.regime_cfg, self.costs = cfg, regime_cfg, costs
         self.analyst, self.trader = analyst, trader
         # `delta` is the vendor's (Upstox feed) delta, logged for comparison only; exits use local deltas.
@@ -55,6 +57,8 @@ class Desk:
         self.day = day   # morning plan + the head trader's notes across rounds
         # Live desk: the day's history sections (HIST_*), computed from the snapshot log.
         self.extra_sections = extra_sections
+        # Live desk: the board, notebooks and each analyst's DESK section (desk.agents.mesh).
+        self.mesh = mesh
         self.gate = RiskGate(cfg["risk"])
         self.state = RiskState()
         self.broker = PaperBroker(costs, quote)
@@ -119,7 +123,7 @@ class Desk:
                 built.market["PLAN_LEVELS"] = levels
             context = self.day.round_context(open_ids)
         agents = run_cycle(built.market, rows, self.analyst, self.trader, x.now, open_ids, self.journal_dir,
-                           context=context)
+                           context=context, mesh=self.mesh)
         out = CycleOutcome(built, cands, agents)
         # The head trader may take minutes; time checks and fills use the moment of execution.
         exec_now = x.now + timedelta(seconds=time.monotonic() - started)

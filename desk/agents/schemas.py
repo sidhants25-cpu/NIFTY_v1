@@ -22,10 +22,50 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class Kind(str, Enum):
+    """Message kinds on the desk board (desk.board)."""
+    OBS = "OBS"                # what I see
+    CLAIM = "CLAIM"            # a view with its refs
+    SUPPORT = "SUPPORT"        # agree with message `re`
+    CHALLENGE = "CHALLENGE"    # disagree with message `re`
+    ASK = "ASK"                # a question to one agent
+    ANSWER = "ANSWER"          # the reply to an ASK
+    WATCH = "WATCH"            # propose a watch
+    BRIEF = "BRIEF"            # desk lead: the briefing for the head trader
+    ESCALATE = "ESCALATE"      # desk lead: this needs the head trader now
+    ORDER = "ORDER"            # head trader only
+    DECISION = "DECISION"      # head trader only
+
+
+# Kinds an analyst may post from its own reply; the rest belong to the lead, the head trader or Python.
+ANALYST_KINDS = {Kind.OBS, Kind.CLAIM, Kind.SUPPORT, Kind.CHALLENGE, Kind.ASK, Kind.ANSWER}
+# Who can be addressed on the board.
+AGENTS = ("price", "chain", "vol", "breadth", "event", "devil", "lead", "opus")
+
+
+class Note(_Strict):
+    """A message an analyst posts to the board. Python adds id, time and snapshot."""
+    k: Kind
+    to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, event, devil, lead, opus), or null for the whole desk")
+    re: str | None = Field(default=None, description="id of the board message this replies to, e.g. 'm38'")
+    refs: list[str] = Field(default_factory=list, max_length=6, description="feature ids the point rests on")
+    say: str = Field(max_length=400, description="the point and its reason; numbers only if copied from the packet")
+
+
+class Hypothesis(_Strict):
+    text: str = Field(max_length=200, description="what you expect; numbers only if copied")
+    kill_ref: str = Field(description="feature id whose change would prove it wrong")
+
+
 class AnalystBase(_Strict):
     conviction: Conviction
     evidence: list[str] = Field(description="feature ids from the packet that support the view", min_length=1)
     rationale: str = Field(max_length=600, description="Plain words. Any number must be copied from the packet.")
+    # Optional: kept in the agent's notebook (DESK.NOTEBOOK) and on the desk board.
+    hypotheses: list[Hypothesis] | None = Field(default=None, max_length=3,
+                                                description="replaces your notebook hypotheses; omit to keep them")
+    post: list[Note] = Field(default_factory=list, max_length=2,
+                             description="messages to other agents: ASK, ANSWER, SUPPORT, CHALLENGE, OBS")
 
 
 class PriceView(AnalystBase):

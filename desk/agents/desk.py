@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
@@ -16,6 +16,9 @@ from desk.agents.prompts import HEAD_TRADER, ROLES, RULES
 from desk.agents.schemas import ANALYST_SCHEMAS, Action, Size, TraderDecision
 from desk.agents.validator import AgentOutputError, validate
 from desk.agents.llm import Transport
+
+if TYPE_CHECKING:
+    from desk.agents.mesh import Mesh
 
 log = logging.getLogger(__name__)
 
@@ -61,14 +64,14 @@ class CycleResult:
 
 
 def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel],
-         candidate_ids: set[str] | None, retries: int = 1) -> BaseModel:
+         candidate_ids: set[str] | None, retries: int = 1, message_ids: set[str] | None = None) -> BaseModel:
     user = json.dumps(packet, default=str)
     json_schema = schema.model_json_schema()
     err = None
     for _ in range(retries + 1):
         prompt = user if err is None else f"{user}\n\nYour previous reply was rejected: {err}. Fix it."
         try:
-            return validate(transport(system, prompt, json_schema), schema, packet, candidate_ids)
+            return validate(transport(system, prompt, json_schema), schema, packet, candidate_ids, message_ids)
         except AgentOutputError as exc:
             err = str(exc)
         except Exception as exc:  # network/API failure: no retry storm, abstain
@@ -78,9 +81,12 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
 
 def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: Transport,
               now: datetime, open_position_ids: set[str] = frozenset(),
-              journal_dir: str | Path | None = None, context: dict | None = None) -> CycleResult:
+              journal_dir: str | Path | None = None, context: dict | None = None,
+              mesh: Mesh | None = None) -> CycleResult:
     """market: sectioned feature dict built by Python. candidates: tradeable rows (table_row()).
-    context: extra trader-packet sections (DAY_PLAN, TRADER_STATE from desk.agents.daycontext)."""
+    context: extra trader-packet sections (DAY_PLAN, TRADER_STATE from desk.agents.daycontext).
+    mesh: the desk board (desk.agents.mesh); each analyst then also gets its DESK section, and
+    its review, posts and notebook are kept."""
     market = round_floats(market)
     candidates = round_floats(candidates)
     cand_ids = {c["candidate_id"] for c in candidates}
@@ -89,10 +95,16 @@ def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: 
 
     roles = [r for r in ROLES if r != "devil" or candidates]
     packets = {r: section_packet(market, r) for r in roles}
+    replies: dict[str, set[str]] = {}
+    if mesh:
+        for r in roles:
+            packets[r]["DESK"] = round_floats(mesh.lens(r, market, SECTIONS[r]))
+            replies[r] = mesh.visible_ids(packets[r]["DESK"])
 
     def run(role: str):
         try:
-            view = _ask(analyst, f"{RULES}\n\n{ROLES[role]}", packets[role], ANALYST_SCHEMAS[role], cand_ids)
+            view = _ask(analyst, f"{RULES}\n\n{ROLES[role]}", packets[role], ANALYST_SCHEMAS[role], cand_ids,
+                        message_ids=replies.get(role))
             return role, view.model_dump(mode="json")
         except AgentOutputError as exc:
             log.warning("analyst %s abstained: %s", role, exc)
@@ -100,6 +112,12 @@ def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: 
 
     with ThreadPoolExecutor(max_workers=len(roles)) as pool:
         views = dict(pool.map(run, roles))
+    if mesh:
+        for r in roles:  # in role order, so board ids do not depend on which call finished first
+            if isinstance(views[r], dict):
+                mesh.record_view(r, views[r], packets[r], now)
+            else:
+                mesh.record_abstain(r, views[r], now)
 
     trader_packet = {"REGIME": market.get("REGIME"), "ANALYSTS": views, "CANDIDATES": candidates,
                      "OPEN_POSITIONS": sorted(open_position_ids), "TIME": now.strftime("%H:%M"),
@@ -122,6 +140,8 @@ def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: 
         decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
                                   thesis=decision.thesis, invalidation=decision.invalidation)
 
+    if mesh:
+        mesh.record_decision(decision.model_dump(mode="json"), now)
     result = CycleResult(now, views, decision, overridden,
                          {r: packet_hash(p) for r, p in packets.items()} | {"trader": packet_hash(trader_packet)})
     if journal_dir:

@@ -13,6 +13,15 @@ Hard rules:
   those times, oldest first. Use them to judge change, not just the current level.
 - DATA.STATUS marks a section STALE when its inputs are old. Do not read a stale value as
   "unchanged"; lower your conviction and say the data is stale.
+- DESK, when present, is the desk board as it concerns you: WAKE (why you were called), your
+  NOTEBOOK (your last stance and hypotheses), SINCE_LAST_REVIEW ([then, now] for your features),
+  TAPE (each other analyst's stance, conviction, time, message id and view), DESK_SO_FAR and
+  INBOX (open threads you are in; each ref shows [value then, value now]). Form your own read
+  first, then answer anything addressed to you.
+- Optional reply fields: "hypotheses" (up to 3, each with the feature id that would kill it;
+  replaces your notebook's) and "post" (up to 2 messages: ASK an agent a question, ANSWER or
+  SUPPORT or CHALLENGE a message by its id in "re", or an OBS for the desk). Cite feature ids in
+  "refs", not numbers. Reply only to message ids shown in DESK.
 - Keep "rationale" under 600 characters (about four sentences); longer replies are rejected.
 - Reply with a single JSON object matching the schema. No prose outside the JSON."""
 

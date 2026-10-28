@@ -16,6 +16,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | DeepSeek analysts (direct calls to the OpenCode Go gateway) + Claude head trader (your interactive Claude Code session via file handoff and /desk-round), with validators that reject invented numbers/ids | done, tested with fake models; not yet run against the live APIs |
 | Live paper desk (`scripts/run_desk.py`): feed + 15-min decision cycles 09:30-14:30 + exit checks every 10 s + kill switches | done, tested end-to-end with stand-in models; first live paper session pending |
 | Market-data layer for the agent mesh: 1-minute bars from ticks, per-minute snapshot log, history sections, data ages, tick-log replay | done, unit-tested and smoke-run with a fake feed; not yet run live |
+| Desk board for the agent mesh: messages, threads, notebooks in SQLite; each analyst's DESK section; short-form feature ids resolved | done, unit-tested and smoke-run with stand-in models; wakes and the head trader's desk view come next |
 
 ## Setup
 
@@ -74,6 +75,8 @@ config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT
 config/sectors.yaml         constituent groups for breadth (BR.BANKS vs BR.REST)
 desk/brief/                 morning brief: collect (Upstox + FII/DII), features (packet), writer (Opus day plan)
 desk/agents/daycontext.py   day plan + head-trader notes carried across rounds (data/desk/trader_state/)
+desk/board.py               desk board in data/desk/desk.db: messages, threads, notebooks, the lead's summary, rejects
+desk/agents/mesh.py         each analyst's DESK section (notebook, changes since its last review, tape, inbox) and what is kept from its reply
 ```
 
 ## Morning brief and the trader's day context
@@ -122,6 +125,24 @@ Nothing in a decision round waits on the network any more:
 - The analysts also get `HIST_PX`, `HIST_OC`, `HIST_VOL` and `HIST_BR`: the last hour of their key
   features at 5-minute steps, OI change at each wall over 15 and 30 minutes and since the open, wall
   migrations, futures OI change, intraday realised vol, and banks vs the rest of the index.
+
+## Desk board and agent memory
+
+Agents talk through a board that Python owns (`desk/board.py`, one SQLite file at
+`data/desk/desk.db`, also exported to `data/desk/board/<date>.jsonl`). A message carries who, to
+whom, its kind (OBS, CLAIM, SUPPORT, CHALLENGE, ASK, ANSWER; ORDER and DECISION from the head
+trader), the message it replies to, and feature ids instead of numbers: each ref is stored with
+its value in the snapshot the author saw, and shown to readers as `[value then, value now]`.
+
+- Each analyst review is posted as a CLAIM and updates the analyst's notebook: stance, conviction,
+  up to 3 hypotheses each with the feature that would kill it, and the snapshot it reviewed.
+- Every analyst call gets a `DESK` section: why it was called, its notebook, its features that
+  changed since its last review, the other analysts' stances (the tape), the lead's summary, and
+  its inbox (open threads it is in, last 6 messages in full).
+- An analyst may add up to 2 posts to its reply (ask another agent, answer, support or challenge a
+  message by id). Posts are validated like the view: known ids only, no invented numbers. A
+  thread takes at most 3 questions an hour. A reply that fails twice is dropped and logged.
+- Short feature ids are resolved instead of rejected (`BR.PCT_ADVANCING` → `BR_SUMMARY.PCT_ADVANCING`).
 
 ## Constituent data and breadth
 

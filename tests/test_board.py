@@ -1,0 +1,155 @@
+import json
+from datetime import datetime
+
+import pytest
+
+from desk.agents.desk import run_cycle
+from desk.agents.mesh import Mesh
+from desk.agents.schemas import PriceView
+from desk.agents.validator import AgentOutputError, validate
+from desk.board import Board, ThreadLimit
+from desk.history import SnapshotLog
+from tests.test_agents import CANDS, ENTER, MARKET, NOW, ROLE_MARKERS, VIEWS, fake_trader
+
+
+def board(tmp_path, day=NOW.date()):
+    return Board(tmp_path / "desk.db", day, export_dir=tmp_path / "board")
+
+
+def at(hhmm: str) -> datetime:
+    h, m = map(int, hhmm.split(":"))
+    return NOW.replace(hour=h, minute=m)
+
+
+def test_threads_replies_and_export(tmp_path):
+    b = board(tmp_path)
+    m1 = b.post("chain", "CLAIM", "Puts defended.", at("10:00"), refs={"OC.PCR_OI": 1.18}, c="MED")
+    m2 = b.post("price", "CHALLENGE", "Spot is below VWAP.", at("10:05"), to="chain", re=m1)
+    m3 = b.post("breadth", "OBS", "Banks lead.", at("10:06"))
+    assert (m1, m2, m3) == ("m1", "m2", "m3")
+    assert b.message(m2)["thread"] == m1 and b.message(m3)["thread"] == m3
+    assert b.threads(member="price")[0]["members"] == ["chain", "price"]
+    assert b.message(m1)["refs"] == {"OC.PCR_OI": 1.18}
+    lines = (tmp_path / "board" / "2026-10-28.jsonl").read_text().splitlines()
+    assert [json.loads(l)["id"] for l in lines] == ["m1", "m2", "m3"]
+    with pytest.raises(KeyError):
+        b.post("price", "ANSWER", "x", at("10:07"), re="m99")
+    b.set_thread(m1, status="SETTLED", state="Puts held.")
+    assert b.threads(status="SETTLED")[0]["state"] == "Puts held."
+
+
+def test_question_limit_per_thread_per_hour(tmp_path):
+    b = board(tmp_path)
+    root = b.post("price", "ASK", "Do banks confirm?", at("10:00"), to="breadth")
+    b.post("breadth", "ANSWER", "Yes.", at("10:02"), to="price", re=root)
+    b.post("price", "ASK", "Still?", at("10:20"), to="breadth", re=root)
+    b.post("price", "ASK", "And now?", at("10:40"), to="breadth", re=root)
+    with pytest.raises(ThreadLimit):
+        b.post("price", "ASK", "Again?", at("10:50"), to="breadth", re=root)
+    b.post("price", "ASK", "An hour on?", at("11:01"), to="breadth", re=root)  # the first ask fell out of the hour
+
+
+def test_inbox_skips_unanswered_claims_and_keeps_last_messages(tmp_path):
+    b = board(tmp_path)
+    b.post("chain", "CLAIM", "Puts defended.", at("10:00"))
+    assert b.inbox("chain") == [] and b.inbox("price") == []
+    obs = b.post("vol", "OBS", "VIX turning up.", at("10:01"))
+    assert [t["thread"] for t in b.inbox("price")] == [obs]          # desk-wide OBS reaches everyone
+    b.post("price", "CHALLENGE", "Spot below VWAP.", at("10:02"), to="chain", re="m1")
+    assert {t["thread"] for t in b.inbox("chain")} == {"m1", obs}
+    for i in range(7):
+        b.post("vol", "OBS", f"note {i}", at("10:10"), re=obs)
+    box = {t["thread"]: t for t in b.inbox("chain", keep=6)}
+    assert "msgs" not in box["m1"] and len(box[obs]["msgs"]) == 6   # older thread shown by its summary
+
+
+def test_notebooks_and_summary_survive_a_restart(tmp_path):
+    b = board(tmp_path)
+    b.save_notebook("price", {"stance": "BULL", "c": "MED"}, at("10:00"))
+    b.set_desk_so_far("Quiet open.", at("10:00"))
+    b.reject("vol", "numbers not present in packet", at("10:00"))
+    b.close()
+    b = board(tmp_path)
+    assert b.notebook("price") == {"stance": "BULL", "c": "MED"} and b.desk_so_far() == "Quiet open."
+    assert b.rejects()[0]["agent"] == "vol" and b.notebook("chain") == {}
+    assert board(tmp_path / "other", day=NOW.date().replace(day=29)).notebook("price") == {}
+
+
+def test_short_form_ids_resolve_to_full_paths():
+    price_packet = {k: MARKET[k] for k in ("PX", "BR_SUMMARY")}
+    price_packet["REGIME"] = {**MARKET["REGIME"], "TREND_VOTES": {"BR": {"PCT_ADVANCING": 1}}}
+    view = {"bias": "BULL", "conviction": "MED", "evidence": ["BR.PCT_ADVANCING", "VWAP"], "rationale": "Broad."}
+    out = validate(view, PriceView, price_packet)
+    assert out.evidence == ["BR_SUMMARY.PCT_ADVANCING", "PX.VWAP"]
+    with pytest.raises(AgentOutputError, match="unknown feature"):
+        validate({**view, "evidence": ["OC.PCR_OI"]}, PriceView, price_packet)
+
+
+def test_posts_are_validated_like_the_view():
+    view = {"bias": "BULL", "conviction": "MED", "evidence": ["PX.VWAP"], "rationale": "Above VWAP.",
+            "hypotheses": [{"text": "Holds above VWAP", "kill_ref": "VWAP"}],
+            "post": [{"k": "CHALLENGE", "to": "chain", "re": "m4", "refs": ["PCR_OI"], "say": "PCR 1.18 is stale."}]}
+    out = validate(view, PriceView, MARKET, message_ids={"m4"})
+    assert out.post[0].refs == ["OC.PCR_OI"] and out.hypotheses[0].kill_ref == "PX.VWAP"
+    with pytest.raises(AgentOutputError, match="unknown message"):
+        validate(view, PriceView, MARKET, message_ids=set())
+    bad = {**view, "post": [{**view["post"][0], "say": "PCR will hit 1.4."}]}
+    with pytest.raises(AgentOutputError, match="numbers"):
+        validate(bad, PriceView, MARKET, message_ids={"m4"})
+    for note, err in (({"k": "ASK", "say": "?"}, "needs to"), ({"k": "SUPPORT", "say": "yes"}, "needs re"),
+                      ({"k": "ORDER", "say": "go"}, "not allowed"), ({"k": "OBS", "to": "boss", "say": "hi"}, "recipient")):
+        with pytest.raises(AgentOutputError, match=err):
+            validate({**view, "post": [note]}, PriceView, MARKET, message_ids={"m4"})
+
+
+def analyst_with(extra: dict, seen: dict):
+    def t(system, user, schema):
+        role = next(r for r, marker in ROLE_MARKERS.items() if f"Role: {marker}" in system)
+        seen[role] = json.loads(user.split("\n\nYour previous reply")[0])
+        return json.dumps({**VIEWS[role], **extra.get(role, {})})
+    return t
+
+
+def test_cycle_keeps_reviews_notebooks_and_messages(tmp_path):
+    b = board(tmp_path)
+    snaps = SnapshotLog()
+    snaps.append(at("10:44"), MARKET)
+    mesh = Mesh(b, snaps)
+    seen: dict = {}
+    first = {"price": {"hypotheses": [{"text": "Trend holds", "kill_ref": "PX.VWAP"}]}}
+    run_cycle(MARKET, CANDS, analyst_with(first, seen), fake_trader(ENTER), at("10:45"), mesh=mesh)
+    assert seen["price"]["DESK"] == {"WAKE": "ROUND"}               # first call of the day: nothing yet
+    nb = b.notebook("price")
+    assert nb["stance"] == "BULL" and nb["review"] == "S1044" and nb["hyp"] == [["Trend holds", "PX.VWAP"]]
+    assert b.notebook("devil")["stance"] == "OBJECTS"
+    kinds = [(m["f"], m["k"]) for m in b.messages()]
+    assert kinds[-1] == ("opus", "DECISION") and kinds.count(("chain", "CLAIM")) == 1
+    chain_claim = b.notebook("chain")["msg"]
+
+    moved = json.loads(json.dumps(MARKET))
+    moved["OC"]["PCR_OI"], moved["PX"]["VWAP"] = 0.92, 25530.0
+    snaps.append(at("10:59"), moved)
+    second = {"price": {"post": [{"k": "CHALLENGE", "to": "chain", "re": chain_claim, "refs": ["VWAP"],
+                                  "say": "Spot 25512.35 is now below VWAP 25530.0; buyers are not there."}]}}
+    run_cycle(moved, CANDS, analyst_with(second, seen), fake_trader(ENTER), at("11:00"), mesh=mesh)
+    desk = seen["chain"]["DESK"]
+    assert desk["NOTEBOOK"]["stance"] == "BULL" and desk["SINCE_LAST_REVIEW"]["OC.PCR_OI"] == [1.18, 0.92]
+    assert desk["TAPE"]["price"][:3] == ["BULL", "MED", "10:45"] and "chain" not in desk["TAPE"]
+    assert seen["price"]["DESK"]["NOTEBOOK"]["hyp"] == [["Trend holds", "PX.VWAP"]]   # kept when not resent
+    challenge = [m for m in b.messages() if m["k"] == "CHALLENGE"][0]
+    assert challenge["re"] == chain_claim and challenge["refs"] == {"PX.VWAP": 25530.0}
+
+    run_cycle(moved, CANDS, analyst_with({}, seen), fake_trader(ENTER), at("11:15"), mesh=mesh)
+    thread = seen["chain"]["DESK"]["INBOX"][0]
+    assert thread["thread"] == chain_claim and thread["msgs"][-1]["refs"] == {"PX.VWAP": [25530.0, 25530.0]}
+    assert thread["msgs"][0]["refs"]["OC.PCR_OI"] == [1.18, 0.92]   # value then, value now
+    assert [t["thread"] for t in seen["price"]["DESK"]["INBOX"]] == [chain_claim]
+
+
+def test_bad_post_bounces_and_abstention_is_logged(tmp_path):
+    b = board(tmp_path)
+    mesh = Mesh(b)
+    bad = {"vol": {"post": [{"k": "ANSWER", "re": "m77", "say": "Yes."}]}}
+    r = run_cycle(MARKET, CANDS, analyst_with(bad, {}), fake_trader(ENTER), at("10:45"), mesh=mesh)
+    assert r.views["vol"].startswith("ABSTAIN") and "unknown message" in b.rejects()[0]["error"]
+    assert "vol" not in b.notebooks() and "price" in b.notebooks()

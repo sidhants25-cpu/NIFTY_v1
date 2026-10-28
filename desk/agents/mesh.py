@@ -1,0 +1,140 @@
+"""What each agent is shown from the desk board, and what the desk keeps from its reply.
+
+lens()    the DESK section added to an agent's packet on every call:
+            WAKE               why it was called (ROUND for the 15-minute round)
+            NOTEBOOK           its own stance, conviction, hypotheses and last review time
+            SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now]
+            TAPE               every other analyst's latest stance: [stance, conviction, time, msg id, view]
+            DESK_SO_FAR        the lead's running summary of the day
+            INBOX              open threads it is in; each ref printed as [value then, value now]
+record_*  after the call: the review becomes a CLAIM on the board and updates the notebook;
+          the agent's own posts (ASK, CHALLENGE, ...) go on the board; rejects are logged.
+
+Everything the lens shows is Python's (values from snapshots, text the validator passed),
+and it is part of the packet, so an agent may copy its numbers like any other.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime
+from typing import Any
+
+from desk.agents.validator import flatten
+from desk.board import Board, ThreadLimit
+from desk.history import SnapshotLog
+
+log = logging.getLogger(__name__)
+
+# The view field that is the agent's stance in its notebook and on the tape.
+STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend",
+          "event": "recommend_size"}
+CHANGES_KEPT = 20
+SKIP_IN_CHANGES = ("HIST_", "DATA", "DESK")
+MSG_ID = re.compile(r"^m\d+$")
+
+
+def _scalar(v: Any) -> Any:
+    return v if isinstance(v, (int, float, str, bool)) or v is None else None
+
+
+def _round(v: Any) -> Any:
+    return round(v, 2) if isinstance(v, float) else v
+
+
+def _first_sentence(text: str, limit: int = 160) -> str:
+    s = text.strip().split(". ")[0].rstrip(".")
+    return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
+
+
+class Mesh:
+    def __init__(self, board: Board, snapshots: SnapshotLog | None = None):
+        self.board, self.snapshots = board, snapshots
+
+    def snap(self) -> str | None:
+        """Id of the latest per-minute snapshot, which the round's packet reflects."""
+        return self.snapshots.latest["id"] if self.snapshots and self.snapshots.latest else None
+
+    # --- what an agent sees ----------------------------------------------------------
+
+    def lens(self, role: str, market: dict, sections: list[str], wake: str = "ROUND") -> dict:
+        nb = self.board.notebook(role)
+        now_values = flatten(market)
+        out: dict[str, Any] = {"WAKE": wake}
+        if nb:
+            out["NOTEBOOK"] = {k: nb[k] for k in ("stance", "c", "t", "hyp") if nb.get(k)}
+            changes = self._changes(nb.get("review"), sections)
+            if changes:
+                out["SINCE_LAST_REVIEW"] = changes
+        tape = {a: [n.get("stance"), n.get("c"), n.get("t"), n.get("msg"), n.get("view")]
+                for a, n in sorted(self.board.notebooks().items()) if a != role and a in STANCE}
+        if tape:
+            out["TAPE"] = tape
+        summary = self.board.desk_so_far()
+        if summary:
+            out["DESK_SO_FAR"] = summary
+        inbox = []
+        for th in self.board.inbox(role):
+            for m in th.get("msgs", []):
+                m["t"] = m["t"][11:16]
+                m["refs"] = {f: [_round(v), _round(_scalar(now_values.get(f)))] for f, v in m["refs"].items()}
+                for k in ("snap", "thread"):
+                    m.pop(k, None)
+            inbox.append(th)
+        if inbox:
+            out["INBOX"] = inbox
+        return out
+
+    def _changes(self, since: str | None, sections: list[str]) -> dict[str, list]:
+        """{fid: [then, now]} for this agent's features that changed since its last review,
+        label changes first, then the largest relative moves."""
+        if not since or not self.snapshots:
+            return {}
+        diff = {f: v for f, v in self.snapshots.changes(since).items()
+                if f.split(".", 1)[0] in sections and not f.startswith(SKIP_IN_CHANGES)}
+
+        def size(item):
+            old, new = item[1]
+            if isinstance(old, (int, float)) and isinstance(new, (int, float)) and old:
+                return abs(new / old - 1)
+            return float("inf")
+        kept = sorted(diff.items(), key=size, reverse=True)[:CHANGES_KEPT]
+        return {"FROM": since, **{f: [_round(a), _round(b)] for f, (a, b) in kept}}
+
+    @staticmethod
+    def visible_ids(lens: dict) -> set[str]:
+        """Board message ids the agent was shown, the only ones it may reply to."""
+        ids = {m["id"] for th in lens.get("INBOX", []) for m in th.get("msgs", [])}
+        ids |= {th["thread"] for th in lens.get("INBOX", [])}
+        ids |= {row[3] for row in lens.get("TAPE", {}).values() if row[3]}
+        return {i for i in ids if MSG_ID.match(i)}
+
+    # --- what the desk keeps -----------------------------------------------------------
+
+    def record_view(self, role: str, view: dict, packet: dict, now: datetime) -> str:
+        """The review as a CLAIM, the notebook updated, then the agent's own posts."""
+        values = flatten(packet)
+        snap = self.snap()
+        stance = view.get(STANCE[role]) if role in STANCE else "OBJECTS"
+        mid = self.board.post(role, "CLAIM", view["rationale"], now, snap=snap, c=view["conviction"],
+                              refs={f: _scalar(values.get(f)) for f in view["evidence"]})
+        nb = self.board.notebook(role)
+        nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"), "review": snap,
+                   "msg": mid, "view": _first_sentence(view["rationale"])})
+        if view.get("hypotheses") is not None:
+            nb["hyp"] = [[h["text"], h["kill_ref"]] for h in view["hypotheses"]]
+        self.board.save_notebook(role, nb, now)
+        for n in view.get("post") or []:
+            try:
+                self.board.post(role, n["k"], n["say"], now, snap=snap, to=n["to"], re=n["re"],
+                                c=view["conviction"], refs={f: _scalar(values.get(f)) for f in n["refs"]})
+            except (ThreadLimit, KeyError) as exc:
+                self.board.reject(role, f"post dropped: {exc}", now)
+        return mid
+
+    def record_abstain(self, role: str, reason: str, now: datetime) -> None:
+        self.board.reject(role, reason, now)
+
+    def record_decision(self, decision: dict, now: datetime) -> str:
+        head = decision["action"] + (f" {decision['candidate_id']}" if decision.get("candidate_id") else "")
+        return self.board.post("opus", "DECISION", f"{head}: {decision['thesis']}", now, snap=self.snap())
