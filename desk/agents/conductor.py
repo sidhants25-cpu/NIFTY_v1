@@ -1,21 +1,26 @@
 """The mesh desk: agents wake for a reason, and the head trader is asked when something changed.
 
-Every minute, after the snapshot (`tick`):
+Every minute, after the snapshot, `observe` (Python only, never waits on a model):
   1. head-trader orders posted since the last minute are applied (mandates, pauses, watch
      approvals, devil challenges); tasks reach their agent through its inbox
-  2. watches are checked against the snapshot (desk.watches)
-  3. each specialist (price, chain, vol+event, breadth) is woken if it has a reason:
+  2. watches are checked against the snapshot (desk.watches); a position's invalidation
+     watch firing is available at once through `position_trigger`
+  3. each specialist (price, chain, vol+event, breadth) is queued for a wake if it has a reason:
        OPENING     09:20, its first read against the plan (and up to 3 watches)
        HEARTBEAT   15 minutes since its last review until 10:15, 30 after
        WATCH       one of its watches fired
        ASK/TASK    a question, challenge or task addressed to it since its last review
        SCENARIO / REGIME  a plan scenario or regime label changed in its domain
-     Woken specialists run in parallel; then the desk lead summarises, settles threads,
+Then `work` (the model calls; the desk runs it whenever the previous one has finished):
+     queued specialists run in parallel; then the desk lead summarises, settles threads,
      briefs the head trader and may escalate.
   4. the head trader is asked (a Trigger is returned) at 09:25 for the day view (no trade),
      at 09:30, when a scenario or the trend/vol regime changes, when the lead escalates,
      when a position's invalidation watch fires, and at least every 30 minutes; requests
      are at least 5 minutes apart except for position events.
+
+`tick` is observe + work in one call. `quiet` (nothing open, no entry possible for the rest of
+the day) keeps the Python side running but wakes nobody.
 
 `decide` then refreshes any specialist whose read is older than 10 minutes, has the devil
 attack the candidate the head trader is most likely to take, assembles the head trader's
@@ -36,8 +41,8 @@ from desk.agents.daycontext import DayContext
 from desk.agents.desk import SECTIONS, CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
 from desk.agents.llm import Transport
 from desk.agents.mesh import Mesh
-from desk.agents.prompts import HEAD_TRADER_MESH, LEAD, MESH_ROLES, MESH_RULES
-from desk.agents.schemas import (MESH_SCHEMAS, Action, LeadReport, OnFire, Size, TraderDecision)
+from desk.agents.prompts import HEAD_TRADER, LEAD, ROLES, RULES
+from desk.agents.schemas import ANALYST_SCHEMAS, Action, LeadReport, OnFire, Size, TraderDecision
 from desk.agents.validator import AgentOutputError, flatten
 from desk.board import Board, ThreadLimit
 from desk.watches import Watch, Watches
@@ -110,7 +115,14 @@ class Conductor:
         self.analyst, self.trader, self.day = analyst, trader, day
         self.cfg = cfg or MeshConfig()
         self.journal_dir = journal_dir
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()          # pending reasons, queued wakes, challenge
+        self._run_lock = threading.Lock()      # one specialist run at a time (minute work vs a request's refresh)
+        self._kv_lock = threading.Lock()       # read-modify-write of board kv values shared across threads
+        # Wakes queued by `observe` for the next `work`, with the label changes behind them.
+        self._wakes: dict[str, list[str]] = {}
+        self._lead_wake: list[str] = []
+        self._changes: dict[str, tuple[Any, Any]] = {}
+        self._quiet = False
         # Bookkeeping that must survive a restart lives on the board (kv); the rest is per process.
         self.labels: dict[str, Any] = {}
         self.pending: list[str] = []                 # head-trader reasons held back by the gap
@@ -128,12 +140,21 @@ class Conductor:
         return self.board.get("since", [])
 
     def _note_since(self, line: str) -> None:
-        self.board.put("since", (self._since() + [line])[-20:])
+        with self._kv_lock:
+            self.board.put("since", (self._since() + [line])[-20:])
 
     # --- every minute ------------------------------------------------------------------------
 
-    def tick(self, market: dict, now: datetime, open_ids: set[str] = frozenset()) -> TickResult:
-        """One minute of the desk. `market` is the minute's built packet (with HIST_*, DATA)."""
+    def tick(self, market: dict, now: datetime, open_ids: set[str] = frozenset(), quiet: bool = False) -> TickResult:
+        """One minute of the desk in one call: observe, then work."""
+        fired = self.observe(market, now, open_ids, quiet).fired
+        out = self.work(market, now)
+        out.fired = fired
+        return out
+
+    def observe(self, market: dict, now: datetime, open_ids: set[str] = frozenset(), quiet: bool = False) -> TickResult:
+        """The minute's Python side: orders, watches, label changes and the wakes they cause
+        (queued for `work`). `market` is the minute's built packet (with HIST_*, DATA)."""
         out = TickResult()
         t = now.time()
         values = flatten(market)
@@ -141,6 +162,22 @@ class Conductor:
         self._apply_orders(now)
         out.fired = self.watches.evaluate(values, now)
         changes = self._label_changes(market)
+        for w in out.fired:
+            line = f"{_hhmm(now)} watch {w.describe()} fired ({w.owner})"
+            self._note_since(line)
+            self.board.post("python", "OBS", f"Watch {w.describe()} fired. {w.note}".strip(), now,
+                            snap=self.mesh.snap(), to=w.owner if w.owner in SPECIALISTS else None,
+                            refs={f: values.get(f) for f in (w.feature, w.thr_ref) if f})
+            if w.priority == "POSITION":
+                with self._lock:
+                    self.position_reasons.append(f"POSITION {w.position}: invalidation {w.describe()} holds")
+        for fid, (old, new) in changes.items():
+            self._note_since(f"{_hhmm(now)} {fid} {old} -> {new}")
+        with self._lock:
+            self._quiet = quiet
+            if quiet:
+                self._wakes, self._lead_wake, self._changes = {}, [], {}
+                return out
         if t < self.cfg.open_reads or t > self.cfg.stop:
             return out
 
@@ -171,34 +208,56 @@ class Conductor:
                 elif m["k"] == "ORDER" and m["say"].upper().startswith(("TASK", "RESET")):
                     wakes[s].append(f"TASK {m['id']} from {m['f']}")
         for w in out.fired:
-            line = f"{_hhmm(now)} watch {w.describe()} fired ({w.owner})"
-            self._note_since(line)
-            self.board.post("python", "OBS", f"Watch {w.describe()} fired. {w.note}".strip(), now,
-                            snap=self.mesh.snap(), to=w.owner if w.owner in SPECIALISTS else None,
-                            refs={f: values.get(f) for f in (w.feature, w.thr_ref) if f})
             if w.owner in SPECIALISTS:
                 wakes[w.owner].append(f"WATCH {w.describe()} fired")
             if w.on_fire == "owner+lead":
                 lead_wake.append(f"watch {w.id} fired")
             elif w.on_fire.startswith("ask:") and w.on_fire[4:] in SPECIALISTS:
                 wakes[w.on_fire[4:]].append(f"ASKED by {w.owner}'s watch {w.id}: {w.note}")
-            if w.priority == "POSITION":
-                with self._lock:
-                    self.position_reasons.append(f"POSITION {w.position}: invalidation {w.describe()} holds")
         for fid, (old, new) in changes.items():
-            line = f"{_hhmm(now)} {fid} {old} -> {new}"
-            self._note_since(line)
-            owners = LABELS.get(fid, SPECIALISTS)
-            for s in owners:
-                wakes[s].append(("SCENARIO " if fid.startswith("SC.") else "REGIME ") + line[6:])
+            for s in LABELS.get(fid, SPECIALISTS):
+                wakes[s].append(("SCENARIO " if fid.startswith("SC.") else "REGIME ") + f"{fid} {old} -> {new}")
 
-        wakes = {s: r for s, r in wakes.items() if not notebooks.get(s, {}).get("paused")}
-        out.woken = dict(wakes)
+        with self._lock:
+            for s, reasons in wakes.items():
+                if not notebooks.get(s, {}).get("paused"):
+                    queued = self._wakes.setdefault(s, [])
+                    queued += [r for r in reasons if r not in queued]
+            self._lead_wake += [r for r in lead_wake if r not in self._lead_wake]
+            for fid, (old, new) in changes.items():
+                first = self._changes.get(fid, (old, new))[0]
+                if first == new:                  # flipped back before anyone looked
+                    self._changes.pop(fid, None)
+                else:
+                    self._changes[fid] = (first, new)
+            out.woken = {s: list(r) for s, r in self._wakes.items()}
+        return out
+
+    def work(self, market: dict, now: datetime) -> TickResult:
+        """Run the queued wakes (specialists, then the lead) and say whether to ask the head trader."""
+        out = TickResult()
+        with self._lock:
+            wakes, self._wakes = self._wakes, {}
+            lead_wake, self._lead_wake = self._lead_wake, []
+            changes, self._changes = self._changes, {}
+            quiet = self._quiet
+        if quiet:
+            return out
+        out.woken = wakes
         out.reviews = self._run(wakes, market, now)
         if out.reviews or lead_wake:
             out.lead = self._run_lead(market, now, lead_wake)
         out.trigger = self._trigger(now, changes, out.lead)
         return out
+
+    def position_trigger(self) -> Trigger | None:
+        """A position's invalidation fired: ask the head trader now, without waiting for `work`."""
+        with self._lock:
+            if not self.position_reasons:
+                return None
+            position, self.position_reasons = self.position_reasons, []
+            reasons, self.pending = position + self.pending, []
+        return Trigger("DECISION", reasons, position=True)
 
     def _label_changes(self, market: dict) -> dict[str, tuple[Any, Any]]:
         now = {fid: flatten(market).get(fid) for fid in LABELS}
@@ -245,7 +304,18 @@ class Conductor:
 
     # --- specialists and the lead ----------------------------------------------------------------
 
-    def _run(self, wakes: dict[str, list[str]], market: dict, now: datetime) -> dict[str, dict | str]:
+    def _run(self, wakes: dict[str, list[str]], market: dict, now: datetime,
+             older_than: timedelta | None = None) -> dict[str, dict | str]:
+        """Run the woken specialists. One run at a time: a request's refresh waits for the
+        minute's run and then only calls those still older than `older_than`."""
+        with self._run_lock:
+            if older_than is not None:
+                nbs = self.board.notebooks()
+                wakes = {s: r for s, r in wakes.items() if not nbs.get(s, {}).get("paused")
+                         and (not nbs.get(s, {}).get("at") or now - datetime.fromisoformat(nbs[s]["at"]) >= older_than)}
+            return self._run_locked(wakes, market, now)
+
+    def _run_locked(self, wakes: dict[str, list[str]], market: dict, now: datetime) -> dict[str, dict | str]:
         roles = [s for s in SPECIALISTS if wakes.get(s)]
         if not roles:
             return {}
@@ -260,7 +330,7 @@ class Conductor:
 
         def run(role: str):
             try:
-                view = _ask(self.analyst, f"{MESH_RULES}\n\n{MESH_ROLES[role]}", packets[role], MESH_SCHEMAS[role],
+                view = _ask(self.analyst, f"{RULES}\n\n{ROLES[role]}", packets[role], ANALYST_SCHEMAS[role],
                             None, message_ids=self.mesh.visible_ids(packets[role]["DESK"]))
                 return role, view.model_dump(mode="json")
             except AgentOutputError as exc:
@@ -342,10 +412,9 @@ class Conductor:
             if t >= self.cfg.open_opus:
                 return Trigger("OPENING", ["OPENING: set the day view, mandates, approve watches"])
             return None
-        with self._lock:
-            position, self.position_reasons = self.position_reasons, []
+        position = self.position_trigger()
         if position:
-            return Trigger("DECISION", position + self.pending, position=True)
+            return position
         if t < self.cfg.first_decision or t > self.cfg.last_decision:
             return None
         reasons = [f"{k} {a} -> {b}" for k, (a, b) in changes.items() if k in OPUS_LABELS or k.startswith("SC.")]
@@ -359,12 +428,12 @@ class Conductor:
         with self._lock:
             if self.challenge and now >= self.challenge[1]:
                 reasons.append(f"CHALLENGE: devil tested {self.challenge[0]}")
-        self.pending += [r for r in reasons if r not in self.pending]
-        if not self.pending:
-            return None
-        if last is not None and now - last < timedelta(minutes=self.cfg.opus_gap_min):
-            return None                                   # held until the gap has passed
-        reasons, self.pending = self.pending, []
+            self.pending += [r for r in reasons if r not in self.pending]
+            if not self.pending:
+                return None
+            if last is not None and now - last < timedelta(minutes=self.cfg.opus_gap_min):
+                return None                                   # held until the gap has passed
+            reasons, self.pending = self.pending, []
         return Trigger("DECISION", reasons)
 
     def hold(self, trigger: Trigger) -> None:
@@ -394,8 +463,9 @@ class Conductor:
         return None
 
     def decide(self, trigger: Trigger, market: dict, rows: list[dict], open_ids: set[str],
-               now: datetime) -> CycleResult:
-        """Ask the head trader. Rows are the tradeable candidates (empty for OPENING)."""
+               now: datetime, book: dict | None = None, entries: str | None = None) -> CycleResult:
+        """Ask the head trader. Rows are the tradeable candidates (empty for OPENING or when no
+        entry is possible; `entries` then says why). `book` is the desk's P&L and positions."""
         if trigger.kind == "OPENING":
             rows = []
         rows = [{**r, "fits": self.day.fits(r["strategy"]) if self.day else None} for r in rows]
@@ -403,18 +473,14 @@ class Conductor:
         cand_ids = {r["candidate_id"] for r in rows}
         devil = None
         if trigger.kind == "DECISION":
-            old = timedelta(minutes=self.cfg.refresh_older_min)
-            notebooks = self.board.notebooks()
-            stale = {s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS
-                     if not notebooks.get(s, {}).get("paused")
-                     and (not notebooks.get(s, {}).get("at") or now - datetime.fromisoformat(notebooks[s]["at"]) >= old)}
-            self._run(stale, market, now)
+            self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
+                      older_than=timedelta(minutes=self.cfg.refresh_older_min))
             devil = self._devil(market, rows, now)
 
-        packet = self._desk_view(trigger, market, rows, open_ids, now, devil)
+        packet = self._desk_view(trigger, market, rows, open_ids, now, devil, book, entries)
         overridden = None
         try:
-            decision = _ask(self.trader, HEAD_TRADER_MESH, packet, TraderDecision, cand_ids | set(open_ids))
+            decision = _ask(self.trader, HEAD_TRADER, packet, TraderDecision, cand_ids | set(open_ids))
         except AgentOutputError as exc:
             decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
                                       thesis="Head trader reply failed validation.", invalidation="n/a")
@@ -428,7 +494,8 @@ class Conductor:
 
         self.mesh.record_decision(decision.model_dump(mode="json"), now)
         self.board.put("last_opus", now.isoformat(timespec="seconds"))
-        self.board.put("since", [])
+        with self._kv_lock:
+            self.board.put("since", [])
         self.board.put("seen", {s: self.board.notebook(s).get("msg") for s in SPECIALISTS})
         if trigger.kind == "OPENING":
             self.board.put("opening_opus", now.isoformat(timespec="seconds"))
@@ -457,7 +524,7 @@ class Conductor:
         p = round_floats(section_packet({**market, "TOP_CANDIDATE": target}, "devil"))
         p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the candidate in TOP_CANDIDATE"]))
         try:
-            view = _ask(self.analyst, f"{MESH_RULES}\n\n{MESH_ROLES['devil']}", p, MESH_SCHEMAS["devil"],
+            view = _ask(self.analyst, f"{RULES}\n\n{ROLES['devil']}", p, ANALYST_SCHEMAS["devil"],
                         {r["candidate_id"] for r in rows}, message_ids=self.mesh.visible_ids(p["DESK"])).model_dump(mode="json")
         except AgentOutputError as exc:
             self.mesh.record_abstain("devil", str(exc), now)
@@ -466,7 +533,7 @@ class Conductor:
         return view
 
     def _desk_view(self, trigger: Trigger, market: dict, rows: list[dict], open_ids: set[str], now: datetime,
-                   devil: dict | str | None) -> dict:
+                   devil: dict | str | None, book: dict | None = None, entries: str | None = None) -> dict:
         notebooks = self.board.notebooks()
         seen = self.board.get("seen", {})
         desk = {}
@@ -482,7 +549,10 @@ class Conductor:
         live = [w for w in self.watches.all() if w.status in ("LIVE", "PROPOSED")]
         packet = {
             "HEADER": {"KIND": trigger.kind, "TIME": _hhmm(now), "SNAP": self.mesh.snap(), "TRIGGER": trigger.reasons,
-                       "DATA_HEALTH": "STALE: " + ", ".join(stale) if stale else "OK"},
+                       "DATA_HEALTH": "STALE: " + ", ".join(stale) if stale else "OK",
+                       "ENTRIES": entries or "OPEN"},
+            # Python's P&L and positions: day P&L against the stop and the target, each position's MTM.
+            "BOOK": book,
             "SINCE_YOU_LOOKED": self._since() + self._wall_moves(market, now),
             "DESK": {**desk, "COVERAGE": self.coverage(now)},
             "BRIEF": {"t": brief["t"][11:16], "id": brief["id"], "text": brief["say"]} if brief else None,

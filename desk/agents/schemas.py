@@ -40,13 +40,13 @@ class Kind(str, Enum):
 # Kinds an analyst may post from its own reply; the rest belong to the lead, the head trader or Python.
 ANALYST_KINDS = {Kind.OBS, Kind.CLAIM, Kind.SUPPORT, Kind.CHALLENGE, Kind.ASK, Kind.ANSWER}
 # Who can be addressed on the board.
-AGENTS = ("price", "chain", "vol", "breadth", "event", "devil", "lead", "opus")
+AGENTS = ("price", "chain", "vol", "breadth", "devil", "lead", "opus")
 
 
 class Note(_Strict):
     """A message an analyst posts to the board. Python adds id, time and snapshot."""
     k: Kind
-    to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, event, devil, lead, opus), or null for the whole desk")
+    to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, devil, lead, opus), or null for the whole desk")
     re: str | None = Field(default=None, description="id of the board message this replies to, e.g. 'm38'")
     refs: list[str] = Field(default_factory=list, max_length=6, description="feature ids the point rests on")
     say: str = Field(max_length=400, description="the point and its reason; numbers only if copied from the packet")
@@ -111,10 +111,6 @@ class VolStance(str, Enum):
     NEUTRAL = "NEUTRAL"
 
 
-class VolView(AnalystBase):
-    vol_view: VolStance
-
-
 class Confirms(str, Enum):
     YES = "YES"
     NO = "NO"
@@ -132,13 +128,8 @@ class Size(str, Enum):
     NONE = "NONE"
 
 
-class EventView(AnalystBase):
-    event_flags: list[str] = Field(description="event ids from the packet's EV.* features")
-    recommend_size: Size
-
-
 class VolEventView(AnalystBase):
-    """The mesh desk's merged vol-and-event seat."""
+    """The volatility seat, which also covers scheduled events and size."""
     vol_view: VolStance
     event_flags: list[str] = Field(description="event ids from the packet's EV.* features")
     recommend_size: Size
@@ -204,11 +195,7 @@ class TraderDecision(_Strict):
 ANALYST_SCHEMAS: dict[str, type[AnalystBase]] = {
     "price": PriceView,
     "chain": ChainView,
-    "vol": VolView,
+    "vol": VolEventView,
     "breadth": BreadthView,
-    "event": EventView,
     "devil": DevilsAdvocate,
 }
-# The mesh desk merges event into vol (config/events.yaml is usually empty).
-MESH_SCHEMAS: dict[str, type[AnalystBase]] = {**{k: v for k, v in ANALYST_SCHEMAS.items() if k != "event"},
-                                              "vol": VolEventView}

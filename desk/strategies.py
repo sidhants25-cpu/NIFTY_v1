@@ -21,7 +21,7 @@ stops usually exit earlier, but gaps and fast markets can blow through stops.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import product
 from pathlib import Path
 
@@ -89,6 +89,23 @@ class Candidate:
         d = asdict(self)
         d["legs"] = [f"{l['action']} {l['strike']:.0f}{l['side']} @{l['price']:.2f}" for l in d["legs"]]
         return d
+
+    def resized(self, lots: int, costs: dict) -> "Candidate":
+        """The same structure at `lots`: max loss/profit, EV and costs recomputed for the new
+        quantity (charges include a flat fee per order, so they do not scale with lots)."""
+        if lots == self.lots:
+            return self
+        old_qty, qty = max(self.lots, 1) * self.lot_size, lots * self.lot_size
+        new_costs = round_trip_costs(self.legs, qty, costs)
+        unit_loss = (self.max_loss - self.costs) / old_qty
+        unit_ev = (self.ev_after_costs + self.costs) / old_qty
+        max_loss = round(unit_loss * qty + new_costs, 2)
+        max_profit = None
+        if self.max_profit is not None:
+            max_profit = round((self.max_profit + self.costs) / old_qty * qty - new_costs, 2)
+        return replace(self, lots=lots, costs=round(new_costs, 2), max_loss=max_loss, max_profit=max_profit,
+                       ev_after_costs=round(unit_ev * qty - new_costs, 2),
+                       reward_risk=self.reward_risk if max_profit is None else round(max_profit / max_loss, 3))
 
 
 

@@ -1,7 +1,7 @@
 """What each agent is shown from the desk board, and what the desk keeps from its reply.
 
 lens()    the DESK section added to an agent's packet on every call:
-            WAKE               why it was called (ROUND for the 15-minute round; reasons on the mesh desk)
+            WAKE               why it was called (its heartbeat, a watch, a question, a change)
             MANDATE            the head trader's standing instruction to it, if any
             NOTEBOOK           its own stance, conviction, hypotheses and last review time
             SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now]
@@ -28,8 +28,7 @@ from desk.history import SnapshotLog
 log = logging.getLogger(__name__)
 
 # The view field that is the agent's stance in its notebook and on the tape.
-STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend",
-          "event": "recommend_size"}
+STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend"}
 CHANGES_KEPT = 20
 SKIP_IN_CHANGES = ("HIST_", "DATA", "DESK")
 MSG_ID = re.compile(r"^m\d+$")
@@ -58,7 +57,7 @@ class Mesh:
 
     # --- what an agent sees ----------------------------------------------------------
 
-    def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "ROUND") -> dict:
+    def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "HEARTBEAT") -> dict:
         nb = self.board.notebook(role)
         now_values = flatten(market)
         out: dict[str, Any] = {"WAKE": wake}

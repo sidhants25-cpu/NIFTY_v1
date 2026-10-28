@@ -17,7 +17,14 @@ CANDLE_COLUMNS = ["ts", "open", "high", "low", "close", "volume", "oi"]
 
 
 class UpstoxError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def auth(self) -> bool:
+        """The token is missing, expired or not allowed: retrying cannot fix it."""
+        return self.status in (401, 403)
 
 
 class UpstoxClient:
@@ -42,7 +49,7 @@ class UpstoxClient:
             break
         body = resp.json() if resp.content else {}
         if resp.status_code != 200 or body.get("status") != "success":
-            raise UpstoxError(f"GET {path} -> {resp.status_code}: {body.get('errors') or body}")
+            raise UpstoxError(f"GET {path} -> {resp.status_code}: {body.get('errors') or body}", resp.status_code)
         return body["data"]
 
     # --- market data feed ---------------------------------------------------
@@ -96,6 +103,18 @@ class UpstoxClient:
         data = self._get("/v3/market-quote/ltp", {"instrument_key": ",".join(instrument_keys)})
         # Response is keyed "NSE_INDEX:Nifty 50"; instrument_token carries the real key.
         return {q["instrument_token"]: float(q["last_price"]) for q in data.values()}
+
+    def quotes(self, instrument_keys: list[str]) -> dict[str, dict[str, float | None]]:
+        """Best bid/ask, LTP and OI per instrument key (v2 full market quote, up to 500 keys).
+        The desk's fallback for open positions' legs when the websocket feed is down."""
+        data = self._get("/v2/market-quote/quotes", {"instrument_key": ",".join(instrument_keys)})
+        out = {}
+        for q in data.values():
+            depth = q.get("depth") or {}
+            bid = next((d.get("price") for d in depth.get("buy") or [] if d.get("price")), None)
+            ask = next((d.get("price") for d in depth.get("sell") or [] if d.get("price")), None)
+            out[q["instrument_token"]] = {"bid": bid, "ask": ask, "ltp": q.get("last_price"), "oi": q.get("oi")}
+        return out
 
     # --- options --------------------------------------------------------------
 

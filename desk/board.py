@@ -68,6 +68,9 @@ class Board:
              re: str | None = None, refs: dict[str, Any] | None = None, c: str | None = None) -> str:
         """Add a message and return its id ("m1", "m2", ... per day)."""
         with self._lock, self._db:
+            # The desk and scripts.trader are separate processes: take the write lock before
+            # reading the next id, so two posts can never pick the same one.
+            self._db.execute("BEGIN IMMEDIATE")
             parent = self._msg(re) if re else None
             if re and parent is None:
                 raise KeyError(f"unknown message {re!r}")

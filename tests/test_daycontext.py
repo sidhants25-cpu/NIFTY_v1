@@ -6,7 +6,7 @@ import pytest
 from desk.agents.daycontext import DayContext, load_plan, yesterday_summary
 from desk.agents.schemas import TraderDecision
 from desk.agents.validator import AgentOutputError, validate
-from tests.test_runner import make_desk, picking_trader
+from tests.test_runner import ask, make_desk, picking_trader
 from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 
 DAY = date(2026, 10, 28)
@@ -85,7 +85,7 @@ def test_trader_carry_fields_are_number_checked():
         validate({**ok, "watch": "target 23999"}, TraderDecision, packet, set())
 
 
-def test_desk_round_carries_plan_and_notes(inputs, tmp_path):
+def test_desk_request_carries_plan_and_notes(inputs, tmp_path):
     inputs.events = []
     seen = []
     base = picking_trader()
@@ -97,11 +97,11 @@ def test_desk_round_carries_plan_and_notes(inputs, tmp_path):
 
     desk, book = make_desk(inputs, trader)
     desk.day = _ctx(tmp_path, {**PLAN, "for": inputs.now.date().isoformat()})
-    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    out = ask(desk, inputs, set(book))
     assert "DAY_PLAN" in seen[0] and seen[0]["TRADER_STATE"]["view"] is None
     assert out.built.market["PLAN_LEVELS"]["LEVELS"][0] == ["S", 22497.7]
     assert desk.day.state["view"]["text"] == "range day"
     if out.entered:
         assert out.entered.cand.candidate_id in desk.day.state["pos"]
-    desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    ask(desk, inputs, set(book))
     assert seen[-1]["TRADER_STATE"]["recent"][0]["view"] == "range day"

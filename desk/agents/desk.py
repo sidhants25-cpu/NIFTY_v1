@@ -1,36 +1,31 @@
-"""One decision cycle: analysts in parallel -> head trader -> validated decision + journal."""
+"""What every agent call shares: packet sections, rounding, the validated ask with one retry,
+the guard that turns an impossible decision into NO_TRADE, and the journal.
+The desk itself (who is called when) is desk.agents.conductor."""
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pydantic import BaseModel
 
-from desk.agents.prompts import HEAD_TRADER, ROLES, RULES
-from desk.agents.schemas import ANALYST_SCHEMAS, Action, Size, TraderDecision
-from desk.agents.validator import AgentOutputError, validate
 from desk.agents.llm import Transport
-
-if TYPE_CHECKING:
-    from desk.agents.mesh import Mesh
+from desk.agents.schemas import Action, Size, TraderDecision
+from desk.agents.validator import AgentOutputError, validate
 
 log = logging.getLogger(__name__)
 
-# Which packet sections each analyst sees.
-# HIST_* (the day's series, desk.history) and DATA (input ages, desk.marketdata) are added
-# by the live desk; sections missing from a packet are simply left out.
+# Which packet sections each analyst sees. HIST_* (the day's series, desk.history) and DATA
+# (input ages, desk.marketdata) come from the live desk; missing sections are left out.
 SECTIONS = {
     "price": ["PX", "BR_SUMMARY", "REGIME", "PLAN_LEVELS", "HIST_PX", "DATA"],
     "chain": ["OC", "SPOT", "REGIME", "PLAN_LEVELS", "HIST_OC", "DATA"],
     "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME", "HIST_VOL", "DATA"],
     "breadth": ["BR", "SPOT", "REGIME", "HIST_BR", "DATA"],
-    "event": ["EV", "VOL", "REGIME", "DATA"],
     "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE", "DATA"],
 }
 
@@ -92,68 +87,6 @@ def guard(decision: TraderDecision, cand_ids: set[str], open_ids: set[str],
         decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
                                   thesis=decision.thesis, invalidation=decision.invalidation)
     return decision, overridden
-
-
-def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: Transport,
-              now: datetime, open_position_ids: set[str] = frozenset(),
-              journal_dir: str | Path | None = None, context: dict | None = None,
-              mesh: Mesh | None = None) -> CycleResult:
-    """market: sectioned feature dict built by Python. candidates: tradeable rows (table_row()).
-    context: extra trader-packet sections (DAY_PLAN, TRADER_STATE from desk.agents.daycontext).
-    mesh: the desk board (desk.agents.mesh); each analyst then also gets its DESK section, and
-    its review, posts and notebook are kept."""
-    market = round_floats(market)
-    candidates = round_floats(candidates)
-    cand_ids = {c["candidate_id"] for c in candidates}
-    if candidates:
-        market = {**market, "TOP_CANDIDATE": candidates[0]}
-
-    roles = [r for r in ROLES if r != "devil" or candidates]
-    packets = {r: section_packet(market, r) for r in roles}
-    replies: dict[str, set[str]] = {}
-    if mesh:
-        for r in roles:
-            packets[r]["DESK"] = round_floats(mesh.lens(r, market, SECTIONS[r]))
-            replies[r] = mesh.visible_ids(packets[r]["DESK"])
-
-    def run(role: str):
-        try:
-            view = _ask(analyst, f"{RULES}\n\n{ROLES[role]}", packets[role], ANALYST_SCHEMAS[role], cand_ids,
-                        message_ids=replies.get(role))
-            return role, view.model_dump(mode="json")
-        except AgentOutputError as exc:
-            log.warning("analyst %s abstained: %s", role, exc)
-            return role, f"ABSTAIN: {exc}"
-
-    with ThreadPoolExecutor(max_workers=len(roles)) as pool:
-        views = dict(pool.map(run, roles))
-    if mesh:
-        for r in roles:  # in role order, so board ids do not depend on which call finished first
-            if isinstance(views[r], dict):
-                mesh.record_view(r, views[r], packets[r], now)
-            else:
-                mesh.record_abstain(r, views[r], now)
-
-    trader_packet = {"REGIME": market.get("REGIME"), "ANALYSTS": views, "CANDIDATES": candidates,
-                     "OPEN_POSITIONS": sorted(open_position_ids), "TIME": now.strftime("%H:%M"),
-                     **({"DATA": market["DATA"]} if "DATA" in market else {}), **(context or {})}
-    overridden = None
-    try:
-        decision = _ask(trader, HEAD_TRADER, trader_packet, TraderDecision, cand_ids | set(open_position_ids))
-    except AgentOutputError as exc:
-        decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
-                                  thesis="Head trader reply failed validation.", invalidation="n/a")
-        overridden = f"trader reply invalid: {exc}"
-
-    decision, overridden = guard(decision, cand_ids, set(open_position_ids), overridden)
-
-    if mesh:
-        mesh.record_decision(decision.model_dump(mode="json"), now)
-    result = CycleResult(now, views, decision, overridden,
-                         {r: packet_hash(p) for r, p in packets.items()} | {"trader": packet_hash(trader_packet)})
-    if journal_dir:
-        _journal(result, trader_packet, journal_dir, market)
-    return result
 
 
 def _journal(result: CycleResult, trader_packet: dict, journal_dir: str | Path, market: dict | None = None) -> None:

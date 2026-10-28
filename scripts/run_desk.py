@@ -3,14 +3,19 @@
 Usage:  python -m scripts.run_desk
 Needs .env (UPSTOX_ACCESS_TOKEN, OpenCode Go settings). With the default
 DESK_TRADER_BACKEND=interactive, keep a Claude Code session open in this folder
-running `/loop 1m /desk-round` so each round gets a head-trader decision.
+running `/loop 1m /desk-round` so each head-trader request gets a decision.
+
+Every minute: a snapshot, then the mesh's Python side (orders, watches, wakes; never waits on
+a model), then its model calls whenever the previous ones have finished. Every 10 seconds:
+marks, stops, targets and kill switches. The feed is supervised: restarted if it dies, and
+while it is down the open legs are marked from REST quotes.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime, time, timedelta
-from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -25,11 +30,11 @@ from desk.bars import BarBuilder
 from desk.config import ROOT, access_token, load_free_float_shares, load_settings
 from desk.board import Board
 from desk.history import SnapshotLog, history_sections
-from desk.marketdata import (ChainCache, data_health, intraday_5m, overlay_live, previous_5m, seed_today,
-                             stale_limits)
+from desk.marketdata import (ChainCache, QuoteBook, data_health, intraday_5m, overlay_live, previous_5m,
+                             seed_today, stale_limits)
 from desk.regime import load_regime_config
-from desk.runner import CycleOutcome, Desk
-from desk.snapshot import Inputs, build
+from desk.runner import Desk
+from desk.snapshot import Inputs
 from desk.store import MarketState, TickLog
 from desk.strategies import load_costs
 from desk.upstox.client import UpstoxClient
@@ -39,20 +44,12 @@ from desk.watches import Watches
 
 log = logging.getLogger("run_desk")
 
-FIRST_CYCLE, LAST_CYCLE, CYCLE_EVERY = time(9, 30), time(14, 30), timedelta(minutes=15)
 EXIT_CHECK_S = 10
+FEED_RESTART_S = 30          # a dead feed task is restarted after this long
+REST_QUOTES_EVERY_S = 5      # while the feed is down, open legs are re-quoted over REST this often
 # The feature clock builds one snapshot a minute, just after the feed's once-a-minute OI batch
 # (around second 40 in the 2026-10-28 tick log).
 FEATURE_FROM, FEATURE_UNTIL, FEATURE_SECOND = time(9, 16), time(15, 30), 45
-
-
-def cycle_times(day) -> list[datetime]:
-    t = datetime.combine(day, FIRST_CYCLE)
-    out = []
-    while t.time() <= LAST_CYCLE:
-        out.append(t)
-        t += CYCLE_EVERY
-    return out
 
 
 def todays_events(now: datetime) -> list[dict]:
@@ -70,8 +67,8 @@ def load_groups() -> dict[str, list[str]]:
         return {k.upper(): list(v) for k, v in (yaml.safe_load(fh) or {}).items()}
 
 
-def stocks_frame(state: MarketState, universe, cfg) -> tuple[pd.DataFrame, str]:
-    shares = load_free_float_shares()
+def stocks_frame(state: MarketState, universe, cfg, shares: dict[str, float]) -> tuple[pd.DataFrame, str]:
+    """Live constituent quotes with free-float weights; `shares` is read once at start (NIFTY_FF.xlsx)."""
     rows = []
     missing = []
     for r in universe.constituents.itertuples():
@@ -104,19 +101,24 @@ async def main() -> None:
     fcfg = cfg["feed"]
     limits = stale_limits(cfg)
     groups = load_groups()
+    # Read once per session: edits to the workbook or the events file need a restart.
+    shares = load_free_float_shares()
+    events = todays_events(now)
 
     state = MarketState()
     ticks = TickLog(cfg["storage"]["dir"], cfg["storage"]["flush_every_s"])
     bars = BarBuilder()
+    feed: MarketFeed | None = None
 
     def on_tick(t: dict) -> None:
         state.apply(t)
         ticks.append(t)
         bars.apply(t)
 
-    def quote(key: str) -> tuple[float, float]:
-        t = state.get(key) or {}
-        return float(t.get("bid") or 0.0), float(t.get("ask") or 0.0)
+    def feed_live() -> bool:
+        return feed is not None and feed.connected.is_set() and state.price_age_s(universe.index_key) <= limits["spot"]
+
+    quotes = QuoteBook(state, feed_live)
 
     store = Path(cfg["storage"]["dir"])
     snapshots = SnapshotLog(store / "desk" / "snapshots" / f"{now:%Y-%m-%d}.jsonl")
@@ -134,20 +136,18 @@ async def main() -> None:
     if plan is None:
         log.warning("no day plan for %s (run scripts.morning_brief before the open); trading without one", now.date())
     day = DayContext(store / "desk" / "trader_state" / f"{now:%Y-%m-%d}.json", now.date(), plan)
-    desk = Desk(cfg, regime_cfg, load_costs(), analyst_transport_from_env(), trader_transport_from_env(),
-                quote=quote, tick_age=state.age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
+    trader = trader_transport_from_env()
+    decide_within = float(getattr(trader, "deadline_s", None) or getattr(trader, "timeout_s", None)
+                          or os.environ.get("DESK_TRADER_DEADLINE_S", "300"))
+    desk = Desk(cfg, regime_cfg, load_costs(), analyst_transport_from_env(), trader,
+                quote=quotes, tick_age=state.age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
                 journal_dir=str(store / "journal"), state_path=str(store / "desk" / "state.json"), day=day,
-                extra_sections=history, mesh=Mesh(board, snapshots))
+                extra_sections=history, mesh=Mesh(board, snapshots), decide_within_s=decide_within)
+    desk.quote_source = quotes.source
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
-
-    # Mesh desk: agents wake for a reason and the head trader is asked when something changed;
-    # otherwise the 15-minute rounds.
-    conductor = None
-    if (cfg.get("mesh") or {}).get("enabled"):
-        conductor = Conductor(board, desk.mesh, Watches(store / "desk" / "desk.db", now.date()), desk.analyst,
-                              desk.trader, day, MeshConfig.from_cfg(cfg), journal_dir=store / "journal")
-        log.info("mesh desk: specialists wake on watches, questions, changes and a heartbeat")
+    conductor = Conductor(board, desk.mesh, Watches(store / "desk" / "desk.db", now.date()), desk.analyst,
+                          desk.trader, day, MeshConfig.from_cfg(cfg), journal_dir=store / "journal")
 
     def open_legs() -> set[str]:
         """Legs of open positions stay on the feed even after the strike window re-centres."""
@@ -156,7 +156,9 @@ async def main() -> None:
 
     # Restored before the feed starts, so resumed positions' legs are in the first subscription.
     feed = MarketFeed(client, universe, cfg, on_tick, pinned=open_legs)
-    asyncio.create_task(feed.run(spot0))
+    loop = asyncio.get_running_loop()
+    feed_task = asyncio.create_task(feed.run(spot0))
+    feed_started, feed_error = loop.time(), None
     await asyncio.wait_for(feed.connected.wait(), timeout=60)
 
     # Once per session, in worker threads so exit checks never wait on the network:
@@ -189,14 +191,11 @@ async def main() -> None:
 
     asyncio.create_task(every(fcfg.get("chain_refresh_s", 180), chains.refresh))
     asyncio.create_task(every(fcfg.get("reconcile_every_s", 300), seed_today, client, bars, seed_keys))
-
-    pending = [] if conductor else [t for t in cycle_times(now.date()) if t > now]
-    log.info("desk up: lot %d, expiry %s, %s", lot_size, expiry,
-             "mesh mode" if conductor else f"{len(pending)} cycles left today")
+    log.info("desk up: lot %d, expiry %s, head trader has %.0fs to decide", lot_size, expiry, decide_within)
 
     def gather(now: datetime) -> Inputs:
         """Everything a snapshot needs, from memory only (no network)."""
-        stocks, wsrc = stocks_frame(state, universe, cfg)
+        stocks, wsrc = stocks_frame(state, universe, cfg, shares)
         chain, chain_age = chains.get()
         if chain is None:
             raise RuntimeError("no option chain fetched yet")
@@ -212,87 +211,101 @@ async def main() -> None:
             vix_now=float((state.get(universe.vix_key) or {}).get("ltp") or vix_daily["close"].iloc[-1]),
             chain=overlay_live(chain, state, limits["option_oi"]),
             expiry=datetime.combine(expiry, time()), fut_expiry=datetime.combine(fut.expiry_date, time()),
-            stocks=stocks, weights_source=wsrc, events=todays_events(now), groups=groups, health=health,
+            stocks=stocks, weights_source=wsrc, events=events, groups=groups, health=health,
         )
 
-    def open_ids() -> set[str]:
-        with desk.lock:
-            return {p.cand.candidate_id for p in desk.broker.open}
+    work_task: asyncio.Task | None = None
+    opus_task: asyncio.Task | None = None
+    snap_task: asyncio.Task | None = None
+    rest_task: asyncio.Task | None = None
+
+    def serve(trigger: Trigger, x: Inputs, built) -> None:
+        """Ask the head trader now, or hold the reasons until the open request is answered."""
+        nonlocal opus_task
+        if opus_task is None or opus_task.done():
+            opus_task = asyncio.create_task(opus_round(trigger, x, built))
+        else:
+            conductor.hold(trigger)
 
     async def snapshot(now: datetime) -> None:
+        nonlocal work_task
         try:
             x = gather(now)
-            # The mesh desk's minute is a full packet (history, plan levels, scenarios); the
-            # rounds desk only logs the features.
-            built = await asyncio.to_thread(desk.prepare if conductor else partial(build, regime_cfg=regime_cfg), x)
+            built = await asyncio.to_thread(desk.prepare, x)
             sid = snapshots.append(now, built.market)
             desk.observe_regime(built.regime.trend)
             log.debug("snapshot %s: %s", sid, built.market.get("DATA", {}).get("STATUS"))
         except Exception as exc:
             log.warning("snapshot %s skipped: %s", now.strftime("%H:%M"), exc)
             return
-        nonlocal tick_task
-        if conductor and (tick_task is None or tick_task.done()):
-            tick_task = asyncio.create_task(mesh_minute(now, x, built))
-
-    async def mesh_minute(now: datetime, x: Inputs, built) -> None:
-        nonlocal opus_task
+        # Nothing open and no entry possible for the rest of today: the agents stand down.
+        quiet = desk.done_for_the_day(now) and not desk.open_ids()
         try:
-            res = await asyncio.to_thread(conductor.tick, built.market, now, open_ids())
+            obs = await asyncio.to_thread(conductor.observe, built.market, now, desk.open_ids(), quiet)
         except Exception:
-            log.exception("mesh minute %s failed", now.strftime("%H:%M"))
+            log.exception("mesh minute %s: observe failed", now.strftime("%H:%M"))
             return
-        if res.woken or res.fired:
-            log.info("mesh %s: woke %s, watches fired %s", now.strftime("%H:%M"), sorted(res.woken),
-                     [w.id for w in res.fired])
-        if res.trigger:
-            if opus_task is None or opus_task.done():
-                opus_task = asyncio.create_task(opus_round(res.trigger, now, x, built))
-            else:
-                conductor.hold(res.trigger)
+        if obs.fired:
+            log.info("mesh %s: watches fired %s", now.strftime("%H:%M"), [w.id for w in obs.fired])
+        position = conductor.position_trigger()
+        if position:
+            serve(position, x, built)
+        if work_task is None or work_task.done():
+            work_task = asyncio.create_task(mesh_work(now, x, built))
 
-    async def opus_round(trigger: Trigger, now: datetime, x: Inputs, built) -> None:
+    async def mesh_work(now: datetime, x: Inputs, built) -> None:
         try:
-            cands, ok = await asyncio.to_thread(desk.offer, built, x, lot_size, feed.subs.all_keys())
-            rows = [c.table_row() for c in ok]
-            agents = await asyncio.to_thread(conductor.decide, trigger, built.market, rows, open_ids(), now)
-            out = CycleOutcome(built, cands, agents)
-            exec_now = datetime.now(IST).replace(tzinfo=None)
-            d = agents.decision
-            await asyncio.to_thread(desk.execute, out, ok, exec_now, built, conductor.coverage(exec_now),
-                                    conductor.fits_off(d))
-            if out.entered:
-                conductor.position_watches(d, out.entered.cand.candidate_id, built.market, exec_now)
-            log.info("request %s (%s): %s %s%s", now.strftime("%H:%M"), "; ".join(trigger.reasons), d.action.value,
-                     d.candidate_id or "", f" refused: {out.blocked}" if out.blocked else "")
+            res = await asyncio.to_thread(conductor.work, built.market, now)
+        except Exception:
+            log.exception("mesh work %s failed", now.strftime("%H:%M"))
+            return
+        if res.woken:
+            log.info("mesh %s: woke %s", now.strftime("%H:%M"), sorted(res.woken))
+        if res.trigger:
+            serve(res.trigger, x, built)
+
+    async def opus_round(trigger: Trigger, x: Inputs, built) -> None:
+        try:
+            out = await asyncio.to_thread(desk.request, conductor, trigger, built, x, lot_size, feed.subs.all_keys(),
+                                          lambda: datetime.now(IST).replace(tzinfo=None))
+            d = out.agents.decision
+            log.info("request %s (%s): %s %s%s%s", x.now.strftime("%H:%M"), "; ".join(trigger.reasons),
+                     d.action.value, d.candidate_id or "", f" refused: {out.blocked}" if out.blocked else "",
+                     f" (no candidates: {out.entries})" if out.entries else "")
         except Exception:
             log.exception("head-trader request failed; desk stays in its current positions")
 
-    async def run_round(now: datetime) -> None:
+    async def rest_quotes(legs: set[str]) -> None:
         try:
-            x = gather(now)
-            streamable = feed.subs.all_keys()
-            out = await asyncio.to_thread(desk.decision_cycle, x, lot_size, streamable)
-            r = out.built.regime
-            log.info("cycle %s: %s/%s/%s -> %s %s", now.strftime("%H:%M"), r.trend.value, r.vol.value,
-                     r.positioning.value, out.agents.decision.action.value, out.agents.decision.candidate_id or "")
-        except Exception:
-            log.exception("decision cycle failed; desk stays in its current positions")
+            n = await asyncio.to_thread(quotes.refresh, client.quotes, sorted(legs))
+            log.warning("feed down: %d of %d open legs quoted over REST", n, len(legs))
+        except Exception as exc:
+            log.error("feed down and REST quotes failed (exits run on the last feed quotes): %s", exc)
 
-    # A round can wait minutes for the head trader, so it runs as a task and this loop
-    # keeps marking positions and firing stops meanwhile. One round at a time; the feature
-    # clock runs alongside it.
-    cycle_task: asyncio.Task | None = None
-    tick_task: asyncio.Task | None = None
-    opus_task: asyncio.Task | None = None
-    snap_task: asyncio.Task | None = None
+    # Exit checks run here every 10 seconds; snapshots, the mesh and head-trader requests run as
+    # tasks alongside, so nothing waits on a model or the network.
     last_snap: datetime | None = None
+    last_rest = 0.0
     while True:
         now = datetime.now(IST).replace(tzinfo=None)
+        # Feed supervision: a feed task that died (e.g. a refused token) is restarted.
+        if feed_task.done():
+            if feed_error is None:
+                feed_error = repr(feed_task.exception()) if not feed_task.cancelled() else "cancelled"
+                log.error("market feed stopped: %s; restarting in %ds", feed_error, FEED_RESTART_S)
+            if loop.time() - feed_started >= FEED_RESTART_S:
+                spot = (state.get(universe.index_key) or {}).get("ltp") or spot0
+                feed_task, feed_started, feed_error = asyncio.create_task(feed.run(spot)), loop.time(), None
+        legs = open_legs()
+        if legs and not feed_live() and loop.time() - last_rest >= REST_QUOTES_EVERY_S \
+                and (rest_task is None or rest_task.done()):
+            last_rest = loop.time()
+            rest_task = asyncio.create_task(rest_quotes(legs))
         spot = (state.get(universe.index_key) or {}).get("ltp")
         desk.manage_exits(now, spot)
-        write_status(desk.status(now))
-        idle = all(t is None or t.done() for t in (cycle_task, tick_task, opus_task))
+        write_status({**desk.status(now), "feed": "LIVE" if feed_live() else f"DOWN {feed_error or ''}".strip(),
+                      "quotes": quotes.source()})
+        idle = all(t is None or t.done() for t in (snap_task, work_task, opus_task))
         if now.time() >= time(15, 20) and not desk.broker.open and idle:
             break
         minute = now.replace(second=0, microsecond=0)
@@ -300,9 +313,6 @@ async def main() -> None:
                 and (snap_task is None or snap_task.done())):
             last_snap = minute
             snap_task = asyncio.create_task(snapshot(now))
-        if pending and now >= pending[0] and idle:
-            pending.pop(0)
-            cycle_task = asyncio.create_task(run_round(now))
         await asyncio.sleep(EXIT_CHECK_S)
 
     ticks.flush()

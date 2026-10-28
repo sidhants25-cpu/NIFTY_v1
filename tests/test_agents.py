@@ -3,10 +3,13 @@ from datetime import datetime
 
 import pytest
 
-from desk.agents.desk import run_cycle
+from desk.agents.conductor import Conductor, MeshConfig, Trigger
 from desk.agents.llm import api_schema
+from desk.agents.mesh import Mesh
 from desk.agents.schemas import PriceView, TraderDecision
 from desk.agents.validator import AgentOutputError, foreign_numbers, packet_numbers, validate
+from desk.board import Board
+from desk.watches import Watches
 
 MARKET = {
     "SPOT": {"PX.SPOT": 25512.35},
@@ -57,19 +60,18 @@ VIEWS = {
     "chain": {"bias": "BULL", "conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "Puts defended.",
               "support_strike_ref": "PUT_WALL_1", "resistance_strike_ref": "CALL_WALL_1",
               "positioning": "PUT_SUPPORTED"},
-    "vol": {"vol_view": "SELL_PREMIUM", "conviction": "MED", "evidence": ["VOL.VRP"], "rationale": "IV rich."},
+    "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "FULL", "conviction": "MED",
+            "evidence": ["VOL.VRP"], "rationale": "IV rich."},
     "breadth": {"confirms_trend": "YES", "leaders": ["HDFCBANK"], "conviction": "MED",
                 "evidence": ["BR.PCT_ADVANCING"], "rationale": "Heavyweights lead."},
-    "event": {"event_flags": [], "recommend_size": "FULL", "conviction": "LOW", "evidence": ["EV.HOURS_TO_EXPIRY"],
-              "rationale": "No events today."},
     "devil": {"target_candidate_id": CID, "strongest_objection_ref": "TOP_CANDIDATE.max_loss",
               "conviction": "LOW", "evidence": ["OC.PUT_WALLS"], "rationale": "Loss is large vs credit."},
 }
 
 
 ROLE_MARKERS = {"price": "price and futures analyst", "chain": "options-chain analyst",
-                "vol": "volatility analyst", "breadth": "breadth analyst",
-                "event": "event and risk analyst", "devil": "devil's advocate"}
+                "vol": "volatility and event analyst", "breadth": "breadth analyst",
+                "devil": "devil's advocate"}
 
 
 def fake_analyst(bad_role=None):
@@ -90,28 +92,38 @@ ENTER = {"action": "ENTER", "candidate_id": CID, "size_choice": "FULL",
          "invalidation": "Spot closes below PUT_WALL_1."}
 
 
-def test_cycle_enters_valid_candidate(tmp_path):
-    r = run_cycle(MARKET, CANDS, fake_analyst(), fake_trader(ENTER), NOW, journal_dir=tmp_path)
+def ask_desk(tmp_path, analyst, trader, cands=CANDS, journal_dir=None):
+    """One head-trader request on a fresh desk: every specialist refreshes, the devil attacks
+    the top candidate, then the head trader decides."""
+    b = Board(tmp_path / "desk.db", NOW.date())
+    b.put("opening_opus", NOW.isoformat())
+    c = Conductor(b, Mesh(b), Watches(tmp_path / "desk.db", NOW.date()), analyst, trader, None, MeshConfig(),
+                  journal_dir=journal_dir)
+    return c.decide(Trigger("DECISION", ["TEST"]), MARKET, cands, set(), NOW)
+
+
+def test_request_enters_valid_candidate(tmp_path):
+    r = ask_desk(tmp_path, fake_analyst(), fake_trader(ENTER), journal_dir=tmp_path / "journal")
     assert r.decision.action.value == "ENTER" and r.overridden is None
-    assert all(isinstance(v, dict) for v in r.views.values())
-    line = json.loads((tmp_path / "2026-10-28.jsonl").read_text().splitlines()[0])
-    assert line["decision"]["candidate_id"] == CID and len(line["hashes"]) == 7
+    assert set(r.views) == {"price", "chain", "vol", "breadth", "devil"}
+    line = json.loads((tmp_path / "journal" / "2026-10-28.jsonl").read_text().splitlines()[0])
+    assert line["decision"]["candidate_id"] == CID and "trader" in line["hashes"]
 
 
-def test_analyst_inventing_numbers_abstains():
-    r = run_cycle(MARKET, CANDS, fake_analyst(bad_role="price"), fake_trader(ENTER), NOW)
-    assert r.views["price"].startswith("ABSTAIN")
+def test_analyst_inventing_numbers_abstains(tmp_path):
+    r = ask_desk(tmp_path, fake_analyst(bad_role="price"), fake_trader(ENTER))
+    assert "price" not in r.views and "chain" in r.views
 
 
-def test_trader_cannot_pick_unknown_candidate_or_invent_numbers():
-    r = run_cycle(MARKET, CANDS, fake_analyst(), fake_trader({**ENTER, "candidate_id": "S1:made-up"}), NOW)
+def test_trader_cannot_pick_unknown_candidate_or_invent_numbers(tmp_path):
+    r = ask_desk(tmp_path / "a", fake_analyst(), fake_trader({**ENTER, "candidate_id": "S1:made-up"}))
     assert r.decision.action.value == "NO_TRADE" and "invalid" in r.overridden
-    r = run_cycle(MARKET, CANDS, fake_analyst(), fake_trader({**ENTER, "thesis": "Expect 0.7% rally."}), NOW)
+    r = ask_desk(tmp_path / "b", fake_analyst(), fake_trader({**ENTER, "thesis": "Expect 0.7% rally."}))
     assert r.decision.action.value == "NO_TRADE"
 
 
-def test_no_candidates_means_no_devil_and_no_entry():
-    r = run_cycle(MARKET, [], fake_analyst(), fake_trader(ENTER), NOW)
+def test_no_candidates_means_no_devil_and_no_entry(tmp_path):
+    r = ask_desk(tmp_path, fake_analyst(), fake_trader(ENTER), cands=[])
     assert "devil" not in r.views and r.decision.action.value == "NO_TRADE"
 
 

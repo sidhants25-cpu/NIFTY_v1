@@ -11,7 +11,7 @@ from typing import Callable
 import httpx
 import websockets
 
-from desk.upstox.client import UpstoxClient
+from desk.upstox.client import UpstoxClient, UpstoxError
 from desk.upstox.decoder import decode_frame, normalise
 from desk.upstox.instruments import Universe
 
@@ -101,9 +101,12 @@ class MarketFeed:
                     async for raw in ws:
                         if isinstance(raw, bytes):
                             self._handle(raw)
-            # UpstoxError (e.g. expired token) is not caught: retrying cannot fix it.
             except (websockets.WebSocketException, httpx.TransportError, OSError) as exc:
                 log.warning("feed disconnected: %s", exc)
+            except UpstoxError as exc:
+                if exc.auth:  # an expired or refused token: retrying cannot fix it
+                    raise
+                log.warning("feed authorise failed, retrying: %s", exc)
             finally:
                 self._ws = None
                 self.connected.clear()

@@ -31,8 +31,7 @@ feed:
     constituents: 300
     bars: 120
 
-mesh:                          # the agent mesh (desk.agents.conductor); disabled = the 15-minute rounds
-  enabled: false
+mesh:                          # the agent mesh (desk.agents.conductor): who is woken when
   heartbeat_min: 30              # a specialist reviews at least this often (15 until settle_until)
   heartbeat_open_min: 15
   settle_until: "10:15"

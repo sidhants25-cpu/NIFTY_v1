@@ -51,18 +51,16 @@ def _snapshots() -> SnapshotLog:
     return SnapshotLog(DESK_DIR / "snapshots" / f"{_now():%Y-%m-%d}.jsonl")
 
 
-def _views(views: dict) -> list[str]:
-    lines = []
-    for role, v in views.items():
-        if isinstance(v, str):
-            lines.append(f"  {role:<8} {v[:120]}")
-            continue
-        stance = next((v[k] for k in ("bias", "vol_view", "confirms_trend", "recommend_size") if k in v), "")
-        extra = v.get("target_candidate_id") or v.get("support_strike_ref") or ""
-        lines.append(f"  {role:<8} {stance:<13} {v['conviction']:<4} {extra} | {v['rationale']}"
-                     f"  [evidence: {', '.join(v['evidence'])}]")
-    return lines
-
+def _book(b: dict | None) -> None:
+    if not b:
+        return
+    print(f"BOOK     day {b['DAY_PNL']} (realised {b['REALISED_TODAY']}, open {b['UNREALISED']})   "
+          f"room to stop {b['ROOM_TO_STOP']} of {b['DAILY_STOP']}   to target {b['TO_TARGET']} of {b['PROFIT_TARGET']}   "
+          f"losses in a row {b['CONSECUTIVE_LOSSES']}   quotes {b.get('QUOTES', 'FEED')}"
+          + (f"   HALTED: {b['HALTED']}" if b.get("HALTED") else ""))
+    for cid, o in (b.get("OPEN") or {}).items():
+        print(f"  open {cid} x{o['LOTS']} since {o['OPENED']}  net {o['NET_MTM']}  worst case {o['WORST_CASE']}"
+              + ("" if o["QUOTED"] else "  (no two-sided quote)"))
 
 def _mesh_view(r: dict, left: float) -> None:
     p = r["packet"]
@@ -70,6 +68,8 @@ def _mesh_view(r: dict, left: float) -> None:
     print(f"REQUEST {r['request_id']}   {h['KIND']}   time {h['TIME']}   snapshot {h['SNAP']}   {left:.0f}s left")
     print(f"TRIGGER  {'; '.join(h['TRIGGER'])}")
     print(f"DATA     {h['DATA_HEALTH']}")
+    print(f"ENTRIES  {h.get('ENTRIES', 'OPEN')}")
+    _book(p.get("BOOK"))
     if r.get("rejected_previous_reply"):
         print(f"!! previous reply rejected: {r['rejected_previous_reply']}")
     print("SINCE YOU LOOKED")
@@ -97,19 +97,8 @@ def cmd_pending(_args) -> int:
         print("No open decision round.")
         return 0
     r = reqs[-1]
-    p = r["packet"]
     left = (datetime.fromisoformat(r["deadline"]) - datetime.now()).total_seconds()
-    if "HEADER" in p:
-        _mesh_view(r, left)
-        _plan_and_candidates(r)
-        return 0
-    print(f"REQUEST {r['request_id']}   time {p.get('TIME')}   {left:.0f}s left")
-    if r.get("rejected_previous_reply"):
-        print(f"!! previous reply rejected: {r['rejected_previous_reply']}")
-    print(f"REGIME  {json.dumps(p.get('REGIME'))}")
-    print("ANALYSTS")
-    print("\n".join(_views(p.get("ANALYSTS", {}))))
-    print(f"OPEN POSITIONS  {p.get('OPEN_POSITIONS') or 'none'}")
+    _mesh_view(r, left)
     _plan_and_candidates(r)
     return 0
 

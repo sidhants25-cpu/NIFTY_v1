@@ -17,7 +17,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | Live paper desk (`scripts/run_desk.py`): feed + 15-min decision cycles 09:30-14:30 + exit checks every 10 s + kill switches | done, tested end-to-end with stand-in models; first live paper session pending |
 | Market-data layer for the agent mesh: 1-minute bars from ticks, per-minute snapshot log, history sections, data ages, tick-log replay | done, unit-tested and smoke-run with a fake feed; not yet run live |
 | Desk board for the agent mesh: messages, threads, notebooks in SQLite; each analyst's DESK section; short-form feature ids resolved | done, unit-tested and smoke-run with stand-in models |
-| Mesh desk (opt-in, `mesh.enabled`): event-driven wakes, watches, desk lead, the head trader's desk view and orders, invalidation watches; re-price and 3-of-4 coverage on every entry, trend exits on the per-minute regime | done, unit-tested and smoke-run with stand-in models; not yet run live |
+| Mesh desk (the only mode): event-driven wakes, watches, desk lead, the head trader's desk view and orders, invalidation watches; re-price and 3-of-4 coverage on every entry, trend exits on the per-minute regime | done, unit-tested and smoke-run with stand-in models; not yet run live |
 
 ## Setup
 
@@ -71,7 +71,7 @@ desk/paper.py               paper fills (cross the spread + slippage) and playbo
 desk/persist.py             data/desk/state.json: today's P&L, loss streak, halts and positions survive a restart
 desk/agents/                analyst + head-trader prompts, schemas, validator, LLM transports, decision cycle + journal
 desk/snapshot.py            builds the regime snapshot and the agents' market packet from fetched data
-desk/runner.py              Desk: decision_cycle() and manage_exits()
+desk/runner.py              Desk: prepare() every minute, request() per head-trader request, manage_exits()
 config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT_RISK
 config/sectors.yaml         constituent groups for breadth (BR.BANKS vs BR.REST)
 desk/brief/                 morning brief: collect (Upstox + FII/DII), features (packet), writer (Opus day plan)
@@ -147,10 +147,11 @@ its value in the snapshot the author saw, and shown to readers as `[value then, 
   thread takes at most 3 questions an hour. A reply that fails twice is dropped and logged.
 - Short feature ids are resolved instead of rejected (`BR.PCT_ADVANCING` → `BR_SUMMARY.PCT_ADVANCING`).
 
-## Mesh desk (opt-in)
+## Mesh desk
 
-With `mesh.enabled: true` in `config/settings.yaml` the 15-minute rounds are replaced by
-`desk/agents/conductor.py`. Every minute, after the snapshot:
+The desk runs as a mesh (`desk/agents/conductor.py`); there is no fixed 15-minute round. Every
+minute, after the snapshot, Python applies orders, checks watches and queues wakes without
+waiting on any model; the model calls then run whenever the previous ones have finished:
 
 - Specialists (price, chain, vol+event merged, breadth) wake only for a reason: their 09:20
   opening read, a 15-minute heartbeat until 10:15 and 30 after, a watch of theirs firing, a
@@ -166,12 +167,17 @@ With `mesh.enabled: true` in `config/settings.yaml` the 15-minute rounds are rep
   reads older than 10 minutes are refreshed and the devil attacks the candidate most likely to be
   taken (one that fits the ACTIVE scenario, or one the head trader challenged).
 - `scripts.trader pending` shows the desk view: trigger, data health, what changed since the last
-  request, one line per specialist (changed or not), coverage, the lead's brief, the devil,
-  watches, and candidates with the scenario they fit. `show`, `order`, `approve`/`drop` and
+  request, the book (day P&L, room to the daily stop, distance to the profit target, each open
+  position's MTM and worst case), one line per specialist (changed or not), coverage, the lead's
+  brief, the devil, watches, and candidates with the scenario they fit. Candidates are offered
+  only while an entry is possible: not when halted, at the profit target, at the open-structure
+  limit, or when a decision taking the full deadline would land after the entry cutoff.
+  With nothing open and no entry possible for the rest of the day, the agents stand down. `show`, `order`, `approve`/`drop` and
   `decide --inval` are listed in `scripts/trader.py`.
-- Every ENTER (both modes) needs 3 of the 4 specialists with a non-abstained read under 30
+- Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30
   minutes old, is re-priced from live quotes (refused if the net premium moved more than
-  `risk.reprice_tolerance_pct`), and on the mesh desk is refused if the scenario it fitted went OFF.
+  `risk.reprice_tolerance_pct`), and is refused if the scenario it fitted went OFF. HALF halves the
+  lots (a 1-lot candidate cannot be halved), and a structure that is already open is never offered again.
   Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
 
 ## Constituent data and breadth
