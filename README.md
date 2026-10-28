@@ -42,6 +42,7 @@ python -m scripts.backfill --days 30 --unit minutes --interval 5   # intraday ca
 python -m scripts.run_feed                                         # live ticks -> data/ticks/
 python -m scripts.run_desk                                         # paper-trading desk for today's session
 # then, in a Claude Code session opened in this folder:  /loop 1m /desk-round   (see CLAUDE.md)
+python -m scripts.morning_brief                                    # day plan -> data/briefs/<date>.plan.json (~08:45 IST)
 pytest -q
 ```
 
@@ -64,13 +65,42 @@ desk/agents/                analyst + head-trader prompts, schemas, validator, L
 desk/snapshot.py            builds the regime snapshot and the agents' market packet from fetched data
 desk/runner.py              Desk: decision_cycle() and manage_exits()
 config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT_RISK
+desk/brief/                 morning brief: collect (Upstox + FII/DII), features (packet), writer (Opus day plan)
+desk/agents/daycontext.py   day plan + head-trader notes carried across rounds (data/desk/trader_state/)
 ```
+
+## Morning brief and the trader's day context
+
+The brief is for the agents, not for people. `python -m scripts.morning_brief` (around 08:45 IST)
+looks back over the last 4 sessions (`--days N`) and writes:
+
+- `data/briefs/<date>.json`: the full Python packet, compact JSON, for drill-down.
+- `data/briefs/<date>.plan.json`: the **day plan**, about 500 to 800 tokens. It holds lean, conviction, a terse thesis, levels as `[kind, value, note]`, 2 to 4 scenarios, risks and caveats. Each scenario has conditions on live round features (`[feature, op, value]`) and the strategy codes it favours or avoids. Opus cites levels and thresholds by packet feature id, and Python fills in the values. Any number in its text must appear in the packet. A rejected reply is retried twice.
+
+Data in the packet:
+
+- **Upstox:** Nifty spot and India VIX (about a year of daily data for SMA, 52-week, RV and VIX percentile), and a 5-minute shape of the last session.
+- **Futures:** the front-month price against the total OI of every Nifty future, including the contract that expired in the window, so build-up reads correctly across a rollover.
+- **Options:** the nearest weekly chain (PCR, walls, max pain, local Black-76 ATM IV, straddle move, 25-delta skew), plus daily OI and ATM IV for ±10 strikes.
+- **Constituents:** free-float weighted breadth and point contributions.
+- **FII/DII:** from scanx.trade's API, covering cash and NSE participant-wise F&O OI (FII, DII, PRO and CLIENT long and short). NSE's CSV fills in a session scanx doesn't have yet.
+- **`DESK_YESTERDAY`:** the trader's last view, the scenarios that fired, and the trades from the previous session.
+
+Opus is reached through `BRIEF_BACKEND` (`claude_code` by default, or `anthropic_api`), with `BRIEF_MODEL` and `BRIEF_EFFORT`. `--no-llm` writes the packet only. `--packet <file>` re-runs Opus on a saved packet.
+
+**During the session** `desk.agents.daycontext.DayContext` carries the context, so it doesn't depend on the model's memory, survives `/loop` compaction and stateless `claude -p`, and is restored after a restart from `data/desk/trader_state/<date>.json`:
+
+- The trader packet gets `DAY_PLAN`. Python evaluates each scenario every round, and its `st` field is ACTIVE when all conditions hold now, ARMED when they haven't held yet, or OFF when they held earlier today (with `since`).
+- The trader packet also gets `TRADER_STATE`. It holds the trader's current `view`, its last 4 round notes, and the entry thesis and invalidation of each open position.
+- The price and chain analysts get only the plan's levels (`PLAN_LEVELS`), not its lean, so their reads stay independent.
+- The head trader's decision can carry `working_view`, `watch` and `scenario_id` (via `scripts.trader decide --view/--watch/--scenario`). These are number-checked like the thesis.
+- At the close, Python adds an end-of-day summary that the next morning's brief reads.
 
 ## Constituent data and breadth
 
 `NIFTY_FF.xlsx` is the source of the constituent universe and free-float share counts. On startup, the desk reads `Sheet1`, starting at row 4: column B contains the `NSEI:` ticker and column D contains the free-float share count. It requires exactly 50 unique symbols with positive share counts. `NSEI:BAJAJ.AUTO` is mapped to the Upstox symbol `BAJAJ-AUTO`; all other ticker suffixes must match the Upstox instrument master. The workbook determines the universe even if a settings file contains a `universe.constituents` list. The older `config/constituent_weights.yaml` and `universe.constituent_weights` do not drive the live desk weights.
 
-For each decision cycle, the desk multiplies each stock's latest websocket price by its free-float shares and divides by the total across all 50 stocks. The resulting percentages sum to 100 and appear in the market packet as `BR.WEIGHTS`, with `BR.WEIGHTS_SOURCE` set to `LIVE_FREE_FLOAT`. Breadth counts and the percentage advancing are equal-weighted stock counts. Estimated index-point contributions use free-float weights calculated from previous closing prices, because the stock returns are also measured from those closes. These are estimates based on the supplied shares, not necessarily official index weights.
+For each decision cycle, the desk multiplies each stock's latest websocket price by its free-float shares and divides by the total across all 50 stocks. The resulting percentages sum to 100 and appear in the market packet as `BR.WEIGHTS`, with `BR.WEIGHTS_SOURCE` set to `LIVE_FREE_FLOAT`. The percentages advancing and above VWAP sum those live weights for matching stocks; the trend classifier uses the weighted advancing percentage with 60/40 thresholds. Advance and decline counts remain stock counts. Estimated index-point contributions use free-float weights calculated from previous closing prices, because the stock returns are also measured from those closes. These are estimates based on the supplied shares, not necessarily official index weights.
 
 Each stock must have a positive last price and previous close, and its last-price update must be no older than `feed.constituent_max_age_s` (300 seconds by default). If data is missing or stale, the decision cycle fails and the desk retains its current positions; it does not normalize an incomplete set of stocks. Exit checks continue.
 
@@ -78,6 +108,7 @@ After an index rebalance or relevant corporate action, update the workbook with 
 
 ## Known gaps before going live
 
+- Market-regime calibration findings and reproduction notes: [October 2026 regime research](docs/REGIME_CALIBRATION_2026-10.md).
 - IV percentile uses India VIX history as a proxy until ATM IV history is collected from the tick log.
 - Margin check uses each structure's worst-case loss as a proxy; wire the Upstox margin API before live orders.
 - Trades use the nearest weekly expiry; the playbook's "next weekly on expiry day" rule for debit spreads/straddles is not yet applied.

@@ -5,7 +5,7 @@ trend:
   adx_strong_min: 30
   score_trend_min: 2         # |score| >= this (5 votes of +1/0/-1) => UP/DOWN
   score_strong_min: 4        # |score| >= this and ADX strong => STRONG_*
-  breadth_bull_pct: 60       # % of all constituents advancing
+  breadth_bull_pct: 60       # % of live free-float market cap advancing
   breadth_bear_pct: 40
 
 volatility:

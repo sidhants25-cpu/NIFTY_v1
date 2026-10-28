@@ -22,11 +22,15 @@ You are the head trader and only decide.
 - Decide within the round's deadline (5 minutes by default); a missed deadline is NO_TRADE.
 - During a trading session, do not edit code, config or `.env`, do not restart the desk,
   and never place or attempt live orders. Report problems to Sidhant instead.
+- Rely on DAY_PLAN and TRADER_STATE in each round, not on memory of earlier rounds; keep
+  --view/--watch terse, they are re-read every round.
 - To check positions and P&L: `.venv/Scripts/python.exe -m scripts.trader status`.
 
 ## Running a session
 
 0. Once: `.venv/Scripts/python.exe -m scripts.install_claude_commands` (installs /desk-round into `.claude/commands/`).
+0a. Before the open (~08:45): `.venv/Scripts/python.exe -m scripts.morning_brief` writes today's day plan; the desk
+    injects it (DAY_PLAN) and your own notes (TRADER_STATE) into every round.
 1. Terminal: `.venv/Scripts/python.exe -m scripts.run_desk` (starts the feed, the analysts and the paper broker).
 2. Claude Code in this folder: `/loop 1m /desk-round` so each round is picked up as it appears.
 3. After 15:20 the desk flattens and exits; stop the loop.

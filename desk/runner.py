@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from desk import persist
+from desk.agents.daycontext import DayContext
 from desk.agents.desk import CycleResult, run_cycle
 from desk.agents.llm import Transport
 from desk.agents.schemas import Action, Size
@@ -44,12 +45,14 @@ class CycleOutcome:
 class Desk:
     def __init__(self, cfg: dict, regime_cfg: dict, costs: dict, analyst: Transport, trader: Transport,
                  quote: Quote, tick_age: Callable[[str], float], delta: Callable[[str], float | None] | None = None,
-                 journal_dir: str | None = None, max_candidates: int = 8, state_path: str | None = None):
+                 journal_dir: str | None = None, max_candidates: int = 8, state_path: str | None = None,
+                 day: DayContext | None = None):
         self.cfg, self.regime_cfg, self.costs = cfg, regime_cfg, costs
         self.analyst, self.trader = analyst, trader
         # `delta` is the vendor's (Upstox feed) delta, logged for comparison only; exits use local deltas.
         self.quote, self.tick_age, self.delta = quote, tick_age, delta
         self.journal_dir, self.max_candidates, self.state_path = journal_dir, max_candidates, state_path
+        self.day = day   # morning plan + the head trader's notes across rounds
         self.gate = RiskGate(cfg["risk"])
         self.state = RiskState()
         self.broker = PaperBroker(costs, quote)
@@ -104,12 +107,23 @@ class Desk:
         rows = [c.table_row() for c in ok]
 
         open_ids = {p.cand.candidate_id for p in self.broker.open}
-        agents = run_cycle(built.market, rows, self.analyst, self.trader, x.now, open_ids, self.journal_dir)
+        context = None
+        if self.day:
+            self.day.update_scenarios(built.market, x.now)
+            levels = self.day.plan_levels()
+            if levels:
+                built.market["PLAN_LEVELS"] = levels
+            context = self.day.round_context(open_ids)
+        agents = run_cycle(built.market, rows, self.analyst, self.trader, x.now, open_ids, self.journal_dir,
+                           context=context)
         out = CycleOutcome(built, cands, agents)
         # The head trader may take minutes; time checks and fills use the moment of execution.
         exec_now = x.now + timedelta(seconds=time.monotonic() - started)
         with self.lock:
             self._execute(out, ok, exec_now, built)
+        if self.day:
+            self.day.record(agents.decision.model_dump(mode="json"), x.now,
+                            entered=out.entered.cand.candidate_id if out.entered else None)
         return out
 
     def _execute(self, out: CycleOutcome, ok: list[Candidate], now: datetime, built: Built) -> None:

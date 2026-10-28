@@ -5,9 +5,14 @@
 from __future__ import annotations
 
 import pandas as pd
+import numpy as np
 
 
 def breadth(stocks: pd.DataFrame, index_prev_close: float) -> dict[str, float]:
+    weights = pd.to_numeric(stocks['weight'], errors='coerce')
+    if stocks.empty or not np.isfinite(weights).all() or (weights < 0).any() or weights.sum() <= 0:
+        raise ValueError('Breadth requires valid non-negative constituent weights with a positive total')
+    weights = weights / weights.sum()
     chg_pct = (stocks["ltp"] / stocks["prev_close"] - 1) * 100
     # Previous-close weights match changes measured from previous close.
     contrib = stocks.get("previous_weight", stocks["weight"]) / 100 * chg_pct / 100 * index_prev_close
@@ -16,8 +21,8 @@ def breadth(stocks: pd.DataFrame, index_prev_close: float) -> dict[str, float]:
     return {
         "advances": adv,
         "declines": dec,
-        "pct_advancing": adv / len(stocks) * 100,
-        "pct_above_vwap": float((stocks["ltp"] > stocks["vwap"]).mean() * 100),
+        "pct_advancing": float(weights[chg_pct > 0].sum() * 100),
+        "pct_above_vwap": float(weights[stocks["ltp"] > stocks["vwap"]].sum() * 100),
         "weighted_contribution_pts": float(contrib.sum()),
     }
 

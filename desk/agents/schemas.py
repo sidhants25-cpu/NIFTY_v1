@@ -88,6 +88,11 @@ class TraderDecision(_Strict):
     size_choice: Size
     thesis: str = Field(max_length=800, description="why, citing analyst views and feature ids; numbers only if copied")
     invalidation: str = Field(max_length=400, description="what observation would make this trade wrong")
+    # Carried to later rounds in TRADER_STATE (desk.agents.daycontext); optional.
+    working_view: str | None = Field(default=None, max_length=300,
+                                     description="your current read of the day, replaces the previous one")
+    watch: str | None = Field(default=None, max_length=200, description="what to check next round")
+    scenario_id: str | None = Field(default=None, description="DAY_PLAN scenario id you are trading under, if any")
 
 
 ANALYST_SCHEMAS: dict[str, type[AnalystBase]] = {

@@ -159,8 +159,16 @@ def test_breadth():
                       "vwap": [100, 100, 101], "weight": [10, 5, 5]})
     b = breadth.breadth(s, index_prev_close=25000)
     assert (b["advances"], b["declines"]) == (1, 1)
-    assert b["pct_above_vwap"] == pytest.approx(100 / 3)
+    assert b["pct_advancing"] == pytest.approx(50)
+    assert b["pct_above_vwap"] == pytest.approx(50)
     assert b["weighted_contribution_pts"] == pytest.approx(25000 * (0.10 * 0.01 - 0.05 * 0.01))
+
+
+def test_breadth_rejects_invalid_weights():
+    s = pd.DataFrame({'ltp': [100, 101], 'prev_close': [100, 100],
+                      'vwap': [99, 100], 'weight': [0, 0]})
+    with pytest.raises(ValueError, match='weights'):
+        breadth.breadth(s, 25000)
 
 
 def test_local_greeks_ignore_vendor_values():

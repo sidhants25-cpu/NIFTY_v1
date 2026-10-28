@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
+from desk.agents.daycontext import DayContext, load_plan
 from desk.agents.handoff import write_status
 from desk.agents.llm import analyst_transport_from_env, trader_transport_from_env
 from desk.config import ROOT, access_token, load_free_float_shares, load_settings
@@ -110,10 +111,15 @@ async def main() -> None:
         t = state.get(key) or {}
         return float(t.get("bid") or 0.0), float(t.get("ask") or 0.0)
 
+    store = Path(cfg["storage"]["dir"])
+    plan = load_plan(store / "briefs", now.date())
+    if plan is None:
+        log.warning("no day plan for %s (run scripts.morning_brief before the open); trading without one", now.date())
+    day = DayContext(store / "desk" / "trader_state" / f"{now:%Y-%m-%d}.json", now.date(), plan)
     desk = Desk(cfg, load_regime_config(), load_costs(), analyst_transport_from_env(), trader_transport_from_env(),
                 quote=quote, tick_age=state.age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
                 journal_dir=str(Path(cfg["storage"]["dir"]) / "journal"),
-                state_path=str(Path(cfg["storage"]["dir"]) / "desk" / "state.json"))
+                state_path=str(Path(cfg["storage"]["dir"]) / "desk" / "state.json"), day=day)
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
 
@@ -165,6 +171,7 @@ async def main() -> None:
         await asyncio.sleep(EXIT_CHECK_S)
 
     ticks.flush()
+    day.close_day(desk.status(datetime.now(IST).replace(tzinfo=None))["closed"])
     pnl = sum(p.pnl for p in desk.broker.closed)
     log.info("session done: %d trades, realised P&L %.0f", len(desk.broker.closed), pnl)
 

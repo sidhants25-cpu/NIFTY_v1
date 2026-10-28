@@ -26,6 +26,7 @@ def test_live_weights_and_previous_close_contribution():
         shares[s] * (200 if s == "HDFCBANK" else 100) for s in shares))
     assert breadth(stocks, 25000)["weighted_contribution_pts"] == pytest.approx(
         25000 * shares["HDFCBANK"] / sum(shares.values()))
+    assert breadth(stocks, 25000)["pct_advancing"] == pytest.approx(row.weight)
     state.price_updated_at["HDFCBANK"] = 0
     with pytest.raises(ValueError, match="HDFCBANK"):
         stocks_frame(state, universe, load_settings())
