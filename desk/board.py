@@ -1,0 +1,215 @@
+"""The desk board: messages between agents, their threads, each agent's notebook and the
+lead's running summary, in one SQLite file (data/desk/desk.db).
+
+Two processes write it (the desk, and scripts.trader run by the head trader), so it lives
+in SQLite rather than loose files: writes are atomic and anything can be queried later.
+Every message is also appended to data/desk/board/<date>.jsonl for audit.
+
+A message carries ids, not numbers it typed: `refs` maps each feature id to its value in
+the snapshot the author saw, so a reader can be shown the value then and now.
+
+Threads: a message that replies (`re`) joins its parent's thread; any other message starts
+one. A thread is OPEN, SETTLED, UNRESOLVED or ESCALATED, with a one-line state. One
+question and its answer is an exchange; a thread gets at most MAX_ASKS_PER_HOUR questions
+an hour (the first plus two follow-ups).
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+MAX_ASKS_PER_HOUR = 3
+THREAD_STATUS = ("OPEN", "SETTLED", "UNRESOLVED", "ESCALATED")
+INBOX_MESSAGES = 6
+TOPIC_CHARS = 80
+DESK_WIDE = ("OBS", "ASK")      # kinds that, sent to nobody in particular, reach every inbox
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS msg (
+    day TEXT, id TEXT, n INTEGER, t TEXT, snap TEXT, f TEXT, to_ TEXT, k TEXT, re TEXT,
+    thread TEXT, refs TEXT, c TEXT, say TEXT, PRIMARY KEY (day, id));
+CREATE TABLE IF NOT EXISTS thread (
+    day TEXT, id TEXT, topic TEXT, members TEXT, status TEXT, state TEXT, opened TEXT, updated TEXT,
+    PRIMARY KEY (day, id));
+CREATE TABLE IF NOT EXISTS notebook (day TEXT, agent TEXT, data TEXT, updated TEXT, PRIMARY KEY (day, agent));
+CREATE TABLE IF NOT EXISTS desk_note (day TEXT, t TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS reject (day TEXT, t TEXT, agent TEXT, error TEXT);
+"""
+
+
+class ThreadLimit(ValueError):
+    pass
+
+
+class Board:
+    def __init__(self, path: str | Path, day: date, export_dir: str | Path | None = None):
+        self.path, self.day = Path(path), day.isoformat()
+        self.export = Path(export_dir) / f"{self.day}.jsonl" if export_dir else None
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Analysts post from worker threads; one connection, serialised by the lock.
+        self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
+        self._db.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock, self._db:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self._db.close()
+
+    # --- messages --------------------------------------------------------------------
+
+    def post(self, f: str, k: str, say: str, t: datetime, *, snap: str | None = None, to: str | None = None,
+             re: str | None = None, refs: dict[str, Any] | None = None, c: str | None = None) -> str:
+        """Add a message and return its id ("m1", "m2", ... per day)."""
+        with self._lock, self._db:
+            parent = self._msg(re) if re else None
+            if re and parent is None:
+                raise KeyError(f"unknown message {re!r}")
+            thread = parent["thread"] if parent else None
+            if k == "ASK" and thread and self._asks_since(thread, t - timedelta(hours=1)) >= MAX_ASKS_PER_HOUR:
+                raise ThreadLimit(f"thread {thread} has had {MAX_ASKS_PER_HOUR} questions in the last hour")
+            n = (self._db.execute("SELECT MAX(n) FROM msg WHERE day=?", (self.day,)).fetchone()[0] or 0) + 1
+            mid = f"m{n}"
+            thread = thread or mid
+            row = {"id": mid, "t": t.isoformat(timespec="seconds"), "snap": snap, "f": f, "to": to, "k": k,
+                   "re": re, "thread": thread, "refs": refs or {}, "c": c, "say": say}
+            self._db.execute("INSERT INTO msg VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (self.day, mid, n, row["t"], snap, f, to, k, re, thread,
+                              json.dumps(row["refs"], default=str), c, say))
+            self._touch_thread(thread, row)
+        if self.export:
+            self.export.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.export, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, default=str) + "\n")
+        return mid
+
+    def _touch_thread(self, thread: str, row: dict) -> None:
+        cur = self._db.execute("SELECT members FROM thread WHERE day=? AND id=?", (self.day, thread)).fetchone()
+        members = set(json.loads(cur["members"])) if cur else set()
+        members |= {m for m in (row["f"], row["to"]) if m}
+        if cur is None:
+            self._db.execute("INSERT INTO thread VALUES (?,?,?,?,?,?,?,?)",
+                             (self.day, thread, row["say"][:TOPIC_CHARS], json.dumps(sorted(members)), "OPEN",
+                              None, row["t"], row["t"]))
+        else:
+            self._db.execute("UPDATE thread SET members=?, updated=? WHERE day=? AND id=?",
+                             (json.dumps(sorted(members)), row["t"], self.day, thread))
+
+    def _asks_since(self, thread: str, since: datetime) -> int:
+        return self._db.execute("SELECT COUNT(*) FROM msg WHERE day=? AND thread=? AND k='ASK' AND t>=?",
+                                (self.day, thread, since.isoformat(timespec="seconds"))).fetchone()[0]
+
+    def _msg(self, mid: str) -> dict | None:
+        r = self._db.execute("SELECT * FROM msg WHERE day=? AND id=?", (self.day, mid)).fetchone()
+        return _row(r) if r else None
+
+    def message(self, mid: str) -> dict | None:
+        with self._lock:
+            return self._msg(mid)
+
+    def messages(self, since: datetime | None = None, thread: str | None = None) -> list[dict]:
+        """The day's messages in order, optionally from a time or for one thread."""
+        q, args = "SELECT * FROM msg WHERE day=?", [self.day]
+        if since is not None:
+            q, args = q + " AND t>=?", args + [since.isoformat(timespec="seconds")]
+        if thread is not None:
+            q, args = q + " AND thread=?", args + [thread]
+        with self._lock:
+            return [_row(r) for r in self._db.execute(q + " ORDER BY n", args)]
+
+    # --- threads ---------------------------------------------------------------------
+
+    def threads(self, member: str | None = None, status: str | None = None) -> list[dict]:
+        with self._lock:
+            rows = [_thread(r) for r in self._db.execute(
+                "SELECT * FROM thread WHERE day=? ORDER BY updated", (self.day,))]
+        return [r for r in rows if (member is None or member in r["members"])
+                and (status is None or r["status"] == status)]
+
+    def set_thread(self, thread: str, status: str | None = None, state: str | None = None,
+                   topic: str | None = None) -> None:
+        if status is not None and status not in THREAD_STATUS:
+            raise ValueError(f"thread status {status!r} not in {THREAD_STATUS}")
+        with self._lock, self._db:
+            for col, v in (("status", status), ("state", state), ("topic", topic)):
+                if v is not None:
+                    self._db.execute(f"UPDATE thread SET {col}=? WHERE day=? AND id=?", (v, self.day, thread))
+
+    def inbox(self, agent: str, keep: int = INBOX_MESSAGES) -> list[dict]:
+        """Open threads the agent is in, or started by an OBS or ASK to the whole desk: the last
+        `keep` messages across them in full; threads with nothing in that window by their state.
+        A review's CLAIM that nobody has answered reaches the others through their tape instead."""
+        threads = []
+        for t in self.threads(status="OPEN"):
+            msgs = self.messages(thread=t["id"])
+            root = msgs[0]
+            if root["k"] == "CLAIM" and len(msgs) == 1:
+                continue
+            if agent in t["members"] or (root["to"] is None and root["k"] in DESK_WIDE):
+                threads.append((t, msgs))
+        recent = sorted((m for _, msgs in threads for m in msgs), key=lambda m: int(m["id"][1:]))[-keep:]
+        shown = {m["id"] for m in recent}
+        out = []
+        for t, msgs in threads:
+            entry = {"thread": t["id"], "topic": t["topic"], "status": t["status"]}
+            if t["state"]:
+                entry["state"] = t["state"]
+            mine = [m for m in msgs if m["id"] in shown]
+            if mine:
+                entry["msgs"] = mine
+            out.append(entry)
+        return out
+
+    # --- notebooks and the desk summary -----------------------------------------------
+
+    def notebook(self, agent: str) -> dict:
+        with self._lock:
+            r = self._db.execute("SELECT data FROM notebook WHERE day=? AND agent=?", (self.day, agent)).fetchone()
+        return json.loads(r["data"]) if r else {}
+
+    def notebooks(self) -> dict[str, dict]:
+        with self._lock:
+            return {r["agent"]: json.loads(r["data"])
+                    for r in self._db.execute("SELECT agent, data FROM notebook WHERE day=?", (self.day,))}
+
+    def save_notebook(self, agent: str, data: dict, t: datetime) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT OR REPLACE INTO notebook VALUES (?,?,?,?)",
+                             (self.day, agent, json.dumps(data, default=str), t.isoformat(timespec="seconds")))
+
+    def desk_so_far(self) -> str | None:
+        with self._lock:
+            r = self._db.execute("SELECT text FROM desk_note WHERE day=? ORDER BY rowid DESC LIMIT 1",
+                                 (self.day,)).fetchone()
+        return r["text"] if r else None
+
+    def set_desk_so_far(self, text: str, t: datetime) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT INTO desk_note VALUES (?,?,?)", (self.day, t.isoformat(timespec="seconds"), text))
+
+    # --- rejected replies -------------------------------------------------------------
+
+    def reject(self, agent: str, error: str, t: datetime) -> None:
+        """A reply or message dropped after its one bounce; kept for the day's audit."""
+        with self._lock, self._db:
+            self._db.execute("INSERT INTO reject VALUES (?,?,?,?)",
+                             (self.day, t.isoformat(timespec="seconds"), agent, error[:500]))
+
+    def rejects(self) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute("SELECT t, agent, error FROM reject WHERE day=?", (self.day,))]
+
+
+def _row(r: sqlite3.Row) -> dict:
+    return {"id": r["id"], "t": r["t"], "snap": r["snap"], "f": r["f"], "to": r["to_"], "k": r["k"],
+            "re": r["re"], "thread": r["thread"], "refs": json.loads(r["refs"]), "c": r["c"], "say": r["say"]}
+
+
+def _thread(r: sqlite3.Row) -> dict:
+    return {"id": r["id"], "topic": r["topic"], "members": json.loads(r["members"]), "status": r["status"],
+            "state": r["state"], "opened": r["opened"], "updated": r["updated"]}

@@ -18,8 +18,10 @@ import yaml
 from desk.agents.daycontext import DayContext, load_plan
 from desk.agents.handoff import write_status
 from desk.agents.llm import analyst_transport_from_env, trader_transport_from_env
+from desk.agents.mesh import Mesh
 from desk.bars import BarBuilder
 from desk.config import ROOT, access_token, load_free_float_shares, load_settings
+from desk.board import Board
 from desk.history import SnapshotLog, history_sections
 from desk.marketdata import (ChainCache, data_health, intraday_5m, overlay_live, previous_5m, seed_today,
                              stale_limits)
@@ -122,6 +124,9 @@ async def main() -> None:
         spot_today = x.spot_5m[pd.to_datetime(x.spot_5m["ts"]).dt.date == x.now.date()]
         return history_sections(snapshots, built.market, built.chain, bars, fut.instrument_key, spot_today, x.now)
 
+    # Messages, threads and notebooks; the database survives a restart.
+    board = Board(store / "desk" / "desk.db", now.date(), export_dir=store / "desk" / "board")
+
     plan = load_plan(store / "briefs", now.date())
     if plan is None:
         log.warning("no day plan for %s (run scripts.morning_brief before the open); trading without one", now.date())
@@ -129,7 +134,7 @@ async def main() -> None:
     desk = Desk(cfg, regime_cfg, load_costs(), analyst_transport_from_env(), trader_transport_from_env(),
                 quote=quote, tick_age=state.age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
                 journal_dir=str(store / "journal"), state_path=str(store / "desk" / "state.json"), day=day,
-                extra_sections=history)
+                extra_sections=history, mesh=Mesh(board, snapshots))
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
 

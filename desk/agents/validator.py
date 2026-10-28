@@ -2,7 +2,9 @@
 
 A reply is rejected if it fails its schema, cites a feature id or candidate id
 that is not in the packet, or contains a number in free text that does not
-appear in the packet it was given.
+appear in the packet it was given. A feature id given in short form (its tail, or
+under a section's short name: BR.PCT_ADVANCING for BR_SUMMARY.PCT_ADVANCING) is
+resolved to its full path rather than rejected.
 """
 from __future__ import annotations
 
@@ -11,6 +13,8 @@ import re
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
+
+from desk.agents.schemas import AGENTS, ANALYST_KINDS, Kind
 
 NUM = re.compile(r"(?<![A-Za-z_])[-+]?\d[\d,]*(?:\.\d+)?")
 # Small integers are allowed as ordinary words ("two analysts", "top 3 walls").
@@ -59,11 +63,40 @@ def foreign_numbers(text: str, allowed: set[float]) -> list[str]:
 
 
 def _free_text_fields(obj: BaseModel) -> list[str]:
-    return [v for k, v in obj.model_dump().items() if k in ("rationale", "thesis", "invalidation", "working_view", "watch") and isinstance(v, str)]
+    d = obj.model_dump()
+    texts = [v for k, v in d.items() if k in ("rationale", "thesis", "invalidation", "working_view", "watch") and isinstance(v, str)]
+    texts += [n["say"] for n in d.get("post") or []]
+    texts += [h["text"] for h in d.get("hypotheses") or []]
+    return texts
+
+
+def resolve(fid: str, keys: set[str]) -> str | None:
+    """The full packet path for a feature id, or None. Exact match first; then a section cited
+    by a short name (BR.PCT_ADVANCING for BR_SUMMARY.PCT_ADVANCING); then a nested key cited by
+    its tail (BR.PCT_ADVANCING inside REGIME.TREND_VOTES). Among several, the shallowest."""
+    if fid in keys:
+        return fid
+    hits = []
+    if "." in fid:
+        head, rest = fid.split(".", 1)
+        hits = [k for k in keys if "." in k and k.split(".", 1)[0].startswith(head) and k.split(".", 1)[1] == rest]
+    hits = hits or [k for k in keys if k.endswith("." + fid)]
+    return min(hits, key=lambda k: (k.count("."), k)) if hits else None
+
+
+def _resolve_all(fids: list[str], keys: set[str], what: str) -> list[str]:
+    out = []
+    for fid in fids:
+        full = resolve(fid, keys)
+        if full is None:
+            raise AgentOutputError(f"unknown {what} {fid!r}")
+        out.append(full)
+    return out
 
 
 def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
-             candidate_ids: set[str] | None = None) -> BaseModel:
+             candidate_ids: set[str] | None = None, message_ids: set[str] | None = None) -> BaseModel:
+    """message_ids: board messages the author was shown (a post may only reply to those)."""
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
         obj = schema.model_validate(data)
@@ -72,13 +105,17 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
 
     keys = set(flatten(packet))
     dumped = obj.model_dump()
-    for fid in dumped.get("evidence", []):
-        # Accept a nested key cited by its tail, e.g. "BR.PCT_ADVANCING" inside REGIME.TREND_VOTES.
-        if fid not in keys and not any(k.endswith("." + fid) for k in keys):
-            raise AgentOutputError(f"unknown feature id {fid!r}")
+    update: dict[str, Any] = {}
+    if "evidence" in dumped:
+        update["evidence"] = _resolve_all(dumped["evidence"], keys, "feature id")
+    if getattr(obj, "hypotheses", None):
+        update["hypotheses"] = [h.model_copy(update={"kill_ref": _resolve_all([h.kill_ref], keys, "feature id")[0]})
+                                for h in obj.hypotheses]
+    if getattr(obj, "post", None):
+        update["post"] = [_check_note(n, keys, message_ids) for n in obj.post]
     for ref_field in ("support_strike_ref", "resistance_strike_ref", "strongest_objection_ref"):
         ref = dumped.get(ref_field)
-        if ref and not any(k == ref or k.endswith("." + ref) for k in keys) and ref not in (candidate_ids or set()):
+        if ref and resolve(ref, keys) is None and ref not in (candidate_ids or set()):
             raise AgentOutputError(f"unknown reference {ref!r} in {ref_field}")
     for cid_field in ("candidate_id", "target_candidate_id"):
         cid = dumped.get(cid_field)
@@ -90,4 +127,18 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
         bad = foreign_numbers(text, allowed)
         if bad:
             raise AgentOutputError(f"numbers not present in packet: {bad}")
-    return obj
+    return obj.model_copy(update=update) if update else obj
+
+
+def _check_note(n, keys: set[str], message_ids: set[str] | None):
+    if n.k not in ANALYST_KINDS:
+        raise AgentOutputError(f"post kind {n.k.value} is not allowed for an analyst")
+    if n.to is not None and n.to not in AGENTS:
+        raise AgentOutputError(f"unknown recipient {n.to!r}")
+    if n.k in (Kind.SUPPORT, Kind.CHALLENGE, Kind.ANSWER) and not n.re:
+        raise AgentOutputError(f"{n.k.value} needs re (the message it answers)")
+    if n.k == Kind.ASK and not n.to:
+        raise AgentOutputError("ASK needs to (the agent asked)")
+    if n.re and n.re not in (message_ids or set()):
+        raise AgentOutputError(f"unknown message id {n.re!r}")
+    return n.model_copy(update={"refs": _resolve_all(n.refs, keys, "ref")})
