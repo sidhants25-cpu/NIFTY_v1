@@ -1,0 +1,58 @@
+# Transaction costs per Dhan's pricing (https://dhan.co/pricing/), as instructed by Sidhant 2026-10-28.
+# Every trade is evaluated net of these: candidate EV/POP/breakevens, worst-case sizing,
+# paper P&L, mark-to-market and the daily stop.
+#
+# Dhan's page publishes brokerage for F&O (Rs 20 per executed order) and the full equity
+# schedule. F&O statutory rates below (STT after the 2026 Budget increase, NSE exchange
+# charges) are from third-party Dhan calculators checked 2026-06; verify them against
+# your first Dhan contract note and edit here. All % values are percent of turnover
+# (premium x quantity for options).
+broker: dhan
+segment: options                 # segment the desk trades; others kept for reference
+
+segments:
+  options:
+    brokerage_flat: 20.0         # Rs per executed order
+    brokerage_pct: null          # null = flat only
+    stt_buy_pct: 0.0
+    stt_sell_pct: 0.15           # on sell-side premium
+    exchange_txn_pct: 0.03553    # NSE
+    sebi_pct: 0.0001             # Rs 10 per crore
+    stamp_buy_pct: 0.003
+    ipft_pct: 0.0                # not published for F&O; add from contract note if charged
+    gst_pct: 18.0                # on brokerage + exchange + SEBI + IPFT
+  futures:
+    brokerage_flat: 20.0
+    brokerage_pct: null
+    stt_buy_pct: 0.0
+    stt_sell_pct: 0.05
+    exchange_txn_pct: 0.00183
+    sebi_pct: 0.0001
+    stamp_buy_pct: 0.002
+    ipft_pct: 0.0
+    gst_pct: 18.0
+  equity_intraday:
+    brokerage_flat: 20.0
+    brokerage_pct: 0.03          # Rs 20 or 0.03%, whichever is lower
+    stt_buy_pct: 0.0
+    stt_sell_pct: 0.025
+    exchange_txn_pct: 0.0030699  # NSE
+    sebi_pct: 0.0001
+    stamp_buy_pct: 0.003
+    ipft_pct: 0.0000001
+    gst_pct: 18.0
+  equity_delivery:
+    brokerage_flat: 0.0
+    brokerage_pct: null
+    stt_buy_pct: 0.1
+    stt_sell_pct: 0.1
+    exchange_txn_pct: 0.0030699
+    sebi_pct: 0.0001
+    stamp_buy_pct: 0.015
+    ipft_pct: 0.0000001
+    gst_pct: 18.0
+    dp_per_sell: 12.5            # per ISIN per sell instruction, + GST
+
+# Execution friction (not a charge): on top of crossing the bid-ask spread.
+extra_slippage_ticks: 1          # per leg per side
+tick_size: 0.05

@@ -1,0 +1,39 @@
+# Nifty options desk
+
+Always run Python through the desk's virtualenv: `.venv/Scripts/python.exe` (plain `python`
+on this machine resolves to a different environment without the desk's packages).
+
+Intraday paper-trading desk for Nifty options. Read `README.md` for layout and
+`docs/STRATEGY_PLAYBOOK.md` for the strategies and risk limits.
+
+## Head trader rules (when running /desk-round)
+
+The Python desk (`.venv/Scripts/python.exe -m scripts.run_desk`, in its own terminal) computes every number,
+runs the DeepSeek analysts, and posts one decision round every 15 minutes from 09:30 to 14:30.
+You are the head trader and only decide.
+
+- Never calculate, estimate or invent numbers. Copy any number you cite from the packet.
+  `scripts.trader decide` rejects text containing numbers that are not in the packet.
+- Choose only a `candidate_id` from the CANDIDATES table, or an open position for an exit.
+  You cannot change strikes, lots, stops or targets; the risk gate re-checks everything.
+- NO_TRADE is the default. Two analysts disagreeing, LOW conviction across the board, an
+  unanswered devil's-advocate objection, or EVENT_RISK with a short-premium candidate are
+  each enough to pass.
+- Decide within the round's deadline (5 minutes by default); a missed deadline is NO_TRADE.
+- During a trading session, do not edit code, config or `.env`, do not restart the desk,
+  and never place or attempt live orders. Report problems to Sidhant instead.
+- To check positions and P&L: `.venv/Scripts/python.exe -m scripts.trader status`.
+
+## Running a session
+
+0. Once: `.venv/Scripts/python.exe -m scripts.install_claude_commands` (installs /desk-round into `.claude/commands/`).
+1. Terminal: `.venv/Scripts/python.exe -m scripts.run_desk` (starts the feed, the analysts and the paper broker).
+2. Claude Code in this folder: `/loop 1m /desk-round` so each round is picked up as it appears.
+3. After 15:20 the desk flattens and exits; stop the loop.
+
+## Development
+
+- Python computes, agents interpret: no agent output may contain numbers that Python did not supply.
+- Tests: `pytest -q`. Risk limits live in `config/settings.yaml` (copy of the example), regime
+  thresholds in `config/regime.yaml`, costs in `config/costs.yaml`.
+- Live orders need `mode: live` and `LIVE_TRADING_APPROVED=yes`, and Sidhant's explicit approval.

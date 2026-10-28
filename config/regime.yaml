@@ -1,0 +1,38 @@
+# Regime thresholds. Tuned by walk-forward backtest, never by an agent.
+
+trend:
+  adx_range_max: 20          # below this, trend is weak
+  adx_strong_min: 30
+  score_trend_min: 2         # |score| >= this (5 votes of +1/0/-1) => UP/DOWN
+  score_strong_min: 4        # |score| >= this and ADX strong => STRONG_*
+  breadth_bull_pct: 60       # % of all constituents advancing
+  breadth_bear_pct: 40
+
+volatility:
+  vix_spike_pct: 5.0         # intraday VIX change that marks EXPANDING
+  iv_pctl_cheap_max: 25
+  iv_pctl_rich_min: 60
+
+positioning:
+  pin_max_pain_dist_pct: 0.3
+  pin_wall_strikes: 2        # top call and put walls within N strikes of spot
+  pcr_put_supported_min: 1.2
+  pcr_call_capped_max: 0.8
+  wall_window_em_mult: 2.0   # OI walls ranked only among strikes within spot +/- this x expected move
+
+# Strategy menu per (trend, vol). EVENT_RISK removes short-premium strategies.
+selection:
+  STRONG_UP:   {CHEAP: [S3, S7], FAIR: [S3, S7], RICH: [S4], EXPANDING: [S3]}
+  STRONG_DOWN: {CHEAP: [S3, S7], FAIR: [S3, S7], RICH: [S4], EXPANDING: [S3]}
+  UP:          {CHEAP: [S3], FAIR: [S3, S4], RICH: [S4], EXPANDING: []}
+  DOWN:        {CHEAP: [S3], FAIR: [S3, S4], RICH: [S4], EXPANDING: []}
+  RANGE:       {CHEAP: [S5], FAIR: [S1], RICH: [S1, S2], EXPANDING: []}
+short_premium: [S1, S2, S4]
+half_size_cells:             # (trend, vol) cells traded at half size
+  - [STRONG_UP, EXPANDING]
+  - [STRONG_DOWN, EXPANDING]
+
+# Local option pricing (Black-76 on the put-call-parity forward). IV and greeks are
+# always solved from the latest prices; Upstox's values are kept only for comparison.
+pricing:
+  risk_free_rate: 0.065      # decimal, approx. 91-day T-bill yield; update when it moves

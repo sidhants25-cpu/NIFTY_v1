@@ -1,0 +1,11 @@
+httpx>=0.27
+websockets>=13
+protobuf>=5
+grpcio-tools>=1.64   # only needed to compile the Upstox .proto once
+pandas>=2.2
+openpyxl>=3.1
+pyarrow>=15
+pyyaml>=6
+pydantic>=2.7
+# anthropic>=2.3   # only if DESK_TRADER_BACKEND=anthropic_api; default uses the Claude Code CLI
+pytest>=8

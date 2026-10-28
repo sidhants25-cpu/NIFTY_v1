@@ -1,0 +1,4 @@
+# Scheduled events that matter intraday (IST). The desk treats an event later
+# today as EVENT_RISK: no new short-premium trades, straddles allowed.
+# - {date: 2026-12-04, time: "10:00", name: "RBI policy decision"}
+events: []

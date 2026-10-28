@@ -1,0 +1,30 @@
+"""Breadth across Nifty constituents.
+
+`stocks` DataFrame columns: symbol, ltp, prev_close, vwap, weight (index weight in %).
+"""
+from __future__ import annotations
+
+import pandas as pd
+
+
+def breadth(stocks: pd.DataFrame, index_prev_close: float) -> dict[str, float]:
+    chg_pct = (stocks["ltp"] / stocks["prev_close"] - 1) * 100
+    # Previous-close weights match changes measured from previous close.
+    contrib = stocks.get("previous_weight", stocks["weight"]) / 100 * chg_pct / 100 * index_prev_close
+    adv = int((chg_pct > 0).sum())
+    dec = int((chg_pct < 0).sum())
+    return {
+        "advances": adv,
+        "declines": dec,
+        "pct_advancing": adv / len(stocks) * 100,
+        "pct_above_vwap": float((stocks["ltp"] > stocks["vwap"]).mean() * 100),
+        "weighted_contribution_pts": float(contrib.sum()),
+    }
+
+
+def contributions(stocks: pd.DataFrame, index_prev_close: float) -> pd.DataFrame:
+    chg_pct = (stocks["ltp"] / stocks["prev_close"] - 1) * 100
+    out = stocks[["symbol"]].copy()
+    out["chg_pct"] = chg_pct
+    out["contribution_pts"] = stocks.get("previous_weight", stocks["weight"]) / 100 * chg_pct / 100 * index_prev_close
+    return out.sort_values("contribution_pts", key=abs, ascending=False).reset_index(drop=True)

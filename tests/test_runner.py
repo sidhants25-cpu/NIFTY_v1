@@ -1,0 +1,131 @@
+import json
+from datetime import datetime
+
+import pytest
+
+from desk.config import load_settings
+from desk.regime import load_regime_config
+from desk.runner import Desk
+from desk.strategies import load_costs
+from tests.test_agents import fake_analyst
+from tests.test_snapshot import inputs  # noqa: F401  (fixture)
+
+
+def picking_trader(action="ENTER"):
+    def t(system, user, schema):
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        cands = packet["CANDIDATES"]
+        if action == "ENTER" and cands:
+            return json.dumps({"action": "ENTER", "candidate_id": cands[0]["candidate_id"], "size_choice": "FULL",
+                               "thesis": "Analysts aligned with the regime.", "invalidation": "Regime flips."})
+        return json.dumps({"action": "NO_TRADE", "candidate_id": None, "size_choice": "NONE",
+                           "thesis": "Nothing compelling.", "invalidation": "n/a"})
+    return t
+
+
+def lenient_analyst():
+    """Abstains on everything: the desk must still work with no analyst views."""
+    return lambda s, u, schema: "{}"
+
+
+def make_desk(inp, trader):
+    book = {r.instrument_key: (r.bid, r.ask) for r in inp.chain.itertuples()}
+    deltas = {r.instrument_key: r.delta for r in inp.chain.itertuples()}
+    desk = Desk(load_settings(), load_regime_config(), load_costs(), lenient_analyst(), trader,
+                quote=lambda k: book[k], tick_age=lambda k: 0.5, delta=deltas.get)
+    return desk, book
+
+
+def test_cycle_enters_through_risk_gate_and_exits_at_close(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader())
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert out.agents.decision.action.value == "ENTER", out.agents.overridden
+    assert out.gate.ok and out.entered is not None
+    assert out.entered.lots >= 1 and desk.state.open[0].max_loss <= 10000
+    closed = desk.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
+    assert closed and closed[0].exit_reason == "time: forced flat"
+    assert not desk.broker.open and not desk.state.open
+
+
+def test_legs_off_feed_are_not_offered(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader())
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set())
+    assert all("leg not on live feed" in c.rejected for c in out.candidates)
+    assert out.entered is None and out.agents.decision.action.value == "NO_TRADE"
+
+
+def test_no_trade_leaves_book_flat(inputs):
+    desk, book = make_desk(inputs, picking_trader("NO_TRADE"))
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert out.entered is None and not desk.broker.open
+
+
+def test_kill_switch_flattens(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader())
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert out.entered
+    desk.state.realized_today = -19950
+    assert out.entered.cand.strategy == "S3"   # long debit spread in the UP regime
+    for k in book:  # premiums collapse: the debit is lost
+        book[k] = (0.05, 0.10)
+    closed = desk.manage_exits(datetime(2026, 10, 28, 12, 0), spot=out.built.spot)
+    assert closed and desk.state.halted_reason
+
+
+def test_restart_resumes_pnl_stop_and_open_positions(inputs, tmp_path):
+    inputs.events = []
+    state = tmp_path / "state.json"
+    desk, book = make_desk(inputs, picking_trader())
+    desk.state_path = str(state)
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert out.entered and state.exists()
+    desk.state.realized_today, desk.state.consecutive_losses = -228.0, 1   # an earlier losing trade
+    desk._save(inputs.now)
+
+    fresh, _ = make_desk(inputs, picking_trader())
+    fresh.state_path = str(state)
+    assert fresh.restore(inputs.now.date())
+    assert fresh.state.realized_today == -228.0 and fresh.state.consecutive_losses == 1
+    assert [p.cand.candidate_id for p in fresh.broker.open] == [out.entered.cand.candidate_id]
+    assert fresh.state.open[0].max_loss == desk.state.open[0].max_loss
+    assert fresh.broker.open[0].mtm(fresh.quote) == pytest.approx(desk.broker.open[0].mtm(desk.quote))
+    # The resumed position still exits and books into the resumed P&L.
+    closed = fresh.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
+    assert closed and fresh.state.realized_today == pytest.approx(-228.0 + closed[0].pnl)
+    assert json.loads(state.read_text())["open_positions"] == []
+
+
+def test_state_from_another_day_keeps_only_the_week(inputs, tmp_path):
+    from datetime import date
+
+    from desk import persist
+    from desk.risk import RiskState
+
+    path = tmp_path / "state.json"
+    persist.save(path, date(2026, 10, 27), RiskState(realized_today=-5000, realized_week=-5000,
+                                                     consecutive_losses=2), [], [])
+    st, open_pos, closed = persist.load(path, date(2026, 10, 28), {})
+    assert st.realized_today == 0 and st.realized_week == -5000 and st.consecutive_losses == 0
+    assert persist.load(path, date(2026, 11, 2), {}) is None   # next week starts fresh
+
+
+def test_condor_exit_uses_local_delta_not_vendor():
+    from desk.features.options import greeks, year_fraction
+    from desk.paper import Position
+    from desk.strategies import gen_iron_condor
+    from tests.test_strategies import SPOT, synthetic_chain
+
+    now, r = datetime(2026, 10, 28, 11, 0), 0.065
+    t = year_fraction(now, datetime(2026, 11, 3, 15, 30))
+    chain = synthetic_chain(iv=0.13, t=t, r=r)
+    book = {k: (b, a) for k, b, a in zip(chain["instrument_key"], chain["bid"], chain["ask"])}
+    desk = Desk(load_settings(), load_regime_config(), load_costs(), lenient_analyst(), picking_trader(),
+                quote=lambda k: book[k], tick_age=lambda k: 0.5, delta=lambda k: 0.95)  # vendor: junk
+    cand = gen_iron_condor(chain, "2026-11-03", 50)[0]
+    pos = Position(cand, 1, now, {l.instrument_key: l.price for l in cand.legs}, 0.0)
+    expected = max(abs(greeks(SPOT, l.strike, t, 0.13, r, l.side)["delta"]) for l in cand.legs if l.action == "SELL")
+    assert desk._short_delta(pos, now, SPOT) == pytest.approx(expected, abs=0.01)
+    assert expected < 0.30

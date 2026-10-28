@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+test_temp/
+test_temp2/
+.venv/
+data/
+.env
+config/settings.yaml
+desk/upstox/proto/MarketDataFeed_pb2.py
+desk/upstox/proto/MarketDataFeed.proto

@@ -1,0 +1,42 @@
+# Copy to config/settings.yaml. The access token is read from the
+# UPSTOX_ACCESS_TOKEN environment variable, never from this file.
+
+mode: paper            # paper | live  (live also requires LIVE_TRADING_APPROVED=yes in env)
+
+universe:
+  index_key: "NSE_INDEX|Nifty 50"
+  vix_key: "NSE_INDEX|India VIX"
+  underlying_symbol: "NIFTY"
+  futures_expiries: 2          # current + next month
+  option_expiries: 2           # nearest weekly + next
+  strikes_each_side: 15        # ATM +/- N strikes streamed live
+  recentre_after_strikes: 3    # re-subscribe when ATM drifts this many strikes
+  # Constituents and free-float shares are loaded from NIFTY_FF.xlsx.
+
+feed:
+  option_mode: full            # full gives depth + greeks + OI for options
+  index_mode: full
+  futures_mode: full
+  equity_mode: full
+  constituent_max_age_s: 300   # reject a decision cycle if any constituent quote is older
+  max_reconnect_backoff_s: 30
+
+storage:
+  dir: data
+  flush_every_s: 10
+
+risk:                          # set by Sidhant 2026-10-28: Rs 2L capital, 10% daily stop, intraday only
+  capital: 200000
+  intraday_only: true
+  max_daily_loss_pct: 10.0
+  max_loss_per_trade_pct: 5.0      # Rs 10,000; two full losses = daily stop
+  max_weekly_loss_pct: 20.0
+  max_open_structures: 2
+  max_lots_per_structure: 4
+  max_margin_utilisation_pct: 60
+  no_entry_before: "09:30"
+  no_entry_after: "14:30"
+  no_entry_after_expiry_day: "13:30"
+  force_flat: "15:15"
+  max_tick_age_s: 5
+  consecutive_losses_halve_size: 3
