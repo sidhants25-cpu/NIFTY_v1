@@ -7,6 +7,10 @@ arrives before the deadline the round is NO_TRADE.
 
     data/desk/requests/<request_id>.json    written by the desk
     data/desk/decisions/<request_id>.json   written by scripts.trader
+
+A request holds the packet the head trader reads (`scripts.trader pending` prints it) and a
+`context` it does not: the whole snapshot (`show market`), the option chain and the build
+context, so `scripts.trader build` and `decide --trade` price a ticket exactly as the desk will.
 """
 from __future__ import annotations
 
@@ -34,6 +38,11 @@ class InteractiveTraderTransport:
         self.root = Path(root)
         self.deadline_s, self.poll_s, self.clock, self.sleep = deadline_s, poll_s, clock, sleep
         self._seq = 0
+        self._context: dict | None = None
+
+    def attach(self, context: dict | None) -> None:
+        """Drill-down data for the next request (desk.agents.conductor calls this before asking)."""
+        self._context = context
 
     def __call__(self, system: str, user: str, schema: dict) -> str:
         now = self.clock()
@@ -48,6 +57,7 @@ class InteractiveTraderTransport:
             "instructions": system,
             "packet": json.loads(packet),
             "schema": schema,
+            "context": self._context,
         }
         _atomic_write(self.root / "requests" / f"{request_id}.json", req)
         decision = self.root / "decisions" / f"{request_id}.json"

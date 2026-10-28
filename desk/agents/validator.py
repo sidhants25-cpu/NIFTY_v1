@@ -21,7 +21,10 @@ NUM = re.compile(r"(?<![A-Za-z_])[-+]?\d[\d,]*(?:\.\d+)?")
 # Small integers are allowed as ordinary words ("two analysts", "top 3 walls").
 FREE_INTEGERS = set(range(0, 11))
 # Sections a watch cannot use: they are not in the per-minute snapshot Python checks.
-NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "TRADER_STATE", "DAY_PLAN", "VIEW")
+NOT_WATCHABLE = ("HIST_", "DESK", "PLAN", "TARGET", "THRESHOLDS", "IDEA", "ME", "POSITIONS", "BOOK", "HEADER", "LEVELS", "TALLY")
+# Strike references a ticket may use besides a feature id (desk.ticket).
+TICKET_REF = re.compile(r"^(ATM([+-]\d{1,2})?|D\d{1,2}|W\d{1,2})$", re.I)
+TICKET_OFFSET = re.compile(r"^(.*?)([+-]\d{1,2})?$")
 
 
 class AgentOutputError(ValueError):
@@ -67,8 +70,10 @@ def foreign_numbers(text: str, allowed: set[float]) -> list[str]:
 
 def _free_text_fields(obj: BaseModel) -> list[str]:
     d = obj.model_dump()
-    texts = [v for k, v in d.items() if k in ("rationale", "thesis", "invalidation", "working_view", "watch",
-                                              "desk_so_far", "brief", "escalate") and isinstance(v, str)]
+    texts = [v for k, v in d.items() if k in ("rationale", "headline", "thesis", "invalidation", "working_view",
+                                              "watch", "desk_so_far", "agree", "idea_why", "escalate")
+             and isinstance(v, str)]
+    texts += [x["topic"] for x in d.get("splits") or []]
     texts += [n["say"] for n in (d.get("post") or []) + (d.get("chase") or [])]
     texts += [h["text"] for h in d.get("hypotheses") or []]
     texts += [w["note"] for w in d.get("watches") or [] if isinstance(w, dict)]
@@ -131,11 +136,22 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
         update["watches"] = [_check_watch(w, keys, values) for w in obj.watches]
     if getattr(obj, "inval", None):
         update["inval"] = [_check_inval(c, keys, values, packet_numbers(packet)) for c in obj.inval]
-    for ref_field in ("support_strike_ref", "resistance_strike_ref", "strongest_objection_ref"):
-        ref = dumped.get(ref_field)
-        if ref and resolve(ref, keys) is None and ref not in (candidate_ids or set()):
-            raise AgentOutputError(f"unknown reference {ref!r} in {ref_field}")
-    for cid_field in ("candidate_id", "target_candidate_id"):
+    for ref_field in ("support_ref", "resistance_ref"):
+        if dumped.get(ref_field):
+            update[ref_field] = _level(dumped[ref_field], keys, values, ref_field)
+    ref = dumped.get("strongest_objection_ref")
+    if ref and resolve(ref, keys) is None and ref not in (candidate_ids or set()):
+        raise AgentOutputError(f"unknown reference {ref!r} in strongest_objection_ref")
+    for t_field in ("trade", "idea"):
+        if getattr(obj, t_field, None):
+            update[t_field] = check_ticket(getattr(obj, t_field), keys, values)
+    for sp in getattr(obj, "splits", None) or []:
+        if any(a not in AGENTS for a in sp.yes + sp.no):
+            raise AgentOutputError(f"unknown agent in split {sp.topic!r}")
+    for mid in [m for sp in getattr(obj, "splits", None) or [] for m in sp.msgs] + list(getattr(obj, "open_asks", None) or []):
+        if mid not in (message_ids or set()):
+            raise AgentOutputError(f"unknown message id {mid!r}")
+    for cid_field in ("candidate_id", "target"):
         cid = dumped.get(cid_field)
         if cid and candidate_ids is not None and cid not in candidate_ids:
             raise AgentOutputError(f"unknown candidate id {cid!r}")
@@ -146,6 +162,28 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
         if bad:
             raise AgentOutputError(f"numbers not present in packet: {bad}")
     return obj.model_copy(update=update) if update else obj
+
+
+def _level(ref: str, keys: set[str], values: dict[str, Any], what: str) -> str:
+    """A level named by feature id: resolved to its full id, and it must be a number."""
+    full = resolve(ref, keys)
+    v = values.get(full) if full else None
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        raise AgentOutputError(f"{what} {ref!r} is not a numeric feature id")
+    return full
+
+
+def check_ticket(t, keys: set[str], values: dict[str, Any]):
+    """Every leg's strike reference is ATM[+/-n], D<delta>, W<n> or a numeric feature id
+    (resolved to its full id here). Whether the legs make the structure is desk.ticket's call."""
+    legs = []
+    for leg in t.legs:
+        at = leg.at.strip()
+        if not TICKET_REF.match(at):
+            ref, off = TICKET_OFFSET.match(at).groups()
+            at = _level(ref, keys, values, "strike reference") + (off or "")
+        legs.append(leg.model_copy(update={"at": at}))
+    return t.model_copy(update={"legs": legs})
 
 
 def _check_note(n, keys: set[str], message_ids: set[str] | None):

@@ -3,6 +3,7 @@
 lens()    the DESK section added to an agent's packet on every call:
             WAKE               why it was called (its heartbeat, a watch, a question, a change)
             MANDATE            the head trader's standing instruction to it, if any
+            OPEN_POSITIONS     the desk's open trades, so it knows what its read is protecting
             NOTEBOOK           its own stance, conviction, hypotheses and last review time
             SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now]
             TAPE               every other analyst's latest stance: [stance, conviction, time, msg id, view]
@@ -57,11 +58,14 @@ class Mesh:
     # --- what an agent sees ----------------------------------------------------------
 
     def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "HEARTBEAT",
-             values: dict | None = None) -> dict:
-        """`values`: the market already flattened (Built.flat), if the caller has it."""
+             values: dict | None = None, positions: list[str] | None = None) -> dict:
+        """`values`: the market already flattened (Built.flat), if the caller has it; `positions`:
+        the ids of the desk's open trades (structure:expiry:legs)."""
         nb = self.board.notebook(role)
         now_values = values if values is not None else flatten(market)
         out: dict[str, Any] = {"WAKE": wake}
+        if positions:
+            out["OPEN_POSITIONS"] = positions
         if nb.get("mandate"):
             out["MANDATE"] = nb["mandate"]
         if nb.get("stance"):
@@ -123,8 +127,13 @@ class Mesh:
                               refs={f: _scalar(values.get(f)) for f in view["evidence"]})
         nb = self.board.notebook(role)
         nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"),
-                   "at": now.isoformat(timespec="seconds"), "review": snap,
-                   "msg": mid, "view": _first_sentence(view["rationale"])})
+                   "at": now.isoformat(timespec="seconds"), "review": snap, "msg": mid,
+                   "view": view.get("headline") or _first_sentence(view["rationale"]),
+                   # What the head trader's and the lead's desk view is built from (desk.agents.conductor).
+                   "fav": view.get("favour") or [], "avoid": view.get("avoid") or [],
+                   "sup": view.get("support_ref"), "res": view.get("resistance_ref"),
+                   "size": view.get("recommend_size"),
+                   "read": {k: v for k, v in view.items() if k not in ("post", "watches", "hypotheses")}})
         if view.get("hypotheses") is not None:
             nb["hyp"] = [[h["text"], h["kill_ref"]] for h in view["hypotheses"]]
         self.board.save_notebook(role, nb, now)

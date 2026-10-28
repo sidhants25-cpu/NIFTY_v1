@@ -20,7 +20,7 @@ from desk.features import futures as fu
 from desk.features import indicators as ind
 from desk.features import options as op
 from desk.features.baseline import DailyBaseline, daily_baseline, pctl_rank
-from desk.regime import Regime, Snapshot, classify
+from desk.regime import Regime, Snapshot, allowed_strategies, classify
 
 EXPIRY_TIME = time(15, 30)
 SESSION_END = time(15, 30)
@@ -148,6 +148,8 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
         event_risk=event_risk,
     )
     regime = classify(snap, regime_cfg)
+    # The playbook's matrix for this regime cell: a hint for the desk, not a gate (desk.ticket).
+    playbook, half_size = allowed_strategies(regime, regime_cfg)
 
     market = {
         "SPOT": {"PX.SPOT": spot},
@@ -184,7 +186,10 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
                "EVENT_BEFORE_CLOSE": event_risk},
         "REGIME": {"TREND": regime.trend.value, "VOL": regime.vol.value,
                    "POSITIONING": regime.positioning.value, "EVENT_RISK": regime.event_risk,
-                   "TREND_SCORE": regime.trend_score, "TREND_VOTES": regime.evidence["trend_votes"]},
+                   "TREND_SCORE": regime.trend_score, "TREND_VOTES": regime.evidence["trend_votes"],
+                   "PLAYBOOK": playbook, "HALF_SIZE": half_size},
+        # The classifier's thresholds (config/regime.yaml), so agents can cite the rule a label came from.
+        "THRESHOLDS": _thresholds(regime_cfg),
         # Upstox's own numbers, journaled for comparison only; no agent or rule reads them.
         "VENDOR": {"ATM_IV": atm_iv_vendor},
     }
@@ -192,3 +197,13 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
         market["DATA"] = x.health
     return Built(snap, regime, market, spot, atm_iv_pct / 100, forecast_vol, t_years,
                  em["expected_move"], step, is_expiry_day, ch, forward, rate)
+
+
+def _thresholds(cfg: dict) -> dict:
+    t, v, p = cfg["trend"], cfg["volatility"], cfg["positioning"]
+    return {"ADX_RANGE_MAX": t["adx_range_max"], "ADX_STRONG_MIN": t["adx_strong_min"],
+            "TREND_SCORE_MIN": t["score_trend_min"], "TREND_SCORE_STRONG": t["score_strong_min"],
+            "BREADTH_BULL_PCT": t["breadth_bull_pct"], "BREADTH_BEAR_PCT": t["breadth_bear_pct"],
+            "VIX_SPIKE_PCT": v["vix_spike_pct"], "IV_PCTL_CHEAP_MAX": v["iv_pctl_cheap_max"],
+            "IV_PCTL_RICH_MIN": v["iv_pctl_rich_min"], "PIN_MAX_PAIN_DIST_PCT": p["pin_max_pain_dist_pct"],
+            "PCR_PUT_SUPPORTED_MIN": p["pcr_put_supported_min"], "PCR_CALL_CAPPED_MAX": p["pcr_call_capped_max"]}

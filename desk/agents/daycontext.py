@@ -3,10 +3,10 @@
 Python carries this, not the model, so it survives context compaction, a stateless
 backend (`claude -p`) and a desk restart:
 
-  DAY_PLAN      the morning plan (data/briefs/<date>.plan.json) with each scenario's live
+  PLAN          the morning plan (data/briefs/<date>.plan.json) with each scenario's live
                 status, evaluated by Python against the round's features every round
-  TRADER_STATE  the trader's latest working view, its last few round notes, and the
-                entry thesis/invalidation of every open position
+  ME            the trader's latest working view and its last few round notes
+  position_notes  the entry thesis/invalidation of every open position (shown under POSITIONS)
 
 Stored in data/desk/trader_state/<date>.json, rewritten atomically after every round.
 Short keys throughout: every round re-sends this to the model.
@@ -94,21 +94,23 @@ class DayContext:
         return None
 
     def round_context(self, open_ids: set[str]) -> dict:
-        """Sections added to the head trader's packet."""
+        """Sections added to the head trader's packet: PLAN (the whole morning plan, each scenario
+        with its status now: st ACTIVE / ARMED / OFF, and since) and ME (its working view and its
+        recent round notes)."""
         out: dict[str, Any] = {}
         if self.plan:
+            status = self.scenario_status()
             sc = []
             for s in self.plan["sc"]:
                 rec = self.state["sc"].get(s["id"], {})
-                st = "ACTIVE" if rec.get("now") else "OFF" if rec.get("first") else "ARMED"
-                sc.append({**s, "st": st, **({"since": rec["first"]} if rec.get("first") else {})})
-            out["DAY_PLAN"] = {**self.plan, "sc": sc}
-        out["TRADER_STATE"] = {
-            "view": self.state["view"],
-            "recent": self.state["notes"][-RECENT_NOTES:],
-            "pos": {k: v for k, v in self.state["pos"].items() if k in open_ids},
-        }
+                sc.append({**s, "st": status[s["id"]], **({"since": rec["first"]} if rec.get("first") else {})})
+            out["PLAN"] = {**{k: v for k, v in self.plan.items() if k != "for"}, "sc": sc}
+        out["ME"] = {"view": self.state["view"], "recent": self.state["notes"][-RECENT_NOTES:]}
         return out
+
+    def position_notes(self, open_ids: set[str]) -> dict[str, dict]:
+        """The entry thesis and invalidation of each open position, as the head trader wrote them."""
+        return {k: v for k, v in self.state["pos"].items() if k in open_ids}
 
     def plan_levels(self) -> dict | None:
         """The plan's levels for the analysts: values only, no lean, so their reads stay independent."""

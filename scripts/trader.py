@@ -1,19 +1,27 @@
 """Head-trader CLI for the interactive Claude Code session.
 
   python -m scripts.trader pending                 # show the open decision round
-  python -m scripts.trader decide <request_id> --action ENTER --candidate <id> --size FULL \
+  python -m scripts.trader build "S4 BULL: SELL PE OC.PUT_WALLS.PUT_WALL_1; BUY PE W2"   # price a ticket
+  python -m scripts.trader decide <request_id> --action ENTER --trade "<ticket>" --size FULL \
          --thesis "..." --invalidation "..." [--inval "PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; ..."]
+  python -m scripts.trader decide <request_id> --action EXIT_REQUEST --candidate <open id> ...
   python -m scripts.trader status                  # positions, P&L, kill-switch state
+
+A ticket names the structure, direction and each leg's strike by reference (desk.ticket):
+  "S3 BULL: BUY CE ATM; SELL CE OC.CALL_WALLS.CALL_WALL_1"    "S1" (default construction)
+Python builds it on the request's snapshot (strikes, executable prices, lots, costs, POP, EV)
+and refuses one it may not enter; the desk builds the same package when it executes.
 
 Mesh desk (read-only drill-down, and orders to the desk):
   python -m scripts.trader show agent chain        # notebook, latest read, watches
   python -m scripts.trader show thread m41         # the whole thread, refs as value then / now
   python -m scripts.trader show feature OC.PCR_OI  # the feature through the day
+  python -m scripts.trader show market OC          # a section of the request's snapshot (all: no section)
   python -m scripts.trader show board --since 10:30
   python -m scripts.trader show watches
   python -m scripts.trader order chain --task "Is PUT_WALL_1 still being added to?"
   python -m scripts.trader order vol --mandate "..." | --pause | --resume | --reset
-  python -m scripts.trader order devil --challenge <candidate_id>
+  python -m scripts.trader order devil --challenge "<ticket>"
   python -m scripts.trader approve w1 w3 | all     # watches proposed before the open
   python -m scripts.trader drop w2
 
@@ -27,16 +35,16 @@ import json
 import sys
 from datetime import datetime
 
+from desk import ticket as tk
 from desk.agents.handoff import DESK_DIR, pending_requests, write_decision
-from desk.agents.roles import AGENTS
+from desk.agents.roles import AGENTS, SPECIALISTS
 from desk.agents.schemas import TraderDecision
-from desk.agents.validator import AgentOutputError, foreign_numbers, packet_numbers, validate
+from desk.agents.validator import AgentOutputError, check_ticket, flatten, foreign_numbers, packet_numbers, validate
 from desk.board import Board
+from desk.costs import load_costs
 from desk.history import SnapshotLog
 from desk.watches import Watches
 
-CAND_COLS = ["candidate_id", "strategy", "direction", "legs", "lots", "max_loss", "max_profit",
-             "pop_pct", "ev_after_costs", "reward_risk", "score", "fits"]
 ORDERS = ("task", "mandate", "pause", "resume", "reset", "challenge")
 
 
@@ -52,44 +60,86 @@ def _snapshots() -> SnapshotLog:
     return SnapshotLog(DESK_DIR / "snapshots" / f"{_now():%Y-%m-%d}.jsonl")
 
 
-def _book(b: dict | None) -> None:
-    if not b:
-        return
-    print(f"BOOK     day {b['DAY_PNL']} (realised {b['REALISED_TODAY']}, open {b['UNREALISED']})   "
-          f"room to stop {b['ROOM_TO_STOP']} of {b['DAILY_STOP']}   to target {b['TO_TARGET']} of {b['PROFIT_TARGET']}   "
-          f"losses in a row {b['CONSECUTIVE_LOSSES']}   quotes {b.get('QUOTES', 'FEED')}"
-          + (f"   HALTED: {b['HALTED']}" if b.get("HALTED") else ""))
-    for cid, o in (b.get("OPEN") or {}).items():
-        print(f"  open {cid} x{o['LOTS']} since {o['OPENED']}  net {o['NET_MTM']}  worst case {o['WORST_CASE']}"
-              + ("" if o["QUOTED"] else "  (no two-sided quote)"))
+def _j(x) -> str:
+    return json.dumps(x, separators=(",", ":"), ensure_ascii=False)
 
-def _mesh_view(r: dict, left: float) -> None:
+
+def _view(r: dict, left: float) -> None:
+    """The head trader's packet, one line per item. Every number is the desk's."""
     p = r["packet"]
     h = p["HEADER"]
-    print(f"REQUEST {r['request_id']}   {h['KIND']}   time {h['TIME']}   snapshot {h['SNAP']}   {left:.0f}s left")
+    print(f"REQUEST {r['request_id']}   {h['KIND']}   {h['TIME']}   {left:.0f}s left   data {h['DATA']}")
     print(f"TRIGGER  {'; '.join(h['TRIGGER'])}")
-    print(f"DATA     {h['DATA_HEALTH']}")
-    print(f"ENTRIES  {h.get('ENTRIES', 'OPEN')}")
-    _book(p.get("BOOK"))
+    print(f"ENTRIES  {h['ENTRIES']}")
     if r.get("rejected_previous_reply"):
         print(f"!! previous reply rejected: {r['rejected_previous_reply']}")
-    print("SINCE YOU LOOKED")
-    for line in p.get("SINCE_YOU_LOOKED") or ["  nothing new"]:
-        print(f"  {line}")
-    d = p["DESK"]
-    print(f"DESK  (coverage {d['COVERAGE']} of 4; an ENTER needs 3)")
-    for s in ("price", "chain", "vol", "breadth"):
-        v = d.get(s) or {}
-        flag = "changed" if v.get("changed") else "same"
-        extra = " PAUSED" if v.get("paused") else ""
-        print(f"  {s:<8} {v.get('stance') or '-':<13} {v.get('c') or '-':<4} {v.get('t') or '--:--'} {flag:<7}{extra} | {v.get('view') or ''}")
-    b = p.get("BRIEF")
-    print(f"BRIEF ({b['t']} {b['id']})  {b['text']}" if b else "BRIEF  none yet")
-    print("DEVIL  " + (json.dumps(p["DEVIL"]) if p.get("DEVIL") else "none"))
+    b = p.get("BOOK")
+    if b:
+        print(f"BOOK     day {b.get('DAY_PNL')} (realised {b.get('REALISED_TODAY')})   room to stop {b.get('ROOM_TO_STOP')}"
+              f"   to target {b.get('TO_TARGET')}   losses in a row {b.get('CONSECUTIVE_LOSSES')}"
+              + (f"   quotes {b['QUOTES']}" if b.get("QUOTES", "FEED") != "FEED" else "")
+              + (f"   HALTED: {b['HALTED']}" if b.get("HALTED") else ""))
+    for cid, o in (p.get("POSITIONS") or {}).items():
+        print(f"  open {cid} x{o.get('LOTS')} since {o.get('OPENED')}  net {o.get('NET_MTM')}  worst {o.get('WORST_CASE')}"
+              + ("" if o.get("QUOTED", True) else "  (no two-sided quote)")
+              + f"\n       thesis: {o.get('thesis')}  | inval: {o.get('inval')}")
+    print(f"TAPE     {'  '.join(f'{k}={v}' for k, v in (p.get('TAPE') or {}).items())}")
+    print(f"REGIME   {_j(p.get('REGIME'))}")
+    d = p.get("DESK") or {}
+    print(f"DESK     coverage {d.get('COVERAGE')} of 4 (ENTER needs 3)   size {d.get('SIZE', '-')}")
+    for s in SPECIALISTS:
+        r = d.get(s)
+        if not r:
+            print(f"  {s:<8} no read yet")
+            continue
+        flags = ("new " if r.get("new") else "") + ("" if r.get("fresh") else "STALE ") + ("PAUSED" if r.get("paused") else "")
+        print(f"  {s:<8} {r.get('stance') or '-':<13} {r.get('c') or '-':<4} {r.get('t') or '--:--'} {r.get('msg') or ''} "
+              f"{flags.strip()}\n           {r.get('headline') or ''}")
+        if r.get("why"):
+            print(f"           why: {r['why']}")
+        extra = {k: r[k] for k in ("evidence", "hyp", "fav", "avoid", "sup", "res", "positioning", "leaders",
+                                   "event_flags", "recommend_size", "mandate") if r.get(k)}
+        if extra:
+            print(f"           {_j(extra)}")
+    if d.get("TALLY"):
+        print(f"  tally   {'   '.join(f'{k}: {v}' for k, v in d['TALLY'].items())}")
+    for kind, rows in (d.get("LEVELS") or {}).items():
+        print(f"  {'support' if kind == 'S' else 'resist.'} " + "   ".join(f"{f}={v} ({who})" for f, v, who in rows))
+    br = p.get("BRIEF")
+    if br:
+        print(f"BRIEF    ({br.get('t')}) {br.get('agree', '')}")
+        if br.get("desk_so_far"):
+            print(f"  so far {br['desk_so_far']}")
+        for topic, yes, no, msgs in br.get("splits", []):
+            print(f"  split  {topic}: {', '.join(yes)} vs {', '.join(no)}  {' '.join(msgs)}")
+        if br.get("open"):
+            print(f"  unanswered {' '.join(br['open'])}")
+    idea = p.get("IDEA")
+    if idea:
+        print(f"IDEA     ({idea.get('t')}) {idea['ticket']}   {idea.get('why') or ''}")
+        if idea.get("error"):
+            print(f"  cannot build: {idea['error']}")
+        else:
+            print(f"  {idea['id']}  {'; '.join(idea['legs'])}  lots {idea['lots']}  net {idea['net']}  max loss "
+                  f"{idea['max_loss']}  max profit {idea['max_profit']}  rr {idea['rr']}  pop {idea['pop']}  ev {idea['ev']}")
+            for why in idea.get("cannot", []):
+                print(f"  CANNOT ENTER: {why}")
+            for n in idea.get("notes", []):
+                print(f"  note: {n}")
+    dv = p.get("DEVIL")
+    if isinstance(dv, dict):
+        print(f"DEVIL    on {dv.get('on')} ({dv.get('c')}): {dv.get('says')}   weak point {dv.get('ref')} = {dv.get('ref_now')}")
+        if dv.get("why"):
+            print(f"         why: {dv['why']}")
+    else:
+        print(f"DEVIL    {dv or 'none'}")
+    for line in p.get("SINCE_YOU_LOOKED") or []:
+        print(f"SINCE    {line}")
     for w in p.get("WATCHES") or []:
-        print(f"WATCH  {' '.join(str(x) for x in w)}")
-    print(f"REGIME  {json.dumps(p.get('REGIME'))}")
-    print(f"OPEN POSITIONS  {p.get('OPEN_POSITIONS') or 'none'}")
+        print(f"WATCH    {' '.join(str(x) for x in w)}")
+    print(f"PLAN     {_j(p['PLAN']) if p.get('PLAN') else 'none (no morning brief today)'}")
+    print(f"ME       {_j(p.get('ME'))}")
+    print("drill down: show market <SECTION> | show feature <id> | show agent <name> | show thread <m id>")
 
 
 def cmd_pending(_args) -> int:
@@ -99,24 +149,48 @@ def cmd_pending(_args) -> int:
         return 0
     r = reqs[-1]
     left = (datetime.fromisoformat(r["deadline"]) - datetime.now()).total_seconds()
-    _mesh_view(r, left)
-    _plan_and_candidates(r)
+    _view(r, left)
     return 0
 
 
-def _plan_and_candidates(r: dict) -> None:
-    p = r["packet"]
-    if p.get("DAY_PLAN"):
-        print(f"DAY_PLAN  {json.dumps(p['DAY_PLAN'], separators=(',', ':'))}")
-    else:
-        print("DAY_PLAN  none (no morning brief today)")
-    print(f"TRADER_STATE  {json.dumps(p.get('TRADER_STATE'), separators=(',', ':'))}")
-    print("CANDIDATES (eligible; Python-computed)")
-    for c in p.get("CANDIDATES", []):
-        print("  " + "  ".join(f"{k}={c.get(k)}" for k in CAND_COLS))
-    if not p.get("CANDIDATES"):
-        print("  none -> NO_TRADE unless you request an exit")
-    print(f"full packet: {DESK_DIR / 'requests' / (r['request_id'] + '.json')}")
+def _request(request_id: str | None) -> dict | None:
+    """A request by id, else the open one."""
+    if request_id:
+        path = DESK_DIR / "requests" / f"{request_id}.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    reqs = pending_requests(DESK_DIR)
+    return reqs[-1] if reqs else None
+
+
+def _against(req: dict) -> dict:
+    """What a reply is checked against: the packet plus the snapshot it was built from."""
+    return {**((req.get("context") or {}).get("MARKET") or {}), **req["packet"]}
+
+
+def _build(req: dict, text: str):
+    """The package the desk would build for this ticket on the request's snapshot."""
+    ctx = req.get("context") or {}
+    if not ctx.get("CHAIN") or not ctx.get("BUILD"):
+        raise tk.TicketError("this request carries no chain (no entry is possible in it)")
+    chain, live = tk.chain_from_records(ctx["CHAIN"])
+    against = _against(req)
+    t = check_ticket(tk.parse(text), set(flatten(against)), flatten(against))
+    return t, tk.build(t, chain, flatten(against), tk.BuildContext.from_dict(ctx["BUILD"]), load_costs(),
+                       live=live, open_ids=set(req["packet"].get("POSITIONS") or {}))
+
+
+def cmd_build(args) -> int:
+    req = _request(args.request)
+    if req is None:
+        print("No open decision round.")
+        return 1
+    try:
+        _, c = _build(req, args.ticket)
+    except (tk.TicketError, AgentOutputError) as exc:
+        print(f"CANNOT BUILD: {exc}")
+        return 1
+    print(tk.package_text(c))
+    return 0
 
 
 def parse_inval(text: str | None) -> list[dict]:
@@ -137,44 +211,66 @@ def parse_inval(text: str | None) -> list[dict]:
 
 
 def cmd_decide(args) -> int:
-    path = DESK_DIR / "requests" / f"{args.request_id}.json"
-    if not path.exists():
+    req = _request(args.request_id)
+    if req is None:
         print(f"unknown request {args.request_id}")
         return 1
-    req = json.loads(path.read_text(encoding="utf-8"))
     if datetime.fromisoformat(req["deadline"]) < datetime.now():
         print("deadline passed; the desk already treated this round as NO_TRADE")
         return 1
     packet = req["packet"]
-    ids = {c["candidate_id"] for c in packet.get("CANDIDATES", [])} | set(packet.get("OPEN_POSITIONS", []))
     try:
         inval = parse_inval(args.inval)
     except ValueError as exc:
         print(f"REJECTED: {exc}")
         return 1
-    decision = {"action": args.action, "candidate_id": args.candidate, "size_choice": args.size,
+    trade = None
+    if args.action == "ENTER":
+        if not args.trade:
+            print("REJECTED: ENTER needs --trade \"<ticket>\" (e.g. copy IDEA's ticket)")
+            return 1
+        try:
+            t, c = _build(req, args.trade)
+        except (tk.TicketError, AgentOutputError) as exc:
+            print(f"REJECTED: {exc}")
+            return 1
+        print(tk.package_text(c))
+        if c.rejected:
+            print("REJECTED: this trade cannot be entered")
+            return 1
+        trade = t.model_dump(mode="json")
+        args.candidate = c.candidate_id
+    decision = {"action": args.action, "trade": trade, "candidate_id": args.candidate, "size_choice": args.size,
                 "thesis": args.thesis, "invalidation": args.invalidation,
                 "working_view": args.view, "watch": args.watch, "scenario_id": args.scenario,
                 "inval": inval or None}
-    decision = {k: v for k, v in decision.items() if v is not None or k == "candidate_id"}
+    decision = {k: v for k, v in decision.items() if v is not None}
+    if args.action == "EXIT_REQUEST" and args.candidate not in (packet.get("POSITIONS") or {}):
+        print(f"REJECTED: {args.candidate!r} is not an open position")
+        return 1
     try:
-        validate(decision, TraderDecision, packet, ids)
+        validate(decision, TraderDecision, _against(req))
     except AgentOutputError as exc:
         print(f"REJECTED: {exc}")
         return 1
-    write_decision(args.request_id, decision, DESK_DIR)
-    print(f"decision written for {args.request_id}: {args.action} {args.candidate or ''}")
+    write_decision(req["request_id"], decision, DESK_DIR)
+    print(f"decision written for {req['request_id']}: {args.action} {args.candidate or ''}")
     return 0
 
 
 # --- mesh desk: drill-down -------------------------------------------------------------
 
-def _latest_packet() -> dict:
-    """The newest request's packet (answered or not), else the latest snapshot: what an order's
-    numbers are checked against."""
+def _latest_request() -> dict | None:
     reqs = sorted((DESK_DIR / "requests").glob("*.json"))
-    if reqs:
-        return json.loads(reqs[-1].read_text(encoding="utf-8"))["packet"]
+    return json.loads(reqs[-1].read_text(encoding="utf-8")) if reqs else None
+
+
+def _latest_packet() -> dict:
+    """The newest request's packet and snapshot (answered or not), else the latest snapshot:
+    what an order's numbers are checked against."""
+    req = _latest_request()
+    if req:
+        return _against(req)
     latest = _snapshots().latest
     return latest["v"] if latest else {}
 
@@ -218,6 +314,18 @@ def cmd_show(args) -> int:
             since = _now().replace(hour=h, minute=m, second=0, microsecond=0)
         for m in b.messages(since=since):
             print(_fmt_msg(m, now_values))
+    elif args.what == "market":
+        req = _latest_request()
+        market = ((req or {}).get("context") or {}).get("MARKET")
+        if not market:
+            print("no snapshot in the latest request")
+            return 1
+        sections = [args.name.upper()] if args.name else list(market)
+        for sec in sections:
+            if sec not in market:
+                print(f"unknown section {sec}; sections: {' '.join(market)}")
+                return 1
+            print(f"{sec}  {_j(market[sec])}")
     elif args.what == "watches":
         for w in Watches(DESK_DIR / "desk.db", _now().date()).all():
             print(f"{w.describe():<50} {w.owner:<8} {w.status:<8} {w.priority:<8} fired {w.fired or '-'}  {w.note}")
@@ -248,6 +356,12 @@ def cmd_order(args) -> int:
     if o == "challenge" and args.agent != "devil":
         print("--challenge goes to the devil")
         return 1
+    if o == "challenge":
+        try:
+            tk.parse(args.challenge)
+        except tk.TicketError as exc:
+            print(f"REJECTED: {exc}")
+            return 1
     value = getattr(args, o)
     return _post_order(args.agent, o.upper() + (f": {value}" if isinstance(value, str) else ""))
 
@@ -267,21 +381,26 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pending").set_defaults(fn=cmd_pending)
     sub.add_parser("status").set_defaults(fn=cmd_status)
+    bp = sub.add_parser("build")
+    bp.add_argument("ticket", help='e.g. "S3 BULL: BUY CE ATM; SELL CE OC.CALL_WALLS.CALL_WALL_1"')
+    bp.add_argument("--request", default=None, help="request id (default: the open one)")
+    bp.set_defaults(fn=cmd_build)
     d = sub.add_parser("decide")
     d.add_argument("request_id")
     d.add_argument("--action", required=True, choices=["ENTER", "NO_TRADE", "EXIT_REQUEST"])
-    d.add_argument("--candidate", default=None)
+    d.add_argument("--trade", default=None, help="ENTER: the ticket Python builds")
+    d.add_argument("--candidate", default=None, help="EXIT_REQUEST: the open position's id")
     d.add_argument("--size", default="NONE", choices=["FULL", "HALF", "NONE"])
     d.add_argument("--thesis", required=True)
     d.add_argument("--invalidation", required=True)
     d.add_argument("--view", default=None, help="working view carried to later rounds")
     d.add_argument("--watch", default=None, help="what to check next round")
-    d.add_argument("--scenario", default=None, help="DAY_PLAN scenario id acted under")
+    d.add_argument("--scenario", default=None, help="PLAN scenario id acted under")
     d.add_argument("--inval", default=None,
                    help="mesh desk: up to 3 conditions Python watches, e.g. 'PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; VOL.VIX > 14.2'")
     d.set_defaults(fn=cmd_decide)
     sh = sub.add_parser("show")
-    sh.add_argument("what", choices=["agent", "thread", "feature", "board", "watches"])
+    sh.add_argument("what", choices=["agent", "thread", "feature", "board", "watches", "market"])
     sh.add_argument("name", nargs="?", default=None)
     sh.add_argument("--since", default=None, help="HH:MM, for show board")
     sh.add_argument("--history", action="store_true", help="accepted for show feature (always the day's series)")

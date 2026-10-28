@@ -17,14 +17,17 @@ from tests.test_agents import ROLE_MARKERS, fake_analyst
 from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 
 
-def picking_trader(action="ENTER"):
+BULL_SPREAD = {"structure": "S3", "direction": "BULL", "legs": []}     # the playbook's default construction
+
+
+def picking_trader(action="ENTER", ticket=BULL_SPREAD):
+    """ENTERs `ticket` whenever entries are open; otherwise passes."""
     def t(system, user, schema):
         packet = json.loads(user.split("\n\nYour previous reply")[0])
-        cands = packet["CANDIDATES"]
-        if action == "ENTER" and cands:
-            return json.dumps({"action": "ENTER", "candidate_id": cands[0]["candidate_id"], "size_choice": "FULL",
+        if action == "ENTER" and packet["HEADER"]["ENTRIES"] == "OPEN" and packet["HEADER"]["KIND"] == "DECISION":
+            return json.dumps({"action": "ENTER", "trade": ticket, "size_choice": "FULL",
                                "thesis": "Analysts aligned with the regime.", "invalidation": "Regime flips."})
-        return json.dumps({"action": "NO_TRADE", "candidate_id": None, "size_choice": "NONE",
+        return json.dumps({"action": "NO_TRADE", "size_choice": "NONE",
                            "thesis": "Nothing compelling.", "invalidation": "n/a"})
     return t
 
@@ -35,8 +38,7 @@ def lenient_analyst():
 
 
 ROLE_FIELDS = {"price": {"bias": "NEUTRAL"},
-               "chain": {"bias": "NEUTRAL", "support_strike_ref": None, "resistance_strike_ref": None,
-                         "positioning": "DISAGREE"},
+               "chain": {"bias": "NEUTRAL", "positioning": "DISAGREE"},
                "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "HALF"},
                "breadth": {"confirms_trend": "MIXED", "leaders": []}}
 
@@ -46,10 +48,10 @@ def reading_analyst():
     def t(system, user, schema):
         packet = json.loads(user.split("\n\nYour previous reply")[0])
         role = next(r for r, m in ROLE_MARKERS.items() if f"Role: {m}" in system)
-        base = {"conviction": "LOW", "evidence": ["REGIME.TREND"], "rationale": "Mixed picture."}
+        base = {"conviction": "LOW", "evidence": ["REGIME.TREND"], "headline": "Mixed picture.",
+                "rationale": "Mixed picture."}
         if role == "devil":
-            return json.dumps({**base, "target_candidate_id": packet["TOP_CANDIDATE"]["candidate_id"],
-                               "strongest_objection_ref": "TOP_CANDIDATE.max_loss"})
+            return json.dumps({**base, "target": packet["TARGET"]["ID"], "strongest_objection_ref": "PX.VWAP"})
         return json.dumps({**base, **ROLE_FIELDS[role]})
     return t
 
@@ -87,12 +89,28 @@ def test_cycle_enters_through_risk_gate_and_exits_at_close(inputs):
     assert not desk.broker.open and not desk.state.open
 
 
-def test_legs_off_feed_are_not_offered(inputs):
+def test_legs_off_feed_cannot_be_entered(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader())
     out = ask(desk, inputs, set())
-    assert all("leg not on live feed" in c.rejected for c in out.candidates)
+    assert "leg not on live feed" in out.agents.overridden
     assert out.entered is None and out.agents.decision.action.value == "NO_TRADE"
+
+
+def test_head_trader_places_the_strikes_and_python_builds_the_trade(inputs):
+    inputs.events = []
+    put_spread = {"structure": "S4", "direction": "BULL",
+                  "legs": [{"action": "SELL", "side": "PE", "at": "OC.PUT_WALLS.PUT_WALL_1-1"},
+                           {"action": "BUY", "side": "PE", "at": "W2"}]}
+    desk, book = make_desk(inputs, picking_trader(ticket=put_spread))
+    built = desk.prepare(inputs)
+    wall = built.market["OC"]["PUT_WALLS"]["PUT_WALL_1"]
+    out = ask(desk, inputs, set(book))
+    legs = {(l.action, l.strike) for l in out.package.legs}
+    step = built.strike_step
+    assert legs == {("SELL", wall - step), ("BUY", wall - 3 * step)}, out.agents.overridden
+    assert out.package.candidate_id == out.agents.decision.candidate_id
+    assert out.package.lots >= 1 and out.package.max_loss <= 10000 and not out.package.rejected
 
 
 def test_no_trade_leaves_book_flat(inputs):
@@ -225,14 +243,22 @@ def test_trend_exit_needs_two_consecutive_minutes(inputs):
     from desk.regime import Trend
 
     desk, _ = make_desk(inputs, picking_trader("NO_TRADE"))
-    pos = SimpleNamespace(cand=SimpleNamespace(strategy="S3", direction="BULL"))
-    desk.observe_regime(Trend.UP)
+    pos = SimpleNamespace(cand=SimpleNamespace(strategy="S3", direction="BULL", candidate_id="bull"))
+    desk.broker.open.append(pos)
     desk.observe_regime(Trend.RANGE)
+    desk.observe_regime(Trend.RANGE)
+    assert not desk._trend_invalidated(pos)            # entered ahead of the label: a range is not against it
+    desk.observe_regime(Trend.DOWN)
     assert not desk._trend_invalidated(pos)            # one minute against it
     desk.observe_regime(Trend.DOWN)
     assert desk._trend_invalidated(pos)
+    desk.observe_regime(Trend.UP)                      # the trend it rode ...
+    desk.observe_regime(Trend.RANGE)
+    desk.observe_regime(Trend.RANGE)
+    assert desk._trend_invalidated(pos)                # ... is gone
+    desk.broker.open.clear()
     ask(desk, inputs, set())
-    assert len(desk.trends) == 2 and desk.trends[-1] == Trend.DOWN   # requests do not touch the per-minute view
+    assert len(desk.trends) == 2 and desk.trends[-1] == Trend.RANGE   # requests do not touch the per-minute view
 
 
 def recording(trader):
@@ -245,14 +271,16 @@ def recording(trader):
     return t, seen
 
 
-def test_an_open_structure_is_not_offered_again(inputs):
+def test_an_open_structure_is_not_entered_again(inputs):
     inputs.events = []
-    desk, book = make_desk(inputs, picking_trader())
+    first_leg = {"structure": "S3", "direction": "BULL", "legs": [{"action": "BUY", "side": "CE", "at": "ATM"},
+                                                                  {"action": "SELL", "side": "CE", "at": "ATM+4"}]}
+    desk, book = make_desk(inputs, picking_trader(ticket=first_leg))
     first = ask(desk, inputs, set(book))
-    assert first.entered
+    assert first.entered, first.agents.overridden
     second = ask(desk, inputs, set(book))
+    assert second.entered is None and "already open" in second.agents.overridden
     held = first.entered.cand.candidate_id
-    assert any(c.candidate_id == held and "already open" in c.rejected for c in second.candidates)
     assert [p.cand.candidate_id for p in desk.broker.open].count(held) == 1
     assert [o.candidate_id for o in desk.state.open].count(held) == 1
 
@@ -267,7 +295,7 @@ def test_half_size_rescales_the_trade_it_enters(inputs):
     desk, book = make_desk(inputs, half)
     desk.gate.trade_limit = 20000                           # room for a multi-lot candidate
     out = ask(desk, inputs, set(book))
-    offered = next(c for c in out.candidates if c.candidate_id == out.entered.cand.candidate_id)
+    offered = out.package
     assert offered.lots == 3 and out.entered.lots == 1
     one = out.entered.cand
     assert one.lots == 1 and one.max_profit < offered.max_profit / 2 and one.max_loss < offered.max_loss / 2
@@ -288,15 +316,15 @@ def test_half_of_one_lot_is_refused(inputs):
     assert out.entered is None and out.blocked == "HALF of 1 lot rounds to zero lots"
 
 
-def test_no_candidates_when_no_entry_is_possible_but_the_book_is_shown(inputs):
+def test_no_entry_when_none_is_possible_but_the_book_is_shown(inputs):
     inputs.events = []
     trader, seen = recording(picking_trader())
     desk, book = make_desk(inputs, trader)
     desk.state.halted_reason = "daily loss limit hit"
     out = ask(desk, inputs, set(book))
-    assert out.entries.startswith("desk halted") and out.candidates == [] and out.entered is None
+    assert out.entries.startswith("desk halted") and out.package is None and out.entered is None
     packet = seen[-1]
-    assert packet["CANDIDATES"] == [] and packet["HEADER"]["ENTRIES"].startswith("desk halted")
+    assert "IDEA" not in packet and "DEVIL" not in packet and packet["HEADER"]["ENTRIES"].startswith("desk halted")
     assert packet["BOOK"]["HALTED"] == "daily loss limit hit" and packet["BOOK"]["DAILY_STOP"] == 20000
     assert desk.done_for_the_day(inputs.now)
 
@@ -310,11 +338,11 @@ def test_head_trader_sees_the_book(inputs):
     desk.state.realized_today = -1500.0
     desk.manage_exits(datetime(2026, 10, 28, 11, 1), spot=out.built.spot)
     ask(desk, inputs, set(book))
-    b = seen[-1]["BOOK"]
-    assert b["REALISED_TODAY"] == -1500.0 and b["OPEN"][held]["LOTS"] == out.entered.lots
+    b, pos = seen[-1]["BOOK"], seen[-1]["POSITIONS"][held]
+    assert b["REALISED_TODAY"] == -1500.0 and pos["LOTS"] == out.entered.lots and "OPEN" not in b
     assert b["DAY_PNL"] == pytest.approx(-1500.0 + b["UNREALISED"], abs=0.01)
     assert b["ROOM_TO_STOP"] == pytest.approx(20000 + b["DAY_PNL"], abs=0.01)
-    assert b["TO_TARGET"] == 11500.0 and b["OPEN"][held]["WORST_CASE"] == desk.state.open[0].max_loss
+    assert b["TO_TARGET"] == 11500.0 and pos["WORST_CASE"] == desk.state.open[0].max_loss
     assert seen[-1]["HEADER"]["ENTRIES"] == "OPEN"
 
 

@@ -9,7 +9,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
@@ -48,17 +48,26 @@ class CycleResult:
     decision: TraderDecision
     overridden: str | None = None                # why the decision was forced to NO_TRADE
     hashes: dict[str, str] = field(default_factory=dict)
+    package: Any = None                          # ENTER: the trade Python built from the ticket (Candidate)
 
 
 def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel],
-         candidate_ids: set[str] | None, retries: int = 1, message_ids: set[str] | None = None) -> BaseModel:
-    user = json.dumps(packet, default=str)
+         candidate_ids: set[str] | None, retries: int = 1, message_ids: set[str] | None = None,
+         context: dict | None = None, check: Callable[[BaseModel], None] | None = None) -> BaseModel:
+    """Ask and validate, with one retry that is told what was wrong. `context`: more of the
+    snapshot that ids and numbers in the reply may come from (the reader drills into it, it is
+    not sent); `check`: a further test that raises AgentOutputError (e.g. the ticket builds)."""
+    user = json.dumps(packet, default=str, separators=(",", ":"))
     json_schema = schema.model_json_schema()
+    against = {**context, **packet} if context else packet
     err = None
     for _ in range(retries + 1):
         prompt = user if err is None else f"{user}\n\nYour previous reply was rejected: {err}. Fix it."
         try:
-            return validate(transport(system, prompt, json_schema), schema, packet, candidate_ids, message_ids)
+            reply = validate(transport(system, prompt, json_schema), schema, against, candidate_ids, message_ids)
+            if check:
+                check(reply)
+            return reply
         except AgentOutputError as exc:
             err = str(exc)
         except Exception as exc:  # network/API failure: no retry storm, abstain
@@ -66,17 +75,18 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
     raise AgentOutputError(err or "unknown")
 
 
-def guard(decision: TraderDecision, cand_ids: set[str], open_ids: set[str],
+def guard(decision: TraderDecision, trade: Any, open_ids: set[str],
           overridden: str | None = None) -> tuple[TraderDecision, str | None]:
-    """Turn a decision Python cannot carry out into NO_TRADE, with the reason."""
-    if decision.action == Action.ENTER and decision.candidate_id not in cand_ids:
-        overridden = "ENTER on a non-tradeable candidate"
+    """Turn a decision Python cannot carry out into NO_TRADE, with the reason. `trade`: the
+    package built from an ENTER's ticket (None if there was none or it could not be built)."""
+    if decision.action == Action.ENTER and trade is None:
+        overridden = overridden or "ENTER without a trade Python could build"
     if decision.action == Action.EXIT_REQUEST and decision.candidate_id not in open_ids:
         overridden = "EXIT_REQUEST on a position that is not open"
     if decision.action == Action.ENTER and decision.size_choice == Size.NONE:
         overridden = "ENTER with size NONE"
     if overridden and decision.action != Action.NO_TRADE:
-        decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
+        decision = TraderDecision(action=Action.NO_TRADE, size_choice=Size.NONE,
                                   thesis=decision.thesis, invalidation=decision.invalidation)
     return decision, overridden
 
@@ -86,6 +96,7 @@ def _journal(result: CycleResult, trader_packet: dict, journal_dir: str | Path, 
     path.parent.mkdir(parents=True, exist_ok=True)
     entry = {"ts": result.ts.isoformat(), "hashes": result.hashes, "views": result.views,
              "decision": result.decision.model_dump(mode="json"), "overridden": result.overridden,
+             "package": result.package.table_row() if result.package is not None else None,
              "trader_packet": trader_packet,
              # The full feature snapshot the analysts were given, so a round can be audited or replayed.
              "market": market}

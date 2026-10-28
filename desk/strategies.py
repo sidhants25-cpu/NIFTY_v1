@@ -1,5 +1,7 @@
-"""Strategy candidate engine: builds, prices, filters, sizes and scores defined-risk
-option structures. Everything an agent sees about a trade is computed here.
+"""Pricing engine for defined-risk option structures: payoff, POP, EV, breakevens, sizing and
+costs. The head trader chooses the trade (desk.ticket); everything numeric about it is computed
+here. The generators below are the playbook's default constructions, used when a ticket names
+a structure without its legs.
 
 Chain input: one expiry, columns strike, side (CE/PE), instrument_key, bid, ask,
 ltp, oi, delta, iv (IV in percent), with iv and greeks solved locally by
@@ -81,6 +83,7 @@ class Candidate:
     min_reward_risk: float = 0.0
     score: float = 0.0
     rejected: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)   # facts the head trader should see; never block (desk.ticket)
 
     def table_row(self) -> dict:
         """Flat row for the head-trader packet."""

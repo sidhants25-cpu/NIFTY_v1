@@ -8,7 +8,7 @@ from desk.agents.schemas import TraderDecision
 from desk.board import Board
 from desk.history import SnapshotLog
 from desk.watches import Watches
-from tests.test_agents import CANDS, CID, MARKET
+from tests.test_agents import CID, MARKET, TICKET, fake_builder
 
 DAY = datetime(2026, 10, 28)
 PLAN = {"for": "2026-10-28", "lean": "UP", "lv": [["S1", 25400.0, "support"]],
@@ -16,8 +16,7 @@ PLAN = {"for": "2026-10-28", "lean": "UP", "lv": [["S1", 25400.0, "support"]],
 MARKERS = {"price": "price and futures analyst", "chain": "options-chain analyst",
            "vol": "volatility and event analyst", "breadth": "breadth analyst", "devil": "devil's advocate"}
 FIELDS = {"price": {"bias": "BULL"},
-          "chain": {"bias": "BULL", "support_strike_ref": "PUT_WALL_1", "resistance_strike_ref": None,
-                    "positioning": "PUT_SUPPORTED"},
+          "chain": {"bias": "BULL", "support_ref": "PUT_WALL_1", "positioning": "PUT_SUPPORTED", "favour": ["S4"]},
           "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "FULL"},
           "breadth": {"confirms_trend": "YES", "leaders": ["HDFCBANK"]}}
 
@@ -42,16 +41,18 @@ class Desk:
         packet = json.loads(user.split("\n\nYour previous reply")[0])
         if "desk lead (chief of staff)" in system:
             self.calls.append(("lead", packet))
-            return json.dumps({"desk_so_far": "Quiet open.", "threads": [], "brief": "Desk leans bullish.",
+            return json.dumps({"desk_so_far": "Quiet open.", "threads": [], "agree": "Desk leans bullish.",
                                "escalate": None, "chase": [], **self.lead})
         role = next(r for r, m in MARKERS.items() if f"Role: {m}" in system)
         self.calls.append((role, packet))
         if role in self.abstain:
             return "{}"
-        base = {"conviction": "MED", "evidence": ["REGIME.TREND"], "rationale": f"{role} read."}
+        base = {"conviction": "MED", "evidence": ["REGIME.TREND"], "headline": f"{role} headline.",
+                "rationale": f"{role} read."}
         if role == "devil":
-            return json.dumps({**base, "target_candidate_id": packet["TOP_CANDIDATE"]["candidate_id"],
-                               "strongest_objection_ref": "TOP_CANDIDATE.max_loss"})
+            target = packet["TARGET"]["ID"]
+            return json.dumps({**base, "target": target,
+                               "strongest_objection_ref": "PX.VWAP" if target == "VIEW" else "TARGET.max_loss"})
         return json.dumps({**base, **FIELDS[role], **self.extra.pop(role, {})})
 
     def trader(self, system, user, schema):
@@ -92,27 +93,39 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     r = minute(c, snaps, day, "09:25")
     assert r.trigger.kind == "OPENING"
     d.decision = {**d.decision, "working_view": "Lean up while PUT_WALL_1 holds."}
-    res = c.decide(r.trigger, MARKET, CANDS, set(), at("09:25"))
+    res = c.decide(r.trigger, MARKET, set(), at("09:25"), builder=fake_builder())
     opus = d.calls[-1][1]
-    assert opus["HEADER"]["KIND"] == "OPENING" and opus["CANDIDATES"] == [] and opus["DESK"]["COVERAGE"] == 4
+    assert opus["HEADER"]["KIND"] == "OPENING" and "IDEA" not in opus and "DEVIL" not in opus
+    assert opus["DESK"]["COVERAGE"] == 4 and opus["WATCHES"][0][0] == "w1"         # proposed, for approval
     assert res.decision.action.value == "NO_TRADE"
     c.board.post("opus", "ORDER", "APPROVE: all", at("09:26"))
     c.board.post("opus", "ORDER", "MANDATE: Watch the put writers at PUT_WALL_1.", at("09:26"), to="chain")
 
     n = len(d.calls)
+    d.lead = {"idea": TICKET, "idea_why": "chain and vol back it."}
     r = minute(c, snaps, day, "09:30")
     assert c.watches.get("w1").status == "LIVE" and c.board.notebook("chain")["mandate"].startswith("Watch")
     assert r.trigger.kind == "DECISION" and "FIRST: opening range complete" in r.trigger.reasons
-    d.decision = {"action": "ENTER", "candidate_id": CID, "size_choice": "FULL", "thesis": "Puts defended.",
-                  "invalidation": "Spot below PUT_WALL_1.",
+    d.decision = {"action": "ENTER", "trade": TICKET, "size_choice": "FULL", "thesis": "Puts defended.",
+                  "invalidation": "Spot below PUT_WALL_1.", "scenario_id": "UP_TREND",
                   "inval": [{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}]}
-    res = c.decide(r.trigger, MARKET, CANDS, set(), at("09:30"))
+    res = c.decide(r.trigger, MARKET, set(), at("09:30"), builder=fake_builder())
     called = d.called(n)
     assert {"price", "chain", "vol", "breadth"} <= set(called) and "devil" in called   # refreshed, then attacked
+    devil_packet = next(p for r_, p in reversed(d.calls) if r_ == "devil")
+    assert devil_packet["TARGET"]["ID"] == CID and devil_packet["TARGET"]["TICKET"].startswith("S4 BULL")
     opus = d.calls[-1][1]
-    assert opus["CANDIDATES"][0]["fits"] == "FITS UP_TREND" and opus["DEVIL"]["target_candidate_id"] == CID
-    assert opus["MARKET"]["PX"]["SPOT"] == 25512.35 and opus["BRIEF"]["text"] == "Desk leans bullish."
-    assert res.decision.action.value == "ENTER" and res.decision.inval[0].threshold == "OC.PUT_WALLS.PUT_WALL_1"
+    # The head trader reads the desk's work: whole reads, the tally, the levels, the priced idea, the devil.
+    chain = opus["DESK"]["chain"]
+    assert chain["stance"] == "BULL" and chain["headline"] == "chain headline." and chain["why"] == "chain read."
+    assert chain["sup"] == ["OC.PUT_WALLS.PUT_WALL_1", 25400.0] and chain["evidence"] == {"REGIME.TREND": ["UP", "UP"]}
+    assert opus["DESK"]["TALLY"] == {"S4": "+chain"} and opus["DESK"]["LEVELS"]["S"] == [["OC.PUT_WALLS.PUT_WALL_1", 25400.0, "chain"]]
+    assert opus["IDEA"]["id"] == CID and opus["IDEA"]["ticket"].startswith("S4 BULL") and opus["IDEA"]["lots"] == 1
+    assert opus["DEVIL"]["on"] == CID and opus["DEVIL"]["says"] == "devil headline."
+    assert opus["TAPE"]["PX.SPOT"] == 25512.35 and opus["BRIEF"]["agree"] == "Desk leans bullish."
+    assert "MARKET" not in opus and "CANDIDATES" not in opus
+    assert res.decision.action.value == "ENTER" and res.decision.candidate_id == CID and res.package.lots == 1
+    assert res.decision.inval[0].threshold == "OC.PUT_WALLS.PUT_WALL_1"
     assert c.coverage(at("09:31")) == 4 and c.fits_off(res.decision) is None
 
     # The trade's invalidation becomes a POSITION watch owned by price, checked every minute.
@@ -132,9 +145,9 @@ def test_questions_changes_gap_and_heartbeat(tmp_path):
     c, d, snaps, day = make(tmp_path)
     minute(c, snaps, day, "09:20")
     r = minute(c, snaps, day, "09:25")
-    c.decide(r.trigger, MARKET, [], set(), at("09:25"))
+    c.decide(r.trigger, MARKET, set(), at("09:25"), builder=fake_builder())
     r = minute(c, snaps, day, "09:30")
-    c.decide(r.trigger, MARKET, CANDS, set(), at("09:30"))
+    c.decide(r.trigger, MARKET, set(), at("09:30"), builder=fake_builder())
 
     claim = c.board.notebook("breadth")["msg"]
     d.extra["price"] = {"post": [{"k": "ASK", "to": "breadth", "re": claim, "refs": ["BR.PCT_ADVANCING"],
@@ -165,8 +178,8 @@ def test_trader_cannot_trade_at_the_opening_and_held_requests_return(tmp_path):
     c, d, snaps, day = make(tmp_path)
     minute(c, snaps, day, "09:20")
     r = minute(c, snaps, day, "09:25")
-    d.decision = {"action": "ENTER", "candidate_id": CID, "size_choice": "FULL", "thesis": "Early.", "invalidation": "n/a"}
-    res = c.decide(r.trigger, MARKET, CANDS, set(), at("09:25"))
+    d.decision = {"action": "ENTER", "trade": TICKET, "size_choice": "FULL", "thesis": "Early.", "invalidation": "n/a"}
+    res = c.decide(r.trigger, MARKET, set(), at("09:25"), builder=fake_builder())
     assert res.decision.action.value == "NO_TRADE"
     r = minute(c, snaps, day, "09:30")
     c.hold(r.trigger)                                                             # a request was still open
@@ -177,21 +190,24 @@ def test_trader_cannot_trade_at_the_opening_and_held_requests_return(tmp_path):
 def test_fits_off_when_the_scenario_turns_off(tmp_path):
     c, d, snaps, day = make(tmp_path)
     minute(c, snaps, day, "09:20")
-    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, [], set(), at("09:25"))
-    c.decide(minute(c, snaps, day, "09:30").trigger, MARKET, CANDS, set(), at("09:30"))
+    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, set(), at("09:25"))
+    c.decide(minute(c, snaps, day, "09:30").trigger, MARKET, set(), at("09:30"), builder=fake_builder())
+    enter = TraderDecision(action="ENTER", trade=TICKET, size_choice="FULL", thesis="t", invalidation="i",
+                           scenario_id="UP_TREND")
+    assert c.fits_off(enter) is None                                    # ACTIVE when asked, and still
     flat = json.loads(json.dumps(MARKET))
     flat["PX"]["ADX_15M"] = 18.0
     day.update_scenarios(flat, at("09:31"))
-    enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="FULL", thesis="t", invalidation="i")
     assert c.fits_off(enter) == "UP_TREND"
+    assert c.fits_off(enter.model_copy(update={"scenario_id": None})) is None
 
 
 def test_position_invalidation_reaches_the_head_trader_without_waiting_for_the_models(tmp_path):
     c, d, snaps, day = make(tmp_path)
     minute(c, snaps, day, "09:20")
-    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, [], set(), at("09:25"))
-    enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="FULL", thesis="t", invalidation="i",
-                           inval=[{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}])
+    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, set(), at("09:25"))
+    enter = TraderDecision(action="ENTER", trade=TICKET, candidate_id=CID, size_choice="FULL", thesis="t",
+                           invalidation="i", inval=[{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}])
     c.position_watches(enter, CID, MARKET, at("09:31"))
     broken = json.loads(json.dumps(MARKET))
     broken["PX"]["SPOT"] = 25390.0
@@ -210,7 +226,7 @@ def test_position_invalidation_reaches_the_head_trader_without_waiting_for_the_m
 def test_quiet_desk_wakes_nobody(tmp_path):
     c, d, snaps, day = make(tmp_path)
     minute(c, snaps, day, "09:20")
-    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, [], set(), at("09:25"))
+    c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, set(), at("09:25"))
     n = len(d.calls)
     snaps.append(at("14:45"), MARKET)
     r = c.tick(MARKET, at("14:45"), set(), quiet=True)      # heartbeats are due, but nothing can trade

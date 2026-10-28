@@ -79,10 +79,57 @@ class WatchProposal(Strict):
     note: str = Field(default="", max_length=120, description="why this matters")
 
 
+class Structure(str, Enum):
+    """The playbook's structures (docs/STRATEGY_PLAYBOOK.md section 3); Python builds and prices them."""
+    S1 = "S1"    # iron condor
+    S2 = "S2"    # iron butterfly
+    S3 = "S3"    # debit spread
+    S4 = "S4"    # credit spread
+    S5 = "S5"    # long straddle / strangle
+    S7 = "S7"    # opening-range breakout debit spread (half risk)
+
+
+class LegAction(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class OptionSide(str, Enum):
+    CE = "CE"
+    PE = "PE"
+
+
+class LegSpec(Strict):
+    action: LegAction
+    side: OptionSide
+    at: str = Field(description="strike reference, never a strike price: ATM, ATM+1 / ATM-2 (listed strikes, + is "
+                                "higher), D20 (|delta| nearest 0.20 on this side), a feature id such as "
+                                "OC.PUT_WALLS.PUT_WALL_1 or PX.OR_LOW (nearest listed strike, optional +1 / -1), "
+                                "or W2 on a BUY: two strikes further out than the SELL on its side")
+
+
+class TradeTicket(Strict):
+    """The head trader's trade. Python resolves the strikes, prices the legs at executable quotes,
+    sizes the lots against the per-trade limit and checks the result (desk.ticket)."""
+    structure: Structure
+    direction: Bias = Field(default=Bias.NEUTRAL, description="BULL or BEAR for S3, S4, S7; NEUTRAL otherwise")
+    legs: list[LegSpec] = Field(default_factory=list, max_length=4,
+                                description="every leg, or empty for the playbook's default construction")
+
+
 class AnalystBase(Strict):
+    """What every specialist returns. The head trader reads only the structured part (stance,
+    conviction, headline, favour/avoid, levels); rationale and posts are for the other agents."""
     conviction: Conviction
-    evidence: list[str] = Field(description="feature ids from the packet that support the view", min_length=1)
-    rationale: str = Field(max_length=600, description="Plain words. Any number must be copied from the packet.")
+    headline: str = Field(max_length=200, description="the one line the head trader reads: your read and what it "
+                                                      "means for a trade; numbers only if copied")
+    evidence: list[str] = Field(description="feature ids from the packet that support the view", min_length=1,
+                                max_length=6)
+    favour: list[Structure] = Field(default_factory=list, max_length=3,
+                                    description="structures your read supports (codes as in the playbook)")
+    avoid: list[Structure] = Field(default_factory=list, max_length=3, description="structures your read argues against")
+    rationale: str = Field(max_length=800, description="the reasoning behind the headline, for the head trader and "
+                                                       "the desk. Plain words; any number must be copied from the packet.")
     # Optional: kept in the agent's notebook (DESK.NOTEBOOK) and on the desk board.
     hypotheses: list[Hypothesis] | None = Field(default=None, max_length=3,
                                                 description="replaces your notebook hypotheses; omit to keep them")
@@ -94,12 +141,17 @@ class AnalystBase(Strict):
 
 class PriceView(AnalystBase):
     bias: Bias
+    support_ref: str | None = Field(default=None, description="feature id of the level price should hold, e.g. "
+                                                              "PX.VWAP, PX.OR_LOW, PX.PREV_LOW, PX.CPR_BC")
+    resistance_ref: str | None = Field(default=None, description="feature id of the level price must clear, e.g. "
+                                                                 "PX.OR_HIGH, PX.PREV_HIGH")
 
 
 class ChainView(AnalystBase):
     bias: Bias
-    support_strike_ref: str | None = Field(description="a key under OC.PUT_WALLS in the packet, e.g. 'PUT_WALL_1'")
-    resistance_strike_ref: str | None = Field(description="a key under OC.CALL_WALLS in the packet, e.g. 'CALL_WALL_1'")
+    support_ref: str | None = Field(default=None, description="the put wall writers defend, e.g. OC.PUT_WALLS.PUT_WALL_1")
+    resistance_ref: str | None = Field(default=None, description="the call wall writers defend, e.g. "
+                                                                 "OC.CALL_WALLS.CALL_WALL_1")
     positioning: str = Field(description="echo the packet's REGIME.POSITIONING label or DISAGREE")
 
 
@@ -134,8 +186,8 @@ class VolEventView(AnalystBase):
 
 
 class DevilsAdvocate(AnalystBase):
-    target_candidate_id: str = Field(description="the candidate being argued against")
-    strongest_objection_ref: str = Field(description="feature id or candidate field that most undermines it")
+    target: str = Field(description="what you argue against: TARGET.ID (a trade's id, or VIEW for the desk's lean)")
+    strongest_objection_ref: str = Field(description="feature id or TARGET field that most undermines it")
 
 
 class ThreadStatus(str, Enum):
@@ -151,12 +203,26 @@ class ThreadUpdate(Strict):
     state: str = Field(max_length=160, description="one line: where the thread stands; both positions if unresolved")
 
 
+class Split(Strict):
+    """An open disagreement, both sides named; message ids let the head trader drill down."""
+    topic: str = Field(max_length=200, description="what is disputed and what each side argues")
+    yes: list[str] = Field(max_length=4, description="agents on one side")
+    no: list[str] = Field(max_length=4, description="agents on the other")
+    msgs: list[str] = Field(default_factory=list, max_length=4, description="message ids, e.g. m41")
+
+
 class LeadReport(Strict):
-    """The desk lead (chief of staff). It summarises and chases; it does not trade or judge the plan."""
-    desk_so_far: str = Field(max_length=600, description="one paragraph: the day on the desk so far (replaces the last)")
+    """The desk lead (chief of staff): distils the specialists for the head trader and puts the
+    desk's best trade idea in front of it. It does not decide; the head trader does."""
+    desk_so_far: str = Field(max_length=800, description="the day on the desk so far (replaces the last)")
     threads: list[ThreadUpdate] = Field(default_factory=list, max_length=6)
-    brief: str = Field(max_length=800, description="for the head trader: what the desk agrees on, open splits with "
-                                                   "both sides and message ids, unanswered questions, stale views")
+    agree: str = Field(max_length=400, description="what the desk agrees on and why it matters for a trade")
+    splits: list[Split] = Field(default_factory=list, max_length=3)
+    open_asks: list[str] = Field(default_factory=list, max_length=4, description="ids of questions nobody answered")
+    idea: TradeTicket | None = Field(default=None, description="the trade the desk's reads point to, built from "
+                                                               "their levels; null when they point to no trade")
+    idea_why: str | None = Field(default=None, max_length=500, description="why this trade: which reads back it, "
+                                                                           "who opposes and on what, what would kill it")
     escalate: str | None = Field(default=None, max_length=200,
                                  description="why the head trader must look now; null if nothing needs it")
     chase: list[Note] = Field(default_factory=list, max_length=2, description="ASKs chasing unanswered questions")
@@ -176,15 +242,17 @@ class InvalCondition(Strict):
 
 class TraderDecision(Strict):
     action: Action
-    candidate_id: str | None = Field(description="exact id from the candidate table (ENTER) or open position (EXIT_REQUEST)")
+    trade: TradeTicket | None = Field(default=None, description="ENTER: the trade you want; Python builds it")
+    candidate_id: str | None = Field(default=None, description="EXIT_REQUEST: the open position's id. On ENTER Python "
+                                                               "fills in the id of the trade it built")
     size_choice: Size
     thesis: str = Field(max_length=800, description="why, citing analyst views and feature ids; numbers only if copied")
     invalidation: str = Field(max_length=400, description="what observation would make this trade wrong")
-    # Carried to later rounds in TRADER_STATE (desk.agents.daycontext); optional.
+    # Carried to later rounds in ME (desk.agents.daycontext); optional.
     working_view: str | None = Field(default=None, max_length=300,
                                      description="your current read of the day, replaces the previous one")
     watch: str | None = Field(default=None, max_length=200, description="what to check next round")
-    scenario_id: str | None = Field(default=None, description="DAY_PLAN scenario id you are trading under, if any")
+    scenario_id: str | None = Field(default=None, description="PLAN scenario id you are trading under, if any")
     # Mesh desk: the invalidation as up to 3 conditions Python checks every minute (desk.watches).
     inval: list[InvalCondition] = Field(default_factory=list, max_length=3,
                                         description="on ENTER: conditions that, when they hold, put an exit review to you")

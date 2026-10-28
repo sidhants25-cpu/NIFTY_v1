@@ -10,7 +10,7 @@ from desk.agents.validator import AgentOutputError, validate
 from desk.board import Board, ThreadLimit
 from desk.history import SnapshotLog
 from desk.watches import Watches
-from tests.test_agents import CANDS, ENTER, MARKET, NOW, ROLE_MARKERS, VIEWS, fake_trader
+from tests.test_agents import ENTER, MARKET, NOW, ROLE_MARKERS, VIEWS, fake_builder, fake_trader
 
 
 def board(tmp_path, day=NOW.date()):
@@ -79,7 +79,8 @@ def test_notebooks_and_summary_survive_a_restart(tmp_path):
 def test_short_form_ids_resolve_to_full_paths():
     price_packet = {k: MARKET[k] for k in ("PX", "BR_SUMMARY")}
     price_packet["REGIME"] = {**MARKET["REGIME"], "TREND_VOTES": {"BR": {"PCT_ADVANCING": 1}}}
-    view = {"bias": "BULL", "conviction": "MED", "evidence": ["BR.PCT_ADVANCING", "VWAP"], "rationale": "Broad."}
+    view = {"bias": "BULL", "conviction": "MED", "evidence": ["BR.PCT_ADVANCING", "VWAP"], "headline": "Broad.",
+            "rationale": "Broad."}
     out = validate(view, PriceView, price_packet)
     assert out.evidence == ["BR_SUMMARY.PCT_ADVANCING", "PX.VWAP"]
     with pytest.raises(AgentOutputError, match="unknown feature"):
@@ -87,7 +88,8 @@ def test_short_form_ids_resolve_to_full_paths():
 
 
 def test_posts_are_validated_like_the_view():
-    view = {"bias": "BULL", "conviction": "MED", "evidence": ["PX.VWAP"], "rationale": "Above VWAP.",
+    view = {"bias": "BULL", "conviction": "MED", "evidence": ["PX.VWAP"], "headline": "Above VWAP.",
+            "rationale": "Above VWAP.",
             "hypotheses": [{"text": "Holds above VWAP", "kill_ref": "VWAP"}],
             "post": [{"k": "CHALLENGE", "to": "chain", "re": "m4", "refs": ["PCR_OI"], "say": "PCR 1.18 is stale."}]}
     out = validate(view, PriceView, MARKET, message_ids={"m4"})
@@ -115,7 +117,7 @@ def request(b, mesh, analyst, market, t, tmp_path):
     """One head-trader request: stale specialists refresh, the devil attacks, the head trader decides."""
     b.put("opening_opus", t.isoformat())
     c = Conductor(b, mesh, Watches(tmp_path / "desk.db", t.date()), analyst, fake_trader(ENTER), None, MeshConfig())
-    return c.decide(Trigger("DECISION", ["TEST"]), market, CANDS, set(), t)
+    return c.decide(Trigger("DECISION", ["TEST"]), market, set(), t, builder=fake_builder())
 
 
 def test_requests_keep_reviews_notebooks_and_messages(tmp_path):

@@ -11,7 +11,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | Upstox v3 data layer (instrument master, REST, websocket feed, tick store) | done, unit-tested; not yet run against a live account |
 | Feature engine (indicators, Black-76 pricing/IV/greeks, PCR, max pain, OI walls, expected move, skew, basis, OI build-up, breadth) | done, 24 tests with hand-checked values |
 | Regime classifier (trend / vol / positioning + allowed strategies) | done, tested |
-| Strategy candidate engine (build, price, cost, size, score S1–S5, S7) | done, tested |
+| Pricing engine (price, cost, size, score S1–S5, S7) and the head trader's trade tickets (`desk/ticket.py`: structure, direction and strikes by reference; Python builds the legs) | done, tested |
 | Risk gate (worst-case-of-all-positions vs daily stop, time windows, naked-short block, stale quotes) + paper broker + mechanical exits | done, tested |
 | DeepSeek analysts (direct calls to the OpenCode Go gateway) + Claude head trader (your interactive Claude Code session via file handoff and /desk-round), with validators that reject invented numbers/ids | done, tested with fake models; not yet run against the live APIs |
 | Live paper desk (`scripts/run_desk.py`): feed + 15-min decision cycles 09:30-14:30 + exit checks every 10 s + kill switches | done, tested end-to-end with stand-in models; first live paper session pending |
@@ -70,7 +70,8 @@ desk/features/              indicators, options analytics (local Black-76 IV + g
                             morning brief), futures, breadth, baseline (the session's fixed numbers, computed once)
 desk/regime.py              rule-based regime labels with evidence (config/regime.yaml)
 desk/costs.py               Dhan charges per order (brokerage, STT, exchange, SEBI, stamp, GST) from config/costs.yaml
-desk/strategies.py          candidate trades: payoff, POP, EV, breakevens and sizing, all net of charges
+desk/strategies.py          pricing engine: payoff, POP, EV, breakevens and sizing, all net of charges; the playbook's default constructions
+desk/ticket.py              the head trader's trade ticket -> the package Python builds (strikes by reference, priced, sized, checked)
 desk/risk.py                hard risk gate and kill switches
 desk/paper.py               paper fills (cross the spread + slippage) and playbook exit rules
 desk/persist.py             data/desk/state.json: today's P&L, loss streak, halts and positions survive a restart
@@ -109,8 +110,8 @@ Opus is reached through `BRIEF_BACKEND` (`claude_code` by default, or `anthropic
 
 **During the session** `desk.agents.daycontext.DayContext` carries the context, so it doesn't depend on the model's memory, survives `/loop` compaction and stateless `claude -p`, and is restored after a restart from `data/desk/trader_state/<date>.json`:
 
-- The trader packet gets `DAY_PLAN`. Python evaluates each scenario every round, and its `st` field is ACTIVE when all conditions hold now, ARMED when they haven't held yet, or OFF when they held earlier today (with `since`).
-- The trader packet also gets `TRADER_STATE`. It holds the trader's current `view`, its last 4 round notes, and the entry thesis and invalidation of each open position.
+- The trader packet gets `PLAN` (the whole day plan). Python evaluates each scenario every round, and its `st` field is ACTIVE when all conditions hold now, ARMED when they haven't held yet, or OFF when they held earlier today (with `since`).
+- The trader packet also gets `ME` (the trader's current `view` and its last 4 round notes), and each open position in `POSITIONS` carries the thesis and invalidation the trader wrote when entering it.
 - The price and chain analysts get only the plan's levels (`PLAN_LEVELS`), not its lean, so their reads stay independent.
 - The head trader's decision can carry `working_view`, `watch` and `scenario_id` (via `scripts.trader decide --view/--watch/--scenario`). These are number-checked like the thesis.
 - At the close, Python adds an end-of-day summary that the next morning's brief reads.
@@ -170,21 +171,48 @@ waiting on any model; the model calls then run whenever the previous ones have f
 - The head trader is asked at 09:25 (day view, mandates, watch approvals; no trade), at 09:30,
   on a scenario or trend/vol regime change, a lead escalation, a position's invalidation, and at
   least every 30 minutes; at most every 5 minutes except for positions. Before each request,
-  reads older than 10 minutes are refreshed and the devil attacks the candidate most likely to be
-  taken (one that fits the ACTIVE scenario, or one the head trader challenged).
-- `scripts.trader pending` shows the desk view: trigger, data health, what changed since the last
-  request, the book (day P&L, room to the daily stop, distance to the profit target, each open
-  position's MTM and worst case), one line per specialist (changed or not), coverage, the lead's
-  brief, the devil, watches, and candidates with the scenario they fit. Candidates are offered
-  only while an entry is possible: not when halted, at the profit target, at the open-structure
-  limit, or when a decision taking the full deadline would land after the entry cutoff.
-  With nothing open and no entry possible for the rest of the day, the agents stand down. `show`, `order`, `approve`/`drop` and
-  `decide --inval` are listed in `scripts/trader.py`.
-- Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30
-  minutes old, is re-priced from live quotes (refused if the net premium moved more than
-  `risk.reprice_tolerance_pct`), and is refused if the scenario it fitted went OFF. HALF halves the
-  lots (a 1-lot candidate cannot be halved), and a structure that is already open is never offered again.
-  Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
+  reads older than 10 minutes are refreshed, the lead re-briefs on them, Python prices the lead's
+  trade idea, and the devil attacks it (or the trade the head trader challenged, or the desk's
+  lean when there is no idea).
+
+**Who decides the trade.** The head trader owns it; Python owns the numbers. An ENTER is a
+ticket (`desk/ticket.py`): structure (S1–S5, S7), direction, and each leg's strike by reference:
+`ATM`, `ATM+2`, `D20` (|delta| nearest 0.20), a feature id such as `OC.PUT_WALLS.PUT_WALL_1`
+(nearest listed strike, `+1`/`-1` for one further), or `W2` (a wing two strikes beyond the sell).
+No legs means the playbook's default construction. Python resolves the strikes, prices them at
+executable quotes, sizes the lots against the per-trade limit, and refuses a package that is
+illiquid, has EV not positive after costs, fails the reward:risk or credit floor, is short
+premium into an event, is off the feed or already open. The regime matrix in `config/regime.yaml`
+is no longer a gate: it appears as `REGIME.PLAYBOOK`, a hint, and a ticket outside it carries a
+note. `scripts.trader build "<ticket>"` prices a ticket on the request's snapshot without deciding.
+
+**How the agents talk.** Each seat reads its full sections plus a full briefing (what its
+features mean, the playbook, who reads its reply), and the regime thresholds as `THRESHOLDS`, so
+it can cite them. Replies are structured so the next agent can act on them directly:
+- a specialist returns stance, conviction, a one-line `headline`, its reasoning, evidence ids,
+  `favour`/`avoid` structure codes, hypotheses with the feature that would kill each, and (price,
+  chain) `support_ref`/`resistance_ref` as feature ids a ticket can use as strike references;
+- the lead receives every specialist's whole read and returns `agree`, `splits` (topic, the
+  agents on each side, message ids), unanswered questions, and an `idea`: a ticket built from the
+  levels the specialists named, with `idea_why`;
+- the head trader's packet is that work, not the raw market: BOOK and POSITIONS (with the thesis
+  and invalidation it wrote), a TAPE of key numbers by feature id, REGIME, DESK (each specialist's
+  whole read with evidence as value then / now, COVERAGE, TALLY of which reads back or oppose each
+  structure, LEVELS named and by whom, the vol seat's SIZE), BRIEF, IDEA priced by Python, DEVIL,
+  SINCE_YOU_LOOKED, position WATCHES, the full PLAN with live scenario status, and ME (its view
+  and notes). Per-stock weights, input ages and the day's series stay with the specialists;
+  `scripts.trader show market <SECTION>` drills into the full snapshot saved with the request.
+- `scripts.trader pending` prints that packet. With nothing open and no entry possible for the
+  rest of the day, the agents stand down. `build`, `show`, `order`, `approve`/`drop` and
+  `decide --trade/--inval` are listed in `scripts/trader.py`.
+- Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30 minutes old, is
+  re-priced from live quotes (refused if the net premium moved more than
+  `risk.reprice_tolerance_pct`), and is refused if the scenario it was made under (`--scenario`)
+  was ACTIVE when asked and went off while deciding. HALF halves the lots (a 1-lot trade cannot
+  be halved), and a structure that is already open cannot be entered again.
+  Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them:
+  the opposite direction, or RANGE once the trend has agreed with the trade (the head trader may
+  enter ahead of the label).
 
 ## Constituent data and breadth
 

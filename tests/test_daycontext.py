@@ -23,7 +23,7 @@ def _ctx(tmp_path, plan=PLAN):
 
 
 def _states(ctx):
-    return {s["id"]: s for s in ctx.round_context(set())["DAY_PLAN"]["sc"]}
+    return {s["id"]: s for s in ctx.round_context(set())["PLAN"]["sc"]}
 
 
 def test_scenarios_go_armed_active_off(tmp_path):
@@ -50,13 +50,13 @@ def test_notes_and_position_theses_persist_across_restart(tmp_path):
                 "working_view": "trend day up", "watch": "VWAP hold", "scenario_id": "NOPE"},
                datetime(2026, 10, 28, 9, 45), entered="S3:BULL")
     again = _ctx(tmp_path)  # restart
-    st = again.round_context({"S3:BULL"})["TRADER_STATE"]
+    st = again.round_context({"S3:BULL"})["ME"]
     assert st["view"] == {"t": "09:45", "text": "trend day up"}
     # the unknown scenario id is dropped
     assert st["recent"][0] == {"t": "09:45", "act": "ENTER", "cand": "S3:BULL", "view": "trend day up",
                                "watch": "VWAP hold"}
-    assert st["pos"]["S3:BULL"]["inval"] == "back below VWAP"
-    assert again.round_context(set())["TRADER_STATE"]["pos"] == {}  # closed positions drop out
+    assert again.position_notes({"S3:BULL"})["S3:BULL"]["inval"] == "back below VWAP"
+    assert again.position_notes(set()) == {}  # closed positions drop out
 
 
 def test_close_day_feeds_next_morning(tmp_path):
@@ -77,7 +77,7 @@ def test_load_plan_only_for_its_day(tmp_path):
 
 
 def test_trader_carry_fields_are_number_checked():
-    packet = {"TRADER_STATE": {}, "X": 22497.7}
+    packet = {"ME": {}, "X": 22497.7}
     ok = {"action": "NO_TRADE", "candidate_id": None, "size_choice": "NONE", "thesis": "wait",
           "invalidation": "n/a", "working_view": "watching 22497.7"}
     validate(ok, TraderDecision, packet, set())
@@ -98,10 +98,12 @@ def test_desk_request_carries_plan_and_notes(inputs, tmp_path):
     desk, book = make_desk(inputs, trader)
     desk.day = _ctx(tmp_path, {**PLAN, "for": inputs.now.date().isoformat()})
     out = ask(desk, inputs, set(book))
-    assert "DAY_PLAN" in seen[0] and seen[0]["TRADER_STATE"]["view"] is None
+    assert seen[0]["PLAN"]["sc"][0]["id"] == "DOWN" and seen[0]["ME"]["view"] is None
     assert out.built.market["PLAN_LEVELS"]["LEVELS"][0] == ["S", 22497.7]
     assert desk.day.state["view"]["text"] == "range day"
     if out.entered:
         assert out.entered.cand.candidate_id in desk.day.state["pos"]
     ask(desk, inputs, set(book))
-    assert seen[-1]["TRADER_STATE"]["recent"][0]["view"] == "range day"
+    assert seen[-1]["ME"]["recent"][0]["view"] == "range day"
+    if out.entered:
+        assert seen[-1]["POSITIONS"][out.entered.cand.candidate_id]["thesis"]

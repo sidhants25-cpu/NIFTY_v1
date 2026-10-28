@@ -22,9 +22,13 @@ Then `work` (the model calls; the desk runs it whenever the previous one has fin
 `tick` is observe + work in one call. `quiet` (nothing open, no entry possible for the rest of
 the day) keeps the Python side running but wakes nobody.
 
-`decide` then refreshes any specialist whose read is older than 10 minutes, has the devil
-attack the candidate the head trader is most likely to take, assembles the head trader's
-desk view and asks. Execution (re-price, coverage, risk gate) stays in desk.runner.
+`decide` then refreshes any specialist whose read is older than 10 minutes (and the lead's
+brief after them), prices the desk lead's trade idea, has the devil attack it (or the trade the head trader challenged, or the
+desk's lean when there is no idea), assembles the head trader's desk view and asks. The head
+trader consumes the desk's distilled work, not the raw market: one row per specialist, which
+structures each backs or opposes, the levels they named, the lead's brief and idea, the devil.
+Its ENTER is a trade ticket that Python builds (desk.ticket); execution (re-price, coverage,
+risk gate) stays in desk.runner.
 """
 from __future__ import annotations
 
@@ -35,25 +39,31 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from desk.agents.daycontext import DayContext
 from desk.clock import hhmm as _hhmm
 from desk.agents.desk import CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
 from desk.agents.llm import Transport
-from desk.agents.mesh import Mesh
+from desk.agents.mesh import Mesh, _scalar
 from desk.agents.prompts import HEAD_TRADER, LEAD, ROLES, RULES
-from desk.agents.roles import DOMAIN, LABELS, SECTIONS, SPECIALISTS
-from desk.agents.schemas import ANALYST_SCHEMAS, Action, LeadReport, OnFire, Size, TraderDecision
+from desk.agents.roles import DOMAIN, LABELS, SECTIONS, SPECIALISTS, TAPE
+from desk.agents.schemas import ANALYST_SCHEMAS, Action, LeadReport, OnFire, Size, TradeTicket, TraderDecision
 from desk.agents.validator import AgentOutputError, flatten
 from desk.board import Board, ThreadLimit
+from desk.strategies import Candidate
+from desk.ticket import TicketError, describe, package_brief, package_row, parse
 from desk.watches import Watch, Watches
+
+# Builds the head trader's (or the lead's) ticket on this request's snapshot (desk.runner).
+Builder = Callable[[TradeTicket], Candidate]
 
 log = logging.getLogger(__name__)
 
 OPUS_LABELS = ("REGIME.TREND", "REGIME.VOL")
 ON_FIRE = {OnFire.OWNER.value: "owner", OnFire.OWNER_LEAD.value: "owner+lead"}
 LEAD_THREADS = 8
+SINCE_KEPT = 10
 
 
 @dataclass
@@ -116,6 +126,7 @@ class Conductor:
         self._lead_wake: list[str] = []
         self._changes: dict[str, tuple[Any, Any]] = {}
         self._quiet = False
+        self._open: list[str] = []                   # the desk's open trades, as of the last minute
         # The market packet the desk is on and its flattened values, so observe, work and decide
         # flatten it once between them (one tuple, swapped whole, so threads never see a mix).
         self._flat: tuple[dict, dict] | None = None
@@ -124,7 +135,7 @@ class Conductor:
         self.pending: list[str] = []                 # head-trader reasons held back by the gap
         self.position_reasons: list[str] = []
         self.challenge: tuple[str, datetime] | None = None
-        self.offered: list[dict] = []                # the last request's candidates, with fits
+        self.scenarios_asked: dict[str, str] = {}    # scenario status when the head trader was last asked
 
     # --- state kept on the board -----------------------------------------------------------
 
@@ -169,6 +180,7 @@ class Conductor:
         t = now.time()
         values = self._values(market, values)
         self.watches.drop_positions(set(open_ids))
+        self._open = sorted(open_ids)
         self._apply_orders(now)
         out.fired = self.watches.evaluate(values, now)
         changes = self._label_changes(values)
@@ -335,7 +347,8 @@ class Conductor:
         packets = {}
         for r in roles:
             p = round_floats(section_packet(market, r))
-            p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market)))
+            p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market),
+                                                    positions=self._open))
             packets[r] = p
 
         def run(role: str):
@@ -366,14 +379,79 @@ class Conductor:
                     self.board.reject(r, f"watch dropped: {exc}", now)
         return views
 
+    # --- what the specialists said, distilled ---------------------------------------------------
+
+    def _fresh(self, now: datetime) -> dict[str, dict]:
+        """Specialist notebooks with a read younger than `fresh_min` (the ones coverage counts)."""
+        fresh = timedelta(minutes=self.cfg.fresh_min)
+        return {s: nb for s, nb in self.board.notebooks().items()
+                if s in SPECIALISTS and nb.get("at") and now - datetime.fromisoformat(nb["at"]) <= fresh}
+
+    @staticmethod
+    def _tally(nbs: dict[str, dict]) -> dict[str, str]:
+        """{structure: '+price +chain -breadth'}: which fresh reads back or oppose each structure."""
+        out: dict[str, list[str]] = {}
+        for s, nb in nbs.items():
+            for code in nb.get("fav") or []:
+                out.setdefault(code, []).append(f"+{s}")
+            for code in nb.get("avoid") or []:
+                out.setdefault(code, []).append(f"-{s}")
+        return {k: " ".join(v) for k, v in sorted(out.items())}
+
+    @staticmethod
+    def _levels(nbs: dict[str, dict], values: dict) -> dict[str, list]:
+        """Support and resistance the specialists named: {S|R: [[feature id, value now, who]]}.
+        Feature ids a ticket can use as strike references."""
+        out: dict[str, dict[str, list]] = {"S": {}, "R": {}}
+        for s, nb in nbs.items():
+            for kind, key in (("S", "sup"), ("R", "res")):
+                fid = nb.get(key)
+                if fid:
+                    row = out[kind].setdefault(fid, [fid, values.get(fid), ""])
+                    row[2] = f"{row[2]}+{s}" if row[2] else s
+        return {k: list(v.values()) for k, v in out.items() if v}
+
+    @staticmethod
+    def _tape(values: dict) -> dict:
+        return {f: values[f] for f in TAPE if f in values}
+
+    def _read(self, s: str, nb: dict, values: dict) -> dict:
+        """One specialist's latest read, complete: what it concluded and why, the evidence it cited
+        as [value when it read, value now], its hypotheses with the feature that would kill each,
+        the structures it backs or opposes and the levels it named (with their values now)."""
+        r = nb.get("read") or {}
+        claim = self.board.message(nb["msg"]) if nb.get("msg") else None
+        then = (claim or {}).get("refs") or {}
+        out: dict[str, Any] = {"stance": nb.get("stance"), "c": nb.get("c"), "t": nb.get("t"), "msg": nb.get("msg"),
+                               "headline": nb.get("view"), "why": r.get("rationale")}
+        if r.get("evidence"):
+            out["evidence"] = {f: [then.get(f), _scalar(values.get(f))] for f in r["evidence"]}
+        if nb.get("hyp"):
+            out["hyp"] = nb["hyp"]
+        for k in ("fav", "avoid"):
+            if nb.get(k):
+                out[k] = nb[k]
+        for k in ("sup", "res"):
+            if nb.get(k):
+                out[k] = [nb[k], _scalar(values.get(nb[k]))]
+        for k in ("positioning", "leaders", "event_flags", "recommend_size"):
+            if r.get(k):
+                out[k] = r[k]
+        if nb.get("mandate"):
+            out["mandate"] = nb["mandate"]
+        if nb.get("paused"):
+            out["paused"] = True
+        return out
+
     def _run_lead(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
         notebooks = self.board.notebooks()
+        values = self._values(market)
         stale_after = timedelta(minutes=self.cfg.heartbeat_min + 5)
-        tape, stale = {}, []
+        reads, stale = {}, []
         for s in SPECIALISTS:
             nb = notebooks.get(s, {})
             at = datetime.fromisoformat(nb["at"]) if nb.get("at") else None
-            tape[s] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
+            reads[s] = self._read(s, nb, values) if nb.get("stance") else None
             if at is None or now - at > stale_after:
                 stale.append(s)
         threads = []
@@ -385,17 +463,21 @@ class Conductor:
                 continue
             threads.append({"thread": th["id"], "topic": th["topic"], "status": th["status"], "state": th["state"],
                             "msgs": [[m["id"], m["t"][11:16], m["f"], m["to"], m["k"], m["say"]] for m in msgs[-3:]]})
+        fresh = {s: nb for s, nb in notebooks.items() if s in SPECIALISTS and s not in stale}
         packet = round_floats({
             "TIME": _hhmm(now), "WAKE": reasons or ["after reviews"], "REGIME": market.get("REGIME"),
-            "DATA_STATUS": (market.get("DATA") or {}).get("STATUS"), "TAPE": tape, "STALE": stale,
+            "DATA_STATUS": (market.get("DATA") or {}).get("STATUS"), "READS": reads, "STALE": stale,
+            "TALLY": self._tally(fresh), "LEVELS": self._levels(fresh, values), "TAPE": self._tape(values),
             "THREADS": threads, "DESK_SO_FAR": self.board.desk_so_far(),
             "MANDATES": {s: notebooks.get(s, {}).get("mandate") for s in SPECIALISTS if notebooks.get(s, {}).get("mandate")},
             "SCENARIOS": self.day.scenario_status() if self.day else {},
         })
         ids = {t["thread"] for t in threads} | {m[0] for t in threads for m in t["msgs"]} | \
-              {row[3] for row in tape.values() if row[3]}
+              {r["msg"] for r in reads.values() if r and r.get("msg")}
         try:
-            rep = _ask(self.analyst, LEAD, packet, LeadReport, None, message_ids=ids).model_dump(mode="json")
+            # Ticket references resolve against the whole snapshot; the lead is shown its key numbers.
+            rep = _ask(self.analyst, LEAD, packet, LeadReport, None, message_ids=ids,
+                       context=_market_only(market)).model_dump(mode="json")
         except AgentOutputError as exc:
             log.warning("desk lead abstained: %s", exc)
             self.board.reject("lead", str(exc), now)
@@ -403,7 +485,15 @@ class Conductor:
         self.board.set_desk_so_far(rep["desk_so_far"], now)
         for u in rep["threads"]:
             self.board.set_thread(u["thread"], status=u["status"], state=u["state"])
-        self.board.post("lead", "BRIEF", rep["brief"], now, snap=self.mesh.snap(), to="opus")
+        idea = TradeTicket.model_validate(rep["idea"]) if rep.get("idea") else None
+        text = rep["agree"] + "".join(f" | split: {x['topic']} ({', '.join(x['yes'])} vs {', '.join(x['no'])})"
+                                      for x in rep["splits"])
+        if idea:
+            text += f" | idea: {describe(idea)}" + (f" ({rep['idea_why']})" if rep.get("idea_why") else "")
+        mid = self.board.post("lead", "BRIEF", text, now, snap=self.mesh.snap(), to="opus")
+        self.board.put("brief", {"id": mid, "t": _hhmm(now), "agree": rep["agree"],
+                                 "splits": [[x["topic"], x["yes"], x["no"], x["msgs"]] for x in rep["splits"]],
+                                 "open": rep["open_asks"], "idea": rep.get("idea"), "why": rep.get("idea_why")})
         if rep.get("escalate"):
             self.board.post("lead", "ESCALATE", rep["escalate"], now, snap=self.mesh.snap(), to="opus")
             self._note_since(f"{_hhmm(now)} lead escalated: {rep['escalate']}")
@@ -457,50 +547,74 @@ class Conductor:
 
     def coverage(self, now: datetime) -> int:
         """Specialists with a non-abstained read less than `fresh_min` minutes old."""
-        fresh = timedelta(minutes=self.cfg.fresh_min)
-        return sum(1 for s in SPECIALISTS if (at := self.board.notebook(s).get("at"))
-                   and now - datetime.fromisoformat(at) <= fresh)
+        return len(self._fresh(now))
 
     def fits_off(self, decision: TraderDecision) -> str | None:
-        """The scenario an ENTER's candidate was offered under, if it is no longer ACTIVE."""
-        if decision.action != Action.ENTER or not self.day:
+        """The scenario an ENTER was made under, if it was ACTIVE when the head trader was asked
+        and no longer is."""
+        sc = decision.scenario_id
+        if decision.action != Action.ENTER or not self.day or not sc:
             return None
-        fits = next((r.get("fits") for r in self.offered if r["candidate_id"] == decision.candidate_id), None)
-        if fits and fits.startswith("FITS "):
-            sc = fits[5:]
-            if self.day.scenario_status().get(sc) != "ACTIVE":
-                return sc
+        if self.scenarios_asked.get(sc) == "ACTIVE" and self.day.scenario_status().get(sc) != "ACTIVE":
+            return sc
         return None
 
-    def decide(self, trigger: Trigger, market: dict, rows: list[dict], open_ids: set[str],
-               now: datetime, book: dict | None = None, entries: str | None = None) -> CycleResult:
-        """Ask the head trader. Rows are the tradeable candidates (empty for OPENING or when no
-        entry is possible; `entries` then says why). `book` is the desk's P&L and positions."""
-        if trigger.kind == "OPENING":
-            rows = []
-        rows = [{**r, "fits": self.day.fits(r["strategy"]) if self.day else None} for r in rows]
-        self.offered = rows
-        cand_ids = {r["candidate_id"] for r in rows}
-        devil = None
+    def decide(self, trigger: Trigger, market: dict, open_ids: set[str], now: datetime, book: dict | None = None,
+               entries: str | None = None, builder: Builder | None = None, context: dict | None = None) -> CycleResult:
+        """Ask the head trader. `entries` says why no entry is possible (None: entries open);
+        `book` is the desk's P&L and positions; `builder` prices a ticket on this snapshot
+        (none: no entry); `context` goes with an interactive request so `scripts.trader` can
+        build tickets and drill into the market exactly as the desk would."""
+        self._open = sorted(open_ids)
+        can_enter = trigger.kind == "DECISION" and not entries and builder is not None
+        idea = devil = None
         if trigger.kind == "DECISION":
-            self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
-                      older_than=timedelta(minutes=self.cfg.refresh_older_min))
-            devil = self._devil(market, rows, now)
+            fresh = self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
+                              older_than=timedelta(minutes=self.cfg.refresh_older_min))
+            # The brief and the idea must rest on the reads the head trader is about to see.
+            if fresh or not self.board.get("brief"):
+                self._run_lead(market, now, ["REFRESH: the head trader is about to decide"])
+        if can_enter:
+            idea = self._idea(builder)
+            devil = self._devil(market, now, builder, idea)
+        self.scenarios_asked = self.day.scenario_status() if self.day else {}
 
-        packet = self._desk_view(trigger, market, rows, open_ids, now, devil, book, entries)
+        packet = self._desk_view(trigger, market, open_ids, now, idea, devil, book, entries)
+        built: dict[str, Candidate] = {}
+
+        def check(d: TraderDecision) -> None:
+            if d.action != Action.ENTER or not can_enter or d.trade is None:
+                return
+            try:
+                c = builder(d.trade)
+            except TicketError as exc:
+                raise AgentOutputError(f"trade: {exc}") from exc
+            if c.rejected:
+                raise AgentOutputError(f"trade {c.candidate_id} cannot be entered: {'; '.join(c.rejected)}")
+            built["trade"] = c
+
+        attach = getattr(self.trader, "attach", None)
+        if attach:
+            attach(context)
         overridden = None
         try:
-            decision = _ask(self.trader, HEAD_TRADER, packet, TraderDecision, cand_ids | set(open_ids))
+            # Feature ids (inval, ticket references) resolve against the whole snapshot.
+            decision = _ask(self.trader, HEAD_TRADER, packet, TraderDecision, None,
+                            context=_market_only(market), check=check)
         except AgentOutputError as exc:
-            decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
+            decision = TraderDecision(action=Action.NO_TRADE, size_choice=Size.NONE,
                                       thesis="Head trader reply failed validation.", invalidation="n/a")
             overridden = f"trader reply invalid: {exc}"
+        if trigger.kind == "DECISION" and entries and decision.action == Action.ENTER:
+            overridden = f"no entry possible: {entries}"
         if trigger.kind == "OPENING" and decision.action != Action.NO_TRADE:
             overridden = "no trade before the opening range is complete"
-            decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
-                                      thesis=decision.thesis, invalidation=decision.invalidation,
-                                      working_view=decision.working_view)
-        decision, overridden = guard(decision, cand_ids, set(open_ids), overridden)
+            decision = TraderDecision(action=Action.NO_TRADE, size_choice=Size.NONE, thesis=decision.thesis,
+                                      invalidation=decision.invalidation, working_view=decision.working_view)
+        trade = built.get("trade")
+        if decision.action == Action.ENTER and trade is not None:
+            decision = decision.model_copy(update={"candidate_id": trade.candidate_id})
+        decision, overridden = guard(decision, trade, set(open_ids), overridden)
 
         self.mesh.record_decision(decision.model_dump(mode="json"), now)
         self.board.put("last_opus", now.isoformat(timespec="seconds"))
@@ -517,70 +631,107 @@ class Conductor:
         views: dict[str, dict | str] = {s: nb for s, nb in self.board.notebooks().items() if s in SPECIALISTS}
         if devil is not None:
             views["devil"] = devil
-        result = CycleResult(now, views, decision, overridden, {"trader": packet_hash(packet)})
+        result = CycleResult(now, views, decision, overridden, {"trader": packet_hash(packet)},
+                             package=trade if decision.action == Action.ENTER else None)
         if self.journal_dir:
             _journal(result, packet, self.journal_dir, market)
         return result
 
-    def _devil(self, market: dict, rows: list[dict], now: datetime) -> dict | str | None:
-        """The devil attacks what the head trader is most likely to take: a challenged candidate,
-        else the top one that fits an ACTIVE scenario, else the top one."""
-        if not rows:
+    def _idea(self, builder: Builder) -> tuple[dict, Candidate | None] | None:
+        """The lead's latest trade idea, priced on this snapshot: (what the head trader sees, the package)."""
+        brief = self.board.get("brief") or {}
+        if not brief.get("idea"):
             return None
+        t = TradeTicket.model_validate(brief["idea"])
+        shown: dict[str, Any] = {"t": brief["t"], "ticket": describe(t), "why": brief.get("why")}
+        try:
+            c = builder(t)
+        except TicketError as exc:
+            return {**shown, "error": str(exc)}, None
+        return {**shown, **package_brief(c)}, c
+
+    def _devil(self, market: dict, now: datetime, builder: Builder,
+               idea: tuple[dict, Candidate | None] | None) -> dict | str | None:
+        """The devil attacks what the head trader is most likely to take: a trade it challenged,
+        else the lead's idea, else the desk's lean (VIEW)."""
         with self._lock:
             wanted = self.challenge[0] if self.challenge else None
-        target = next((r for r in rows if r["candidate_id"] == wanted), None) \
-            or next((r for r in rows if (r.get("fits") or "").startswith("FITS")), None) or rows[0]
-        p = round_floats(section_packet({**market, "TOP_CANDIDATE": target}, "devil"))
-        p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the candidate in TOP_CANDIDATE"],
-                                                values=self._values(market)))
+        target = None
+        if wanted:
+            try:
+                c = builder(parse(wanted))
+                target = {"ID": c.candidate_id, "TICKET": wanted, **package_row(c)}
+            except TicketError as exc:
+                self.board.reject("opus", f"challenge {wanted!r}: {exc}", now)
+        if target is None and idea and idea[1] is not None:
+            target = {"ID": idea[1].candidate_id, "TICKET": idea[0]["ticket"], **package_row(idea[1])}
+        if target is None:
+            nbs = self.board.notebooks()
+            brief = self.board.get("brief") or {}
+            target = {"ID": "VIEW", "WORKING_VIEW": ((self.day.state.get("view") or {}).get("text") if self.day else None),
+                      "AGREE": brief.get("agree"),
+                      "READS": {s: [nbs.get(s, {}).get("stance"), nbs.get(s, {}).get("view")] for s in SPECIALISTS}}
+        p = round_floats(section_packet({**market, "TARGET": target}, "devil"))
+        p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the TARGET"],
+                                                values=self._values(market), positions=self._open))
         try:
             view = _ask(self.analyst, f"{RULES}\n\n{ROLES['devil']}", p, ANALYST_SCHEMAS["devil"],
-                        {r["candidate_id"] for r in rows}, message_ids=self.mesh.visible_ids(p["DESK"])).model_dump(mode="json")
+                        {target["ID"]}, message_ids=self.mesh.visible_ids(p["DESK"])).model_dump(mode="json")
         except AgentOutputError as exc:
             self.mesh.record_abstain("devil", str(exc), now)
             return f"ABSTAIN: {exc}"
         self.mesh.record_view("devil", view, p, now)
         return view
 
-    def _desk_view(self, trigger: Trigger, market: dict, rows: list[dict], open_ids: set[str], now: datetime,
-                   devil: dict | str | None, book: dict | None = None, entries: str | None = None) -> dict:
+    def _desk_view(self, trigger: Trigger, market: dict, open_ids: set[str], now: datetime,
+                   idea: tuple[dict, Candidate | None] | None, devil: dict | str | None,
+                   book: dict | None = None, entries: str | None = None) -> dict:
+        """The head trader's packet: the desk's work, distilled. Every number in it is Python's."""
+        values = self._values(market)
         notebooks = self.board.notebooks()
+        fresh = self._fresh(now)
         seen = self.board.get("seen", {})
-        desk = {}
+        desk: dict[str, Any] = {}
         for s in SPECIALISTS:
             nb = notebooks.get(s, {})
-            desk[s] = {"stance": nb.get("stance"), "c": nb.get("c"), "t": nb.get("t"),
-                       "changed": nb.get("msg") != seen.get(s), "view": nb.get("view"),
-                       **({"mandate": nb["mandate"]} if nb.get("mandate") else {}),
-                       **({"paused": True} if nb.get("paused") else {})}
-        brief = next((m for m in reversed(self.board.messages()) if m["k"] == "BRIEF"), None)
+            desk[s] = {**self._read(s, nb, values), "new": nb.get("msg") != seen.get(s),
+                       "fresh": s in fresh} if nb.get("stance") else None
+        desk["COVERAGE"] = len(fresh)
+        desk["TALLY"] = self._tally(fresh)
+        desk["LEVELS"] = self._levels(fresh, values)
+        size = (fresh.get("vol") or {}).get("size")
+        if size:
+            desk["SIZE"] = size
         status = (market.get("DATA") or {}).get("STATUS") or {}
         stale = [k for k, v in status.items() if v != "OK"]
-        live = [w for w in self.watches.all() if w.status in ("LIVE", "PROPOSED")]
+        brief = self.board.get("brief")
+        open_book = dict((book or {}).get("OPEN") or {})
+        theses = self.day.position_notes(set(open_ids)) if self.day else {}
+        positions = {cid: {**open_book.get(cid, {}), **theses.get(cid, {})} for cid in sorted(open_ids)}
+        watches = [[w.id, w.feature, w.op, w.thr_ref or w.threshold, w.position] for w in self.watches.all()
+                   if w.status == "LIVE" and w.priority == "POSITION"]
+        if trigger.kind == "OPENING":
+            watches += [[w.id, w.owner, w.feature, w.op, w.thr_ref or w.threshold, w.note]
+                        for w in self.watches.all("PROPOSED")]
+        regime = market.get("REGIME") or {}
         packet = {
-            "HEADER": {"KIND": trigger.kind, "TIME": _hhmm(now), "SNAP": self.mesh.snap(), "TRIGGER": trigger.reasons,
-                       "DATA_HEALTH": "STALE: " + ", ".join(stale) if stale else "OK",
-                       "ENTRIES": entries or "OPEN"},
-            # Python's P&L and positions: day P&L against the stop and the target, each position's MTM.
-            "BOOK": book,
-            "SINCE_YOU_LOOKED": self._since() + self._wall_moves(market, now),
-            "DESK": {**desk, "COVERAGE": self.coverage(now)},
-            "BRIEF": {"t": brief["t"][11:16], "id": brief["id"], "text": brief["say"]} if brief else None,
-            "DEVIL": devil,
-            "WATCHES": [[w.id, w.owner, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note] for w in live],
-            "REGIME": market.get("REGIME"),
-            "CANDIDATES": rows,
-            # Every feature of the minute, for citing and for invalidation conditions (scripts.trader
-            # show feature gives its history).
-            "MARKET": {k: v for k, v in market.items() if not k.startswith("HIST_") and k not in ("REGIME", "DATA")},
-            "OPEN_POSITIONS": sorted(open_ids),
-            "TIME": _hhmm(now),
-            **({"DATA": market["DATA"]} if "DATA" in market else {}),
+            "HEADER": {"KIND": trigger.kind, "TIME": _hhmm(now), "TRIGGER": trigger.reasons,
+                       "DATA": "STALE: " + ", ".join(stale) if stale else "OK", "ENTRIES": entries or "OPEN"},
+            "BOOK": {k: v for k, v in (book or {}).items() if k != "OPEN" and v is not None},
+            "POSITIONS": positions,
+            "TAPE": self._tape(values),
+            "REGIME": {k: regime[k] for k in ("TREND", "VOL", "POSITIONING", "EVENT_RISK", "PLAYBOOK") if k in regime},
+            "DESK": desk,
+            "BRIEF": {**{k: brief[k] for k in ("t", "id", "agree", "splits", "open") if brief.get(k)},
+                      "desk_so_far": self.board.desk_so_far()} if brief else None,
+            "IDEA": idea[0] if idea else None,
+            "DEVIL": _devil_line(devil, values),
+            "SINCE_YOU_LOOKED": (self._since() + self._wall_moves(market, now))[-SINCE_KEPT:],
+            "WATCHES": watches,
         }
         if self.day:
             packet.update(self.day.round_context(set(open_ids)))
-        return round_floats(packet)
+        return round_floats({k: v for k, v in packet.items() if v not in (None, [], {})})
 
     def _wall_moves(self, market: dict, now: datetime) -> list[str]:
         last = self._last_opus()
@@ -609,3 +760,18 @@ class Conductor:
             except ValueError as exc:
                 self.board.reject("opus", f"invalidation watch dropped: {exc}", now)
         return out
+
+
+def _market_only(market: dict) -> dict:
+    """The snapshot without its history series: what feature ids in a reply resolve against."""
+    return {k: v for k, v in market.items() if not k.startswith("HIST_")}
+
+
+def _devil_line(devil: dict | str | None, values: dict) -> dict | str | None:
+    """The devil as the head trader reads it: what it attacked, how hard, the weak point and its
+    value now, the failure scenario and the reasoning behind it."""
+    if not isinstance(devil, dict):
+        return devil
+    ref = devil.get("strongest_objection_ref")
+    return {"on": devil.get("target"), "c": devil.get("conviction"), "ref": ref, "ref_now": _scalar(values.get(ref)),
+            "says": devil.get("headline"), "why": devil.get("rationale"), "evidence": devil.get("evidence")}
