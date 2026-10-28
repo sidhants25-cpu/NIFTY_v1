@@ -129,3 +129,22 @@ def test_condor_exit_uses_local_delta_not_vendor():
     expected = max(abs(greeks(SPOT, l.strike, t, 0.13, r, l.side)["delta"]) for l in cand.legs if l.action == "SELL")
     assert desk._short_delta(pos, now, SPOT) == pytest.approx(expected, abs=0.01)
     assert expected < 0.30
+
+
+def test_missing_quote_does_not_fire_stops_or_kill_switch(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader())
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert out.entered
+    desk.manage_exits(datetime(2026, 10, 28, 11, 5), spot=out.built.spot)
+    good_mtm = out.entered.last_mtm
+    desk.state.realized_today = -19000   # with zero quotes read as prices, this would breach the stop
+    for l in out.entered.cand.legs:   # e.g. just after a restart, before the feed has ticked
+        book[l.instrument_key] = (0.0, 0.0)
+    assert desk.manage_exits(datetime(2026, 10, 28, 12, 0), spot=out.built.spot) == []
+    assert desk.broker.open and not desk.state.halted_reason
+    assert desk.state.unrealized == pytest.approx(good_mtm)
+    assert desk.status(datetime(2026, 10, 28, 12, 0))["open"][0]["quoted"] is False
+    # Forced flat still happens without quotes.
+    closed = desk.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
+    assert closed and closed[0].exit_reason == "time: forced flat"

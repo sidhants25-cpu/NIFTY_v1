@@ -102,10 +102,6 @@ async def main() -> None:
         state.apply(t)
         ticks.append(t)
 
-    feed = MarketFeed(client, universe, cfg, on_tick)
-    asyncio.create_task(feed.run(spot0))
-    await asyncio.wait_for(feed.connected.wait(), timeout=60)
-
     def quote(key: str) -> tuple[float, float]:
         t = state.get(key) or {}
         return float(t.get("bid") or 0.0), float(t.get("ask") or 0.0)
@@ -116,6 +112,16 @@ async def main() -> None:
                 state_path=str(Path(cfg["storage"]["dir"]) / "desk" / "state.json"))
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
+
+    def open_legs() -> set[str]:
+        """Legs of open positions stay on the feed even after the strike window re-centres."""
+        with desk.lock:
+            return {l.instrument_key for p in desk.broker.open for l in p.cand.legs}
+
+    # Restored before the feed starts, so resumed positions' legs are in the first subscription.
+    feed = MarketFeed(client, universe, cfg, on_tick, pinned=open_legs)
+    asyncio.create_task(feed.run(spot0))
+    await asyncio.wait_for(feed.connected.wait(), timeout=60)
 
     # Daily history once per session (completed sessions only).
     spot_daily = client.historical_candles(universe.index_key, "days", 1, (now - timedelta(days=1)).date(),

@@ -59,6 +59,10 @@ class RiskGate:
         self.daily_limit = self.capital * c["max_daily_loss_pct"] / 100
         self.weekly_limit = self.capital * c["max_weekly_loss_pct"] / 100
         self.trade_limit = self.capital * c["max_loss_per_trade_pct"] / 100
+        # Daily profit target (Sidhant, 2026-10-28: Rs 10,000 = 5%). Once realised P&L reaches it,
+        # no new entries; open positions keep their mechanical exits. null in settings disables it.
+        target_pct = c.get("daily_profit_target_pct", 5.0)
+        self.profit_target = self.capital * target_pct / 100 if target_pct else None
         self.max_open = int(c["max_open_structures"])
         self.max_lots = int(c["max_lots_per_structure"])
         self.max_margin_pct = float(c["max_margin_utilisation_pct"])
@@ -100,6 +104,8 @@ class RiskGate:
             reasons.append(f"desk halted: {st.halted_reason}")
         if cand.rejected:
             reasons.append(f"candidate rejected by engine: {cand.rejected}")
+        if self.profit_target is not None and st.realized_today >= self.profit_target:
+            reasons.append(f"daily profit target reached ({st.realized_today:.0f} >= {self.profit_target:.0f})")
 
         t = now.time()
         cutoff = self.no_entry_after_expiry if is_expiry_day else self.no_entry_after

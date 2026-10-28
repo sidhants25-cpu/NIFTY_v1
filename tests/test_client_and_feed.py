@@ -61,3 +61,17 @@ def test_subscription_limits_follow_upstox_docs():
     subs.set("ltpc", {"X"})
     with pytest.raises(ValueError):
         subs.check_limits()                  # combined cap for full is 1500
+
+
+def test_open_position_legs_stay_subscribed_after_recentre(master, cfg):
+    from desk.upstox.feed import MarketFeed
+
+    u = resolve_universe(master, cfg, today=TODAY)
+    held = "NSE_FO|110324000PE"                      # far below a 25500 window
+    assert held not in build_subscriptions(u, 25500, cfg).all_keys()
+    assert held in build_subscriptions(u, 25500, cfg, {held}).all_keys()
+
+    feed = MarketFeed(None, u, cfg, on_tick=lambda t: None, pinned=lambda: {held})
+    feed.subs, feed._centre = build_subscriptions(u, 25500, cfg, {held}), 25500
+    feed._maybe_recentre(26500)                      # spot moves 20 strikes up
+    assert feed._centre == 26500 and held in feed.subs.all_keys()
