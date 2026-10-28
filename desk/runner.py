@@ -10,6 +10,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,18 @@ log = logging.getLogger(__name__)
 Quote = Callable[[str], tuple[float, float]]
 
 
+# An ENTER needs this many of the four specialists (price, chain, vol, breadth) with a fresh read.
+MIN_COVERAGE = 3
+SPECIALISTS = ("price", "chain", "vol", "breadth")
+REPRICE_TOLERANCE_PCT = 10.0
+REPRICE_MIN_POINTS = 0.5          # so a near-zero net premium is not refused for a tick
+
+
+def fresh_reads(views: dict) -> int:
+    """Specialists with a non-abstained read in this round's views."""
+    return sum(isinstance(views.get(r), dict) for r in SPECIALISTS)
+
+
 @dataclass
 class CycleOutcome:
     built: Built
@@ -41,6 +54,7 @@ class CycleOutcome:
     gate: Decision | None = None
     entered: Position | None = None
     exited: Position | None = None
+    blocked: str | None = None       # why an ENTER was refused before the risk gate
 
 
 class Desk:
@@ -63,6 +77,9 @@ class Desk:
         self.state = RiskState()
         self.broker = PaperBroker(costs, quote)
         self.last_trend: Trend | None = None
+        # The last two trend labels exits read: per minute on the live desk, else per round.
+        self.trends: deque[Trend] = deque(maxlen=2)
+        self.minute_regime = False
         # For local greeks between rounds: forward = spot + basis from the last round's parity forward.
         self.basis: float | None = None
         self.rate: float = regime_cfg.get("pricing", {}).get("risk_free_rate", 0.065)
@@ -92,47 +109,94 @@ class Desk:
 
     # --- entries -------------------------------------------------------------------
 
-    def decision_cycle(self, x: Inputs, lot_size: int, streamable: set[str]) -> CycleOutcome:
-        started = time.monotonic()
+    def prepare(self, x: Inputs) -> Built:
+        """Snapshot, regime, the live desk's extra sections, and the plan's scenarios and levels."""
         built = build(x, self.regime_cfg)
         self.last_trend = built.regime.trend
+        self.basis, self.rate = built.forward - built.spot, built.risk_free_rate
         if self.extra_sections:
             built.market.update(self.extra_sections(built, x))
+        if self.day:
+            self.day.update_scenarios(built.market, x.now)
+            levels = self.day.plan_levels()
+            if levels:
+                built.market["PLAN_LEVELS"] = levels
+        return built
+
+    def offer(self, built: Built, x: Inputs, lot_size: int, streamable: set[str]) -> tuple[list[Candidate], list[Candidate]]:
+        """All candidates built this round, and the tradeable ones offered to the head trader."""
         allowed, half = allowed_strategies(built.regime, self.regime_cfg)
         ctx = Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv,
                       forecast_vol=built.forecast_vol, lot_size=lot_size,
                       max_loss_per_trade=self.gate.trade_limit, max_lots=self.gate.max_lots, half_size=half)
         direction = {"UP": "BULL", "STRONG_UP": "BULL", "DOWN": "BEAR", "STRONG_DOWN": "BEAR"}.get(
             built.regime.trend.value)
-        self.basis, self.rate = built.forward - built.spot, built.risk_free_rate
         cands = generate(allowed, built.chain, f"{x.expiry:%Y-%m-%d}", ctx, self.costs, direction,
                          built.expected_move, built.strike_step)
         # Exits need live quotes, so only structures whose legs are on the feed are eligible.
         for c in cands:
             if any(l.instrument_key not in streamable for l in c.legs):
                 c.rejected.append("leg not on live feed")
-        ok = tradeable(cands)[: self.max_candidates]
+        return cands, tradeable(cands)[: self.max_candidates]
+
+    def decision_cycle(self, x: Inputs, lot_size: int, streamable: set[str]) -> CycleOutcome:
+        started = time.monotonic()
+        built = self.prepare(x)
+        if not self.minute_regime:
+            self.trends.append(built.regime.trend)
+        cands, ok = self.offer(built, x, lot_size, streamable)
         rows = [c.table_row() for c in ok]
 
         open_ids = {p.cand.candidate_id for p in self.broker.open}
-        context = None
-        if self.day:
-            self.day.update_scenarios(built.market, x.now)
-            levels = self.day.plan_levels()
-            if levels:
-                built.market["PLAN_LEVELS"] = levels
-            context = self.day.round_context(open_ids)
+        context = self.day.round_context(open_ids) if self.day else None
         agents = run_cycle(built.market, rows, self.analyst, self.trader, x.now, open_ids, self.journal_dir,
                            context=context, mesh=self.mesh)
         out = CycleOutcome(built, cands, agents)
         # The head trader may take minutes; time checks and fills use the moment of execution.
         exec_now = x.now + timedelta(seconds=time.monotonic() - started)
-        with self.lock:
-            self._execute(out, ok, exec_now, built)
-        if self.day:
-            self.day.record(agents.decision.model_dump(mode="json"), x.now,
-                            entered=out.entered.cand.candidate_id if out.entered else None)
+        self.execute(out, ok, exec_now, built, coverage=fresh_reads(agents.views))
         return out
+
+    def execute(self, out: CycleOutcome, ok: list[Candidate], now: datetime, built: Built,
+                coverage: int | None = None, fits_off: str | None = None) -> None:
+        """Carry out the head trader's decision. An ENTER needs `coverage` (fresh specialist
+        reads) of at least MIN_COVERAGE, a scenario it was offered under still on, and a net
+        premium that has not moved more than the re-price tolerance since it was offered."""
+        d = out.agents.decision
+        if d.action == Action.ENTER:
+            cand = next(c for c in ok if c.candidate_id == d.candidate_id)
+            if coverage is not None and coverage < MIN_COVERAGE:
+                out.blocked = f"only {coverage} of 4 specialists have a fresh read (need {MIN_COVERAGE})"
+            elif fits_off:
+                out.blocked = f"scenario {fits_off} it was offered under is no longer active"
+            else:
+                out.blocked = self._reprice(cand)
+            if out.blocked:
+                log.info("ENTER %s refused: %s", d.candidate_id, out.blocked)
+        with self.lock:
+            if not out.blocked:
+                self._execute(out, ok, now, built)
+        if self.day:
+            self.day.record(d.model_dump(mode="json"), now,
+                            entered=out.entered.cand.candidate_id if out.entered else None)
+
+    def _reprice(self, cand: Candidate) -> str | None:
+        """Rebuild the net premium from live quotes; a reason to refuse, or None."""
+        net = 0.0
+        for l in cand.legs:
+            bid, ask = self.quote(l.instrument_key)
+            if not (bid > 0 and ask > 0):
+                return f"re-price: no two-sided quote for {l.instrument_key}"
+            net += l.sign * (ask if l.action == "BUY" else bid)
+        tol = self.cfg["risk"].get("reprice_tolerance_pct", REPRICE_TOLERANCE_PCT)
+        if abs(net - cand.net_premium) > max(abs(cand.net_premium) * tol / 100, REPRICE_MIN_POINTS):
+            return f"re-price: net premium {cand.net_premium:.2f} is now {net:.2f}"
+        return None
+
+    def observe_regime(self, trend: Trend) -> None:
+        """The per-minute regime (live desk), so trend exits do not wait for a decision round."""
+        self.minute_regime = True
+        self.trends.append(trend)
 
     def _execute(self, out: CycleOutcome, ok: list[Candidate], now: datetime, built: Built) -> None:
         d = out.agents.decision
@@ -247,12 +311,12 @@ class Desk:
         return max(deltas) if deltas else None
 
     def _trend_invalidated(self, pos: Position) -> bool:
-        if pos.cand.strategy not in ("S3", "S7") or self.last_trend is None:
+        """A directional trade's trend is gone: two consecutive labels against it, so one
+        noisy minute does not close it."""
+        if pos.cand.strategy not in ("S3", "S7") or len(self.trends) < self.trends.maxlen:
             return False
-        t = self.last_trend.value
-        if pos.cand.direction == "BULL":
-            return t in ("DOWN", "STRONG_DOWN", "RANGE")
-        return t in ("UP", "STRONG_UP", "RANGE")
+        against = ("DOWN", "STRONG_DOWN", "RANGE") if pos.cand.direction == "BULL" else ("UP", "STRONG_UP", "RANGE")
+        return all(t.value in against for t in self.trends)
 
     def _close(self, pos: Position, now: datetime, reason: str) -> Position:
         self.broker.exit(pos, now, reason)

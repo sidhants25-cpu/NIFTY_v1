@@ -1,7 +1,8 @@
 """What each agent is shown from the desk board, and what the desk keeps from its reply.
 
 lens()    the DESK section added to an agent's packet on every call:
-            WAKE               why it was called (ROUND for the 15-minute round)
+            WAKE               why it was called (ROUND for the 15-minute round; reasons on the mesh desk)
+            MANDATE            the head trader's standing instruction to it, if any
             NOTEBOOK           its own stance, conviction, hypotheses and last review time
             SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now]
             TAPE               every other analyst's latest stance: [stance, conviction, time, msg id, view]
@@ -57,11 +58,13 @@ class Mesh:
 
     # --- what an agent sees ----------------------------------------------------------
 
-    def lens(self, role: str, market: dict, sections: list[str], wake: str = "ROUND") -> dict:
+    def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "ROUND") -> dict:
         nb = self.board.notebook(role)
         now_values = flatten(market)
         out: dict[str, Any] = {"WAKE": wake}
-        if nb:
+        if nb.get("mandate"):
+            out["MANDATE"] = nb["mandate"]
+        if nb.get("stance"):
             out["NOTEBOOK"] = {k: nb[k] for k in ("stance", "c", "t", "hyp") if nb.get(k)}
             changes = self._changes(nb.get("review"), sections)
             if changes:
@@ -119,7 +122,8 @@ class Mesh:
         mid = self.board.post(role, "CLAIM", view["rationale"], now, snap=snap, c=view["conviction"],
                               refs={f: _scalar(values.get(f)) for f in view["evidence"]})
         nb = self.board.notebook(role)
-        nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"), "review": snap,
+        nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"),
+                   "at": now.isoformat(timespec="seconds"), "review": snap,
                    "msg": mid, "view": _first_sentence(view["rationale"])})
         if view.get("hypotheses") is not None:
             nb["hyp"] = [[h["text"], h["kill_ref"]] for h in view["hypotheses"]]

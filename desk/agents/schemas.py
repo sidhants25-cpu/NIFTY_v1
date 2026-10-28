@@ -57,6 +57,30 @@ class Hypothesis(_Strict):
     kill_ref: str = Field(description="feature id whose change would prove it wrong")
 
 
+class WatchOp(str, Enum):
+    BELOW = "<"
+    ABOVE = ">"
+    CROSSES = "crosses"
+    MOVES_BY = "moves_by"
+
+
+class OnFire(str, Enum):
+    OWNER = "OWNER"              # wake me
+    OWNER_LEAD = "OWNER_LEAD"    # wake me and the desk lead
+    ASK = "ASK"                  # wake me and ask `ask`
+
+
+class WatchProposal(_Strict):
+    """A tripwire for Python to check every minute (desk.watches). No numbers: the threshold is
+    another feature, read live (e.g. PX.SPOT < PX.VWAP, or OC.PCR_OI crosses ...)."""
+    feature: str = Field(description="numeric feature id to watch")
+    op: WatchOp
+    threshold_ref: str = Field(description="numeric feature id to compare with (for moves_by: the size of the move)")
+    on_fire: OnFire = OnFire.OWNER
+    ask: str | None = Field(default=None, description="agent to ask when on_fire is ASK")
+    note: str = Field(default="", max_length=120, description="why this matters")
+
+
 class AnalystBase(_Strict):
     conviction: Conviction
     evidence: list[str] = Field(description="feature ids from the packet that support the view", min_length=1)
@@ -66,6 +90,8 @@ class AnalystBase(_Strict):
                                                 description="replaces your notebook hypotheses; omit to keep them")
     post: list[Note] = Field(default_factory=list, max_length=2,
                              description="messages to other agents: ASK, ANSWER, SUPPORT, CHALLENGE, OBS")
+    watches: list[WatchProposal] = Field(default_factory=list, max_length=2,
+                                         description="tripwires that should wake you; at most 3 live per agent")
 
 
 class PriceView(AnalystBase):
@@ -111,15 +137,52 @@ class EventView(AnalystBase):
     recommend_size: Size
 
 
+class VolEventView(AnalystBase):
+    """The mesh desk's merged vol-and-event seat."""
+    vol_view: VolStance
+    event_flags: list[str] = Field(description="event ids from the packet's EV.* features")
+    recommend_size: Size
+
+
 class DevilsAdvocate(AnalystBase):
     target_candidate_id: str = Field(description="the candidate being argued against")
     strongest_objection_ref: str = Field(description="feature id or candidate field that most undermines it")
+
+
+class ThreadStatus(str, Enum):
+    OPEN = "OPEN"
+    SETTLED = "SETTLED"
+    UNRESOLVED = "UNRESOLVED"
+    ESCALATED = "ESCALATED"
+
+
+class ThreadUpdate(_Strict):
+    thread: str = Field(description="thread id (the id of its first message)")
+    status: ThreadStatus
+    state: str = Field(max_length=160, description="one line: where the thread stands; both positions if unresolved")
+
+
+class LeadReport(_Strict):
+    """The desk lead (chief of staff). It summarises and chases; it does not trade or judge the plan."""
+    desk_so_far: str = Field(max_length=600, description="one paragraph: the day on the desk so far (replaces the last)")
+    threads: list[ThreadUpdate] = Field(default_factory=list, max_length=6)
+    brief: str = Field(max_length=800, description="for the head trader: what the desk agrees on, open splits with "
+                                                   "both sides and message ids, unanswered questions, stale views")
+    escalate: str | None = Field(default=None, max_length=200,
+                                 description="why the head trader must look now; null if nothing needs it")
+    chase: list[Note] = Field(default_factory=list, max_length=2, description="ASKs chasing unanswered questions")
 
 
 class Action(str, Enum):
     ENTER = "ENTER"
     NO_TRADE = "NO_TRADE"
     EXIT_REQUEST = "EXIT_REQUEST"
+
+
+class InvalCondition(_Strict):
+    feature: str = Field(description="numeric feature id")
+    op: str = Field(pattern="^[<>]$")
+    threshold: str = Field(description="a numeric feature id, or a number copied from the packet")
 
 
 class TraderDecision(_Strict):
@@ -133,6 +196,9 @@ class TraderDecision(_Strict):
                                      description="your current read of the day, replaces the previous one")
     watch: str | None = Field(default=None, max_length=200, description="what to check next round")
     scenario_id: str | None = Field(default=None, description="DAY_PLAN scenario id you are trading under, if any")
+    # Mesh desk: the invalidation as up to 3 conditions Python checks every minute (desk.watches).
+    inval: list[InvalCondition] = Field(default_factory=list, max_length=3,
+                                        description="on ENTER: conditions that, when they hold, put an exit review to you")
 
 
 ANALYST_SCHEMAS: dict[str, type[AnalystBase]] = {
@@ -143,3 +209,6 @@ ANALYST_SCHEMAS: dict[str, type[AnalystBase]] = {
     "event": EventView,
     "devil": DevilsAdvocate,
 }
+# The mesh desk merges event into vol (config/events.yaml is usually empty).
+MESH_SCHEMAS: dict[str, type[AnalystBase]] = {**{k: v for k, v in ANALYST_SCHEMAS.items() if k != "event"},
+                                              "vol": VolEventView}

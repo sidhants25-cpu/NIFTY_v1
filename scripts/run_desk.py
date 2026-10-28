@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -18,6 +19,7 @@ import yaml
 from desk.agents.daycontext import DayContext, load_plan
 from desk.agents.handoff import write_status
 from desk.agents.llm import analyst_transport_from_env, trader_transport_from_env
+from desk.agents.conductor import Conductor, MeshConfig, Trigger
 from desk.agents.mesh import Mesh
 from desk.bars import BarBuilder
 from desk.config import ROOT, access_token, load_free_float_shares, load_settings
@@ -26,13 +28,14 @@ from desk.history import SnapshotLog, history_sections
 from desk.marketdata import (ChainCache, data_health, intraday_5m, overlay_live, previous_5m, seed_today,
                              stale_limits)
 from desk.regime import load_regime_config
-from desk.runner import Desk
+from desk.runner import CycleOutcome, Desk
 from desk.snapshot import Inputs, build
 from desk.store import MarketState, TickLog
 from desk.strategies import load_costs
 from desk.upstox.client import UpstoxClient
 from desk.upstox.feed import MarketFeed
 from desk.upstox.instruments import IST, download_master, resolve_universe
+from desk.watches import Watches
 
 log = logging.getLogger("run_desk")
 
@@ -138,6 +141,14 @@ async def main() -> None:
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
 
+    # Mesh desk: agents wake for a reason and the head trader is asked when something changed;
+    # otherwise the 15-minute rounds.
+    conductor = None
+    if (cfg.get("mesh") or {}).get("enabled"):
+        conductor = Conductor(board, desk.mesh, Watches(store / "desk" / "desk.db", now.date()), desk.analyst,
+                              desk.trader, day, MeshConfig.from_cfg(cfg), journal_dir=store / "journal")
+        log.info("mesh desk: specialists wake on watches, questions, changes and a heartbeat")
+
     def open_legs() -> set[str]:
         """Legs of open positions stay on the feed even after the strike window re-centres."""
         with desk.lock:
@@ -179,8 +190,9 @@ async def main() -> None:
     asyncio.create_task(every(fcfg.get("chain_refresh_s", 180), chains.refresh))
     asyncio.create_task(every(fcfg.get("reconcile_every_s", 300), seed_today, client, bars, seed_keys))
 
-    pending = [t for t in cycle_times(now.date()) if t > now]
-    log.info("desk up: lot %d, expiry %s, %d cycles left today", lot_size, expiry, len(pending))
+    pending = [] if conductor else [t for t in cycle_times(now.date()) if t > now]
+    log.info("desk up: lot %d, expiry %s, %s", lot_size, expiry,
+             "mesh mode" if conductor else f"{len(pending)} cycles left today")
 
     def gather(now: datetime) -> Inputs:
         """Everything a snapshot needs, from memory only (no network)."""
@@ -203,14 +215,58 @@ async def main() -> None:
             stocks=stocks, weights_source=wsrc, events=todays_events(now), groups=groups, health=health,
         )
 
+    def open_ids() -> set[str]:
+        with desk.lock:
+            return {p.cand.candidate_id for p in desk.broker.open}
+
     async def snapshot(now: datetime) -> None:
         try:
             x = gather(now)
-            built = await asyncio.to_thread(build, x, regime_cfg)
+            # The mesh desk's minute is a full packet (history, plan levels, scenarios); the
+            # rounds desk only logs the features.
+            built = await asyncio.to_thread(desk.prepare if conductor else partial(build, regime_cfg=regime_cfg), x)
             sid = snapshots.append(now, built.market)
+            desk.observe_regime(built.regime.trend)
             log.debug("snapshot %s: %s", sid, built.market.get("DATA", {}).get("STATUS"))
         except Exception as exc:
             log.warning("snapshot %s skipped: %s", now.strftime("%H:%M"), exc)
+            return
+        nonlocal tick_task
+        if conductor and (tick_task is None or tick_task.done()):
+            tick_task = asyncio.create_task(mesh_minute(now, x, built))
+
+    async def mesh_minute(now: datetime, x: Inputs, built) -> None:
+        nonlocal opus_task
+        try:
+            res = await asyncio.to_thread(conductor.tick, built.market, now, open_ids())
+        except Exception:
+            log.exception("mesh minute %s failed", now.strftime("%H:%M"))
+            return
+        if res.woken or res.fired:
+            log.info("mesh %s: woke %s, watches fired %s", now.strftime("%H:%M"), sorted(res.woken),
+                     [w.id for w in res.fired])
+        if res.trigger:
+            if opus_task is None or opus_task.done():
+                opus_task = asyncio.create_task(opus_round(res.trigger, now, x, built))
+            else:
+                conductor.hold(res.trigger)
+
+    async def opus_round(trigger: Trigger, now: datetime, x: Inputs, built) -> None:
+        try:
+            cands, ok = await asyncio.to_thread(desk.offer, built, x, lot_size, feed.subs.all_keys())
+            rows = [c.table_row() for c in ok]
+            agents = await asyncio.to_thread(conductor.decide, trigger, built.market, rows, open_ids(), now)
+            out = CycleOutcome(built, cands, agents)
+            exec_now = datetime.now(IST).replace(tzinfo=None)
+            d = agents.decision
+            await asyncio.to_thread(desk.execute, out, ok, exec_now, built, conductor.coverage(exec_now),
+                                    conductor.fits_off(d))
+            if out.entered:
+                conductor.position_watches(d, out.entered.cand.candidate_id, built.market, exec_now)
+            log.info("request %s (%s): %s %s%s", now.strftime("%H:%M"), "; ".join(trigger.reasons), d.action.value,
+                     d.candidate_id or "", f" refused: {out.blocked}" if out.blocked else "")
+        except Exception:
+            log.exception("head-trader request failed; desk stays in its current positions")
 
     async def run_round(now: datetime) -> None:
         try:
@@ -227,6 +283,8 @@ async def main() -> None:
     # keeps marking positions and firing stops meanwhile. One round at a time; the feature
     # clock runs alongside it.
     cycle_task: asyncio.Task | None = None
+    tick_task: asyncio.Task | None = None
+    opus_task: asyncio.Task | None = None
     snap_task: asyncio.Task | None = None
     last_snap: datetime | None = None
     while True:
@@ -234,7 +292,7 @@ async def main() -> None:
         spot = (state.get(universe.index_key) or {}).get("ltp")
         desk.manage_exits(now, spot)
         write_status(desk.status(now))
-        idle = cycle_task is None or cycle_task.done()
+        idle = all(t is None or t.done() for t in (cycle_task, tick_task, opus_task))
         if now.time() >= time(15, 20) and not desk.broker.open and idle:
             break
         minute = now.replace(second=0, microsecond=0)

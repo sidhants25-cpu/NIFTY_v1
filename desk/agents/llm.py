@@ -112,7 +112,8 @@ def analyst_transport_from_env() -> Transport:
         raise RuntimeError(f"Unknown DESK_LLM_BACKEND {backend!r} (use opencode or deepseek)")
     if not base or not key:
         raise RuntimeError(f"Missing base URL or API key for backend {backend!r}")
-    return ChatCompletionsTransport(base, key, model, effort)
+    # One budget per call and no retry storm: a 60 s timeout once took out all six analysts at once.
+    return ChatCompletionsTransport(base, key, model, effort, timeout=float(os.environ.get("DESK_ANALYST_TIMEOUT_S", "90")))
 
 
 class ClaudeCodeTransport:

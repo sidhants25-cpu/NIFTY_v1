@@ -79,6 +79,21 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
     raise AgentOutputError(err or "unknown")
 
 
+def guard(decision: TraderDecision, cand_ids: set[str], open_ids: set[str],
+          overridden: str | None = None) -> tuple[TraderDecision, str | None]:
+    """Turn a decision Python cannot carry out into NO_TRADE, with the reason."""
+    if decision.action == Action.ENTER and decision.candidate_id not in cand_ids:
+        overridden = "ENTER on a non-tradeable candidate"
+    if decision.action == Action.EXIT_REQUEST and decision.candidate_id not in open_ids:
+        overridden = "EXIT_REQUEST on a position that is not open"
+    if decision.action == Action.ENTER and decision.size_choice == Size.NONE:
+        overridden = "ENTER with size NONE"
+    if overridden and decision.action != Action.NO_TRADE:
+        decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
+                                  thesis=decision.thesis, invalidation=decision.invalidation)
+    return decision, overridden
+
+
 def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: Transport,
               now: datetime, open_position_ids: set[str] = frozenset(),
               journal_dir: str | Path | None = None, context: dict | None = None,
@@ -130,15 +145,7 @@ def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: 
                                   thesis="Head trader reply failed validation.", invalidation="n/a")
         overridden = f"trader reply invalid: {exc}"
 
-    if decision.action == Action.ENTER and decision.candidate_id not in cand_ids:
-        overridden = "ENTER on a non-tradeable candidate"
-    if decision.action == Action.EXIT_REQUEST and decision.candidate_id not in open_position_ids:
-        overridden = "EXIT_REQUEST on a position that is not open"
-    if decision.action == Action.ENTER and decision.size_choice == Size.NONE:
-        overridden = "ENTER with size NONE"
-    if overridden and decision.action != Action.NO_TRADE:
-        decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
-                                  thesis=decision.thesis, invalidation=decision.invalidation)
+    decision, overridden = guard(decision, cand_ids, set(open_position_ids), overridden)
 
     if mesh:
         mesh.record_decision(decision.model_dump(mode="json"), now)

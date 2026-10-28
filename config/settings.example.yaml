@@ -31,6 +31,16 @@ feed:
     constituents: 300
     bars: 120
 
+mesh:                          # the agent mesh (desk.agents.conductor); disabled = the 15-minute rounds
+  enabled: false
+  heartbeat_min: 30              # a specialist reviews at least this often (15 until settle_until)
+  heartbeat_open_min: 15
+  settle_until: "10:15"
+  opus_every_min: 30             # the head trader is asked at least this often
+  opus_gap_min: 5                # and at most this often, except for position events
+  refresh_older_min: 10          # before a request, specialists older than this review again
+  fresh_min: 30                  # an ENTER needs 3 of 4 specialist reads younger than this
+
 storage:
   dir: data
   flush_every_s: 10
@@ -51,3 +61,4 @@ risk:                          # set by Sidhant 2026-10-28: Rs 2L capital, 10% d
   force_flat: "15:15"
   max_tick_age_s: 5
   consecutive_losses_halve_size: 3
+  reprice_tolerance_pct: 10        # an ENTER is refused if the net premium moved more than this since it was offered
