@@ -28,7 +28,7 @@ The detector reads 19 numbers, all computed in `desk/snapshot.py` from Upstox da
 | PX.OR\_HIGH, OR\_LOW | Opening range | High and low of the first 15 minutes (09:15–09:30) |
 | PX.ADX\_15M | Trend strength, no direction | ADX on 15-minute bars |
 | PX.FUT\_BUILDUP | Futures price change vs OI change | Price up + OI up = LONG\_BUILDUP, price down + OI up = SHORT\_BUILDUP, price up + OI down = SHORT\_COVERING, price down + OI down = LONG\_UNWINDING; NEUTRAL if price moved < 0.05% or OI < 0.5% since yesterday |
-| BR.PCT\_ADVANCING | Breadth | % of the 50 tracked constituents trading above yesterday's close (each stock counts equally) |
+| BR.PCT\_ADVANCING | Breadth | % of live free-float market cap in constituents trading above yesterday's close |
 | VOL.VIX\_CHG\_PCT | Intraday VIX move | India VIX now vs yesterday's close |
 | VOL.IV\_PCTL\_1Y | How high vol is vs the past year | Where today's VIX sits among the last 252 daily VIX closes (0 = lowest, 100 = highest) |
 | VOL.VRP | Volatility risk premium | ATM implied vol minus 20-day realized vol, in vol points |
@@ -100,7 +100,7 @@ After this step, each candidate must pass the strategy filters and the positive 
 
 ## Worked example
 
-This historical 14:35 paper round used the former 15-stock universe, with Nifty at 22,695.85. Every number is what the desk computed and the analysts quoted.
+This historical 14:35 paper round used the former 15-stock universe and its then equal-weighted breadth, with Nifty at 22,695.85. Every number is what the desk computed and the analysts quoted at the time.
 
 **Trend votes:**
 
@@ -129,6 +129,6 @@ Note how close vol was to flipping. With VRP at +0.01 instead of −0.02, the la
 
 - **Thresholds are first guesses.** ADX 20/30, the 60/40 breadth cut-offs, IV percentile 25/60 and PCR 1.2/0.8 are common rules of thumb, not fitted to Nifty. The plan is to tune them by walk-forward backtest, never by an agent. They all live in `config/regime.yaml`.
 - **IV percentile uses India VIX as a proxy.** Once the tick log has a few months of ATM IV for the weekly expiry, it should switch to that.
-- **Breadth counts are equal-weighted** across all 50 constituents, so HDFC Bank counts the same as a smaller name. Point contributions use previous-close free-float weights; the live weights are reported separately.
+- **Breadth percentages use live free-float weights** from workbook shares and live prices. Advance/decline counts remain counts of stocks. Point contributions use previous-close free-float weights. These weights depend on the workbook being current.
 - **Labels are hard cut-offs.** ADX 19.9 and 20.1 give different answers. If the label flips between rounds, the evidence block shows how close each input was, and I treat a borderline regime with more caution.
 - **Positioning only informs.** It does not change the menu today. If backtests show PINNED days are reliably good for iron flies, it could become a menu rule.

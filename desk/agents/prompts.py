@@ -22,7 +22,8 @@ referenced by key such as PUT_WALL_1), and whether you agree with REGIME.POSITIO
     "vol": """Role: volatility analyst. Read VOL.* (India VIX and its change, ATM IV percentile,
 IV minus realised vol, skew, squeeze flag) and EV.*. Decide whether today favours selling
 premium, buying premium, or neither.""",
-    "breadth": """Role: breadth analyst. Read BR.* (advancers, % above VWAP, weighted point
+    "breadth": """Role: breadth analyst. Read BR.* (stock counts, free-float market-cap weighted
+% advancing and % above VWAP, weighted point
 contributions, banks vs rest). Decide whether the heavyweights confirm the index trend,
 and name up to five leaders from BR.CONTRIBUTIONS.""",
     "event": """Role: event and risk analyst. Read EV.* (expiry timing, scheduled events) and the

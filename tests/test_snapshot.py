@@ -67,3 +67,14 @@ def test_build_produces_consistent_packet(inputs):
 def test_event_after_now_only(inputs):
     inputs.events = [{"name": "Morning data", "time": "09:00"}]
     assert not build(inputs, load_regime_config()).regime.event_risk
+
+
+def test_weighted_breadth_reaches_classifier_and_packet(inputs):
+    # Three of four stocks rise, but the falling stock is 70% of live market cap.
+    inputs.stocks['weight'] = [10, 10, 70, 10]
+    built = build(inputs, load_regime_config())
+    assert built.market['BR']['ADVANCES'] == 3
+    assert built.market['BR']['PCT_ADVANCING'] == pytest.approx(30)
+    assert built.market['BR_SUMMARY']['PCT_ADVANCING'] == pytest.approx(30)
+    assert built.snapshot.pct_advancing == pytest.approx(30)
+    assert built.regime.evidence['trend_votes']['BR.PCT_ADVANCING'] == -1

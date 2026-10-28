@@ -70,7 +70,7 @@ config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT
 
 `NIFTY_FF.xlsx` is the source of the constituent universe and free-float share counts. On startup, the desk reads `Sheet1`, starting at row 4: column B contains the `NSEI:` ticker and column D contains the free-float share count. It requires exactly 50 unique symbols with positive share counts. `NSEI:BAJAJ.AUTO` is mapped to the Upstox symbol `BAJAJ-AUTO`; all other ticker suffixes must match the Upstox instrument master. The workbook determines the universe even if a settings file contains a `universe.constituents` list. The older `config/constituent_weights.yaml` and `universe.constituent_weights` do not drive the live desk weights.
 
-For each decision cycle, the desk multiplies each stock's latest websocket price by its free-float shares and divides by the total across all 50 stocks. The resulting percentages sum to 100 and appear in the market packet as `BR.WEIGHTS`, with `BR.WEIGHTS_SOURCE` set to `LIVE_FREE_FLOAT`. Breadth counts and the percentage advancing are equal-weighted stock counts. Estimated index-point contributions use free-float weights calculated from previous closing prices, because the stock returns are also measured from those closes. These are estimates based on the supplied shares, not necessarily official index weights.
+For each decision cycle, the desk multiplies each stock's latest websocket price by its free-float shares and divides by the total across all 50 stocks. The resulting percentages sum to 100 and appear in the market packet as `BR.WEIGHTS`, with `BR.WEIGHTS_SOURCE` set to `LIVE_FREE_FLOAT`. The percentages advancing and above VWAP sum those live weights for matching stocks; the trend classifier uses the weighted advancing percentage with 60/40 thresholds. Advance and decline counts remain stock counts. Estimated index-point contributions use free-float weights calculated from previous closing prices, because the stock returns are also measured from those closes. These are estimates based on the supplied shares, not necessarily official index weights.
 
 Each stock must have a positive last price and previous close, and its last-price update must be no older than `feed.constituent_max_age_s` (300 seconds by default). If data is missing or stale, the decision cycle fails and the desk retains its current positions; it does not normalize an incomplete set of stocks. Exit checks continue.
 
@@ -78,6 +78,7 @@ After an index rebalance or relevant corporate action, update the workbook with 
 
 ## Known gaps before going live
 
+- Market-regime calibration findings and reproduction notes: [October 2026 regime research](docs/REGIME_CALIBRATION_2026-10.md).
 - IV percentile uses India VIX history as a proxy until ATM IV history is collected from the tick log.
 - Margin check uses each structure's worst-case loss as a proxy; wire the Upstox margin API before live orders.
 - Trades use the nearest weekly expiry; the playbook's "next weekly on expiry day" rule for debit spreads/straddles is not yet applied.

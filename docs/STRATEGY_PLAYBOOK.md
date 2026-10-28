@@ -50,7 +50,7 @@ Each feature has a stable ID the agents cite (e.g. `VOL.IV_PCTL_1Y`).
 - Squeeze flag: Bollinger width percentile < 20 and ATR falling
 
 **Breadth (`BR.*`)**
-- All 50 workbook constituents: advance/decline and % above VWAP (each stock counts equally)
+- All 50 workbook constituents: advance/decline stock counts; % advancing and % above VWAP weighted by live free-float market cap
 - Estimated point contribution to Nifty using previous-close free-float weights; live weights appear in `BR.WEIGHTS`
 - Bank/financials vs rest divergence (HDFCBK + ICICIBK + KOTAK + AXIS + SBI vs others)
 
@@ -87,7 +87,7 @@ All strategies are **defined-risk**. No naked short options, ever. Strikes are c
 - **Exit:** 25–35% of credit profit target (fly profits decay fast and reverse fast); hard stop at 1× credit; flat by 14:45.
 
 ### S3. Directional debit spread (trend, cheap/fair vol)
-- **When:** Trend `UP/STRONG_UP` (bull call) or `DOWN/STRONG_DOWN` (bear put), Vol `CHEAP/FAIR`, confirmed by futures build-up + breadth (≥ 60% of top-15 aligned) + OR breakout.
+- **When:** Trend `UP/STRONG_UP` (bull call) or `DOWN/STRONG_DOWN` (bear put), Vol `CHEAP/FAIR`, confirmed by futures build-up + weighted breadth (≥ 60% advancing for bullish, ≤ 40% for bearish) + OR breakout.
 - **Build:** buy ~ATM/0.55Δ, sell next wall strike or ~0.25Δ. Use the next weekly expiry rather than the expiring one on expiry day, so gamma doesn't swing the spread.
 - **Filter:** reward:risk ≥ 1.5 to the short strike.
 - **Exit:** target 60–75% of max value; stop on 50% of debit lost OR trend label flips to opposite / `RANGE` for 15 consecutive minutes; time stop after 60 minutes without progress; flat by 15:15.
