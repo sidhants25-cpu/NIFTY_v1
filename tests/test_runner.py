@@ -7,7 +7,7 @@ from desk.config import load_settings
 from desk.regime import load_regime_config
 from desk.runner import Desk
 from desk.strategies import load_costs
-from tests.test_agents import fake_analyst
+from tests.test_agents import ROLE_MARKERS, fake_analyst
 from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 
 
@@ -28,10 +28,30 @@ def lenient_analyst():
     return lambda s, u, schema: "{}"
 
 
-def make_desk(inp, trader):
+ROLE_FIELDS = {"price": {"bias": "NEUTRAL"},
+               "chain": {"bias": "NEUTRAL", "support_strike_ref": None, "resistance_strike_ref": None,
+                         "positioning": "DISAGREE"},
+               "vol": {"vol_view": "NEUTRAL"}, "breadth": {"confirms_trend": "MIXED", "leaders": []},
+               "event": {"event_flags": [], "recommend_size": "HALF"}}
+
+
+def reading_analyst():
+    """A plain valid read from every analyst, citing the regime."""
+    def t(system, user, schema):
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        role = next(r for r, m in ROLE_MARKERS.items() if f"Role: {m}" in system)
+        base = {"conviction": "LOW", "evidence": ["REGIME.TREND"], "rationale": "Mixed picture."}
+        if role == "devil":
+            return json.dumps({**base, "target_candidate_id": packet["TOP_CANDIDATE"]["candidate_id"],
+                               "strongest_objection_ref": "TOP_CANDIDATE.max_loss"})
+        return json.dumps({**base, **ROLE_FIELDS[role]})
+    return t
+
+
+def make_desk(inp, trader, analyst=None):
     book = {r.instrument_key: (r.bid, r.ask) for r in inp.chain.itertuples()}
     deltas = {r.instrument_key: r.delta for r in inp.chain.itertuples()}
-    desk = Desk(load_settings(), load_regime_config(), load_costs(), lenient_analyst(), trader,
+    desk = Desk(load_settings(), load_regime_config(), load_costs(), analyst or reading_analyst(), trader,
                 quote=lambda k: book[k], tick_age=lambda k: 0.5, delta=deltas.get)
     return desk, book
 
@@ -163,3 +183,34 @@ def test_extra_sections_reach_the_analysts(inputs):
     desk.extra_sections = lambda built, x: {"HIST_OC": {"T": ["10:55"], "PCR_OI": [1.1]}}
     desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
     assert "HIST_OC" in seen["keys"]
+
+
+def test_enter_needs_three_fresh_specialist_reads(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader(), analyst=lenient_analyst())
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert out.agents.decision.action.value == "ENTER" and out.entered is None
+    assert out.blocked.startswith("only 0 of 4 specialists") and not desk.broker.open
+
+
+def test_enter_refused_when_the_premium_moved(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader())
+    desk.quote = lambda k: (book[k][0] * 1.5, book[k][1] * 1.5)
+    out = desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert out.entered is None and out.blocked.startswith("re-price: net premium")
+
+
+def test_trend_exit_needs_two_consecutive_minutes(inputs):
+    from types import SimpleNamespace
+    from desk.regime import Trend
+
+    desk, _ = make_desk(inputs, picking_trader("NO_TRADE"))
+    pos = SimpleNamespace(cand=SimpleNamespace(strategy="S3", direction="BULL"))
+    desk.observe_regime(Trend.UP)
+    desk.observe_regime(Trend.RANGE)
+    assert not desk._trend_invalidated(pos)            # one minute against it
+    desk.observe_regime(Trend.DOWN)
+    assert desk._trend_invalidated(pos)
+    desk.decision_cycle(inputs, lot_size=65, streamable=set())
+    assert len(desk.trends) == 2 and desk.trends[-1] == Trend.DOWN   # rounds do not overwrite the per-minute view

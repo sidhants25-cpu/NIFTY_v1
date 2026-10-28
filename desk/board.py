@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS thread (
 CREATE TABLE IF NOT EXISTS notebook (day TEXT, agent TEXT, data TEXT, updated TEXT, PRIMARY KEY (day, agent));
 CREATE TABLE IF NOT EXISTS desk_note (day TEXT, t TEXT, text TEXT);
 CREATE TABLE IF NOT EXISTS reject (day TEXT, t TEXT, agent TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS kv (day TEXT, k TEXT, v TEXT, PRIMARY KEY (day, k));
 """
 
 
@@ -108,13 +109,21 @@ class Board:
         r = self._db.execute("SELECT * FROM msg WHERE day=? AND id=?", (self.day, mid)).fetchone()
         return _row(r) if r else None
 
+    def last_n(self) -> int:
+        """Number of the day's latest message (0 before the first)."""
+        with self._lock:
+            return self._db.execute("SELECT MAX(n) FROM msg WHERE day=?", (self.day,)).fetchone()[0] or 0
+
     def message(self, mid: str) -> dict | None:
         with self._lock:
             return self._msg(mid)
 
-    def messages(self, since: datetime | None = None, thread: str | None = None) -> list[dict]:
-        """The day's messages in order, optionally from a time or for one thread."""
+    def messages(self, since: datetime | None = None, thread: str | None = None,
+                 after: int | None = None) -> list[dict]:
+        """The day's messages in order, optionally from a time, for one thread, or after message number `after`."""
         q, args = "SELECT * FROM msg WHERE day=?", [self.day]
+        if after is not None:
+            q, args = q + " AND n>?", args + [after]
         if since is not None:
             q, args = q + " AND t>=?", args + [since.isoformat(timespec="seconds")]
         if thread is not None:
@@ -191,6 +200,17 @@ class Board:
     def set_desk_so_far(self, text: str, t: datetime) -> None:
         with self._lock, self._db:
             self._db.execute("INSERT INTO desk_note VALUES (?,?,?)", (self.day, t.isoformat(timespec="seconds"), text))
+
+    # --- small desk state (e.g. which head-trader orders were handled) ----------------
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            r = self._db.execute("SELECT v FROM kv WHERE day=? AND k=?", (self.day, key)).fetchone()
+        return json.loads(r["v"]) if r else default
+
+    def put(self, key: str, value: Any) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT OR REPLACE INTO kv VALUES (?,?,?)", (self.day, key, json.dumps(value, default=str)))
 
     # --- rejected replies -------------------------------------------------------------
 

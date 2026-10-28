@@ -1,0 +1,530 @@
+"""The mesh desk: agents wake for a reason, and the head trader is asked when something changed.
+
+Every minute, after the snapshot (`tick`):
+  1. head-trader orders posted since the last minute are applied (mandates, pauses, watch
+     approvals, devil challenges); tasks reach their agent through its inbox
+  2. watches are checked against the snapshot (desk.watches)
+  3. each specialist (price, chain, vol+event, breadth) is woken if it has a reason:
+       OPENING     09:20, its first read against the plan (and up to 3 watches)
+       HEARTBEAT   15 minutes since its last review until 10:15, 30 after
+       WATCH       one of its watches fired
+       ASK/TASK    a question, challenge or task addressed to it since its last review
+       SCENARIO / REGIME  a plan scenario or regime label changed in its domain
+     Woken specialists run in parallel; then the desk lead summarises, settles threads,
+     briefs the head trader and may escalate.
+  4. the head trader is asked (a Trigger is returned) at 09:25 for the day view (no trade),
+     at 09:30, when a scenario or the trend/vol regime changes, when the lead escalates,
+     when a position's invalidation watch fires, and at least every 30 minutes; requests
+     are at least 5 minutes apart except for position events.
+
+`decide` then refreshes any specialist whose read is older than 10 minutes, has the devil
+attack the candidate the head trader is most likely to take, assembles the head trader's
+desk view and asks. Execution (re-price, coverage, risk gate) stays in desk.runner.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+
+from desk.agents.daycontext import DayContext
+from desk.agents.desk import SECTIONS, CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
+from desk.agents.llm import Transport
+from desk.agents.mesh import Mesh
+from desk.agents.prompts import HEAD_TRADER_MESH, LEAD, MESH_ROLES, MESH_RULES
+from desk.agents.schemas import (MESH_SCHEMAS, Action, LeadReport, OnFire, Size, TraderDecision)
+from desk.agents.validator import AgentOutputError, flatten
+from desk.board import Board, ThreadLimit
+from desk.watches import Watch, Watches
+
+log = logging.getLogger(__name__)
+
+SPECIALISTS = ("price", "chain", "vol", "breadth")
+# Which specialist owns a feature, by its packet section (for a position's invalidation watch).
+DOMAIN = {"PX": "price", "BR_SUMMARY": "price", "REGIME": "price", "OC": "chain", "OC_EXPECTED": "chain",
+          "SPOT": "chain", "VOL": "vol", "EV": "vol", "BR": "breadth", "DATA": "price"}
+LABELS = {"REGIME.TREND": ("price", "chain"), "REGIME.POSITIONING": ("price", "chain"), "REGIME.VOL": ("vol",)}
+OPUS_LABELS = ("REGIME.TREND", "REGIME.VOL")
+ON_FIRE = {OnFire.OWNER.value: "owner", OnFire.OWNER_LEAD.value: "owner+lead"}
+LEAD_THREADS = 8
+
+
+@dataclass
+class MeshConfig:
+    open_reads: time = time(9, 20)
+    open_opus: time = time(9, 25)
+    first_decision: time = time(9, 30)
+    settle_until: time = time(10, 15)
+    last_decision: time = time(14, 30)
+    stop: time = time(15, 15)
+    heartbeat_open_min: int = 15
+    heartbeat_min: int = 30
+    opus_every_min: int = 30
+    opus_gap_min: int = 5
+    refresh_older_min: int = 10
+    fresh_min: int = 30
+    challenge_delay_min: int = 2
+
+    @classmethod
+    def from_cfg(cls, cfg: dict) -> "MeshConfig":
+        m = dict(cfg.get("mesh") or {})
+        kw: dict[str, Any] = {}
+        for k, v in m.items():
+            if k in cls.__dataclass_fields__:
+                kw[k] = time.fromisoformat(v) if isinstance(v, str) else v
+        if "no_entry_after" in cfg.get("risk", {}) and "last_decision" not in kw:
+            kw["last_decision"] = time.fromisoformat(cfg["risk"]["no_entry_after"])
+        return cls(**kw)
+
+
+@dataclass
+class Trigger:
+    kind: str                       # OPENING | DECISION
+    reasons: list[str]
+    position: bool = False          # a position event: not held back by the 5-minute gap
+
+
+@dataclass
+class TickResult:
+    fired: list[Watch] = field(default_factory=list)
+    woken: dict[str, list[str]] = field(default_factory=dict)
+    reviews: dict[str, dict | str] = field(default_factory=dict)
+    lead: dict | str | None = None
+    trigger: Trigger | None = None
+
+
+def _hhmm(t: datetime) -> str:
+    return t.strftime("%H:%M")
+
+
+class Conductor:
+    def __init__(self, board: Board, mesh: Mesh, watches: Watches, analyst: Transport, trader: Transport,
+                 day: DayContext | None = None, cfg: MeshConfig | None = None,
+                 journal_dir: str | Path | None = None):
+        self.board, self.mesh, self.watches = board, mesh, watches
+        self.analyst, self.trader, self.day = analyst, trader, day
+        self.cfg = cfg or MeshConfig()
+        self.journal_dir = journal_dir
+        self._lock = threading.Lock()
+        # Bookkeeping that must survive a restart lives on the board (kv); the rest is per process.
+        self.labels: dict[str, Any] = {}
+        self.pending: list[str] = []                 # head-trader reasons held back by the gap
+        self.position_reasons: list[str] = []
+        self.challenge: tuple[str, datetime] | None = None
+        self.offered: list[dict] = []                # the last request's candidates, with fits
+
+    # --- state kept on the board -----------------------------------------------------------
+
+    def _last_opus(self) -> datetime | None:
+        t = self.board.get("last_opus")
+        return datetime.fromisoformat(t) if t else None
+
+    def _since(self) -> list[str]:
+        return self.board.get("since", [])
+
+    def _note_since(self, line: str) -> None:
+        self.board.put("since", (self._since() + [line])[-20:])
+
+    # --- every minute ------------------------------------------------------------------------
+
+    def tick(self, market: dict, now: datetime, open_ids: set[str] = frozenset()) -> TickResult:
+        """One minute of the desk. `market` is the minute's built packet (with HIST_*, DATA)."""
+        out = TickResult()
+        t = now.time()
+        values = flatten(market)
+        self.watches.drop_positions(set(open_ids))
+        self._apply_orders(now)
+        out.fired = self.watches.evaluate(values, now)
+        changes = self._label_changes(market)
+        if t < self.cfg.open_reads or t > self.cfg.stop:
+            return out
+
+        wakes: dict[str, list[str]] = defaultdict(list)
+        lead_wake: list[str] = []
+        opening = not self.board.get("opening_reads")
+        if opening:
+            self.board.put("opening_reads", now.isoformat(timespec="seconds"))
+            for s in SPECIALISTS:
+                wakes[s].append("OPENING: your first read of the day against the plan; propose up to 3 watches")
+        notebooks = self.board.notebooks()
+        tried = self.board.get("tried", {})
+        read_upto = self.board.get("read_upto", {})       # last board message each agent was shown
+        hb = timedelta(minutes=self.cfg.heartbeat_open_min if t < self.cfg.settle_until else self.cfg.heartbeat_min)
+        for s in SPECIALISTS:
+            nb = notebooks.get(s, {})
+            if nb.get("paused"):
+                continue
+            # The last call, answered or not, so an agent that abstains is not re-called every minute.
+            last = max((datetime.fromisoformat(x) for x in (nb.get("at"), tried.get(s)) if x), default=None)
+            if not opening and (last is None or now - last >= hb):
+                wakes[s].append("HEARTBEAT")
+            for m in self.board.messages(after=read_upto.get(s, 0)):
+                if m["to"] != s or m["f"] == s:
+                    continue
+                if m["k"] in ("ASK", "CHALLENGE"):
+                    wakes[s].append(f"{m['k']} {m['id']} from {m['f']}")
+                elif m["k"] == "ORDER" and m["say"].upper().startswith(("TASK", "RESET")):
+                    wakes[s].append(f"TASK {m['id']} from {m['f']}")
+        for w in out.fired:
+            line = f"{_hhmm(now)} watch {w.describe()} fired ({w.owner})"
+            self._note_since(line)
+            self.board.post("python", "OBS", f"Watch {w.describe()} fired. {w.note}".strip(), now,
+                            snap=self.mesh.snap(), to=w.owner if w.owner in SPECIALISTS else None,
+                            refs={f: values.get(f) for f in (w.feature, w.thr_ref) if f})
+            if w.owner in SPECIALISTS:
+                wakes[w.owner].append(f"WATCH {w.describe()} fired")
+            if w.on_fire == "owner+lead":
+                lead_wake.append(f"watch {w.id} fired")
+            elif w.on_fire.startswith("ask:") and w.on_fire[4:] in SPECIALISTS:
+                wakes[w.on_fire[4:]].append(f"ASKED by {w.owner}'s watch {w.id}: {w.note}")
+            if w.priority == "POSITION":
+                with self._lock:
+                    self.position_reasons.append(f"POSITION {w.position}: invalidation {w.describe()} holds")
+        for fid, (old, new) in changes.items():
+            line = f"{_hhmm(now)} {fid} {old} -> {new}"
+            self._note_since(line)
+            owners = LABELS.get(fid, SPECIALISTS)
+            for s in owners:
+                wakes[s].append(("SCENARIO " if fid.startswith("SC.") else "REGIME ") + line[6:])
+
+        wakes = {s: r for s, r in wakes.items() if not notebooks.get(s, {}).get("paused")}
+        out.woken = dict(wakes)
+        out.reviews = self._run(wakes, market, now)
+        if out.reviews or lead_wake:
+            out.lead = self._run_lead(market, now, lead_wake)
+        out.trigger = self._trigger(now, changes, out.lead)
+        return out
+
+    def _label_changes(self, market: dict) -> dict[str, tuple[Any, Any]]:
+        now = {fid: flatten(market).get(fid) for fid in LABELS}
+        if self.day:
+            now.update({f"SC.{k}": v for k, v in self.day.scenario_status().items()})
+        prev, self.labels = self.labels, now
+        if not prev:
+            return {}
+        return {k: (prev.get(k), v) for k, v in now.items() if k in prev and prev[k] != v}
+
+    # --- head-trader orders --------------------------------------------------------------------
+
+    def _apply_orders(self, now: datetime) -> None:
+        """Orders posted by `scripts.trader order` since the last minute (tasks need nothing here)."""
+        cursor = self.board.get("order_cursor", 0)
+        for m in self.board.messages(after=cursor):
+            cursor = int(m["id"][1:])
+            if m["k"] != "ORDER":
+                continue
+            sub, _, text = m["say"].partition(":")
+            sub, text = sub.strip().upper(), text.strip()
+            agent = m["to"]
+            if sub in ("MANDATE", "PAUSE", "RESUME", "RESET") and agent:
+                nb = self.board.notebook(agent)
+                if sub == "MANDATE":
+                    nb["mandate"] = text
+                elif sub in ("PAUSE", "RESUME"):
+                    nb["paused"] = sub == "PAUSE"
+                else:
+                    for k in ("stance", "c", "hyp", "at", "review", "view", "msg"):
+                        nb.pop(k, None)
+                self.board.save_notebook(agent, nb, now)
+            elif sub in ("APPROVE", "DROP"):
+                ids = [w.id for w in self.watches.all("PROPOSED")] if text.upper() == "ALL" else text.split()
+                for wid in ids:
+                    try:
+                        self.watches.set_status(wid, "LIVE" if sub == "APPROVE" else "DROPPED")
+                    except (KeyError, ValueError) as exc:
+                        self.board.reject("opus", f"order {m['id']}: {exc}", now)
+            elif sub == "CHALLENGE":
+                with self._lock:
+                    self.challenge = (text, now + timedelta(minutes=self.cfg.challenge_delay_min))
+        self.board.put("order_cursor", cursor)
+
+    # --- specialists and the lead ----------------------------------------------------------------
+
+    def _run(self, wakes: dict[str, list[str]], market: dict, now: datetime) -> dict[str, dict | str]:
+        roles = [s for s in SPECIALISTS if wakes.get(s)]
+        if not roles:
+            return {}
+        tried = self.board.get("tried", {})
+        self.board.put("tried", {**tried, **{r: now.isoformat(timespec="seconds") for r in roles}})
+        self.board.put("read_upto", {**self.board.get("read_upto", {}), **{r: self.board.last_n() for r in roles}})
+        packets = {}
+        for r in roles:
+            p = round_floats(section_packet(market, r))
+            p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r]))
+            packets[r] = p
+
+        def run(role: str):
+            try:
+                view = _ask(self.analyst, f"{MESH_RULES}\n\n{MESH_ROLES[role]}", packets[role], MESH_SCHEMAS[role],
+                            None, message_ids=self.mesh.visible_ids(packets[role]["DESK"]))
+                return role, view.model_dump(mode="json")
+            except AgentOutputError as exc:
+                log.warning("specialist %s abstained: %s", role, exc)
+                return role, f"ABSTAIN: {exc}"
+
+        with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+            views = dict(pool.map(run, roles))
+        values = flatten(market)
+        before_opening = not self.board.get("opening_opus")
+        for r in roles:
+            if not isinstance(views[r], dict):
+                self.mesh.record_abstain(r, views[r], now)
+                continue
+            self.mesh.record_view(r, views[r], packets[r], now)
+            for w in views[r].get("watches") or []:
+                on_fire = ON_FIRE.get(w["on_fire"], f"ask:{w['ask']}")
+                try:
+                    self.watches.add(r, w["feature"], w["op"], values, now, thr_ref=w["threshold_ref"],
+                                     on_fire=on_fire, note=w["note"],
+                                     status="PROPOSED" if before_opening else "LIVE")
+                except ValueError as exc:
+                    self.board.reject(r, f"watch dropped: {exc}", now)
+        return views
+
+    def _run_lead(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
+        notebooks = self.board.notebooks()
+        stale_after = timedelta(minutes=self.cfg.heartbeat_min + 5)
+        tape, stale = {}, []
+        for s in SPECIALISTS:
+            nb = notebooks.get(s, {})
+            at = datetime.fromisoformat(nb["at"]) if nb.get("at") else None
+            tape[s] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
+            if at is None or now - at > stale_after:
+                stale.append(s)
+        threads = []
+        for th in self.board.threads()[-LEAD_THREADS:]:
+            if th["status"] not in ("OPEN", "UNRESOLVED"):
+                continue
+            msgs = self.board.messages(thread=th["id"])
+            if len(msgs) < 2:
+                continue
+            threads.append({"thread": th["id"], "topic": th["topic"], "status": th["status"], "state": th["state"],
+                            "msgs": [[m["id"], m["t"][11:16], m["f"], m["to"], m["k"], m["say"]] for m in msgs[-3:]]})
+        packet = round_floats({
+            "TIME": _hhmm(now), "WAKE": reasons or ["after reviews"], "REGIME": market.get("REGIME"),
+            "DATA_STATUS": (market.get("DATA") or {}).get("STATUS"), "TAPE": tape, "STALE": stale,
+            "THREADS": threads, "DESK_SO_FAR": self.board.desk_so_far(),
+            "MANDATES": {s: notebooks.get(s, {}).get("mandate") for s in SPECIALISTS if notebooks.get(s, {}).get("mandate")},
+            "SCENARIOS": self.day.scenario_status() if self.day else {},
+        })
+        ids = {t["thread"] for t in threads} | {m[0] for t in threads for m in t["msgs"]} | \
+              {row[3] for row in tape.values() if row[3]}
+        try:
+            rep = _ask(self.analyst, LEAD, packet, LeadReport, None, message_ids=ids).model_dump(mode="json")
+        except AgentOutputError as exc:
+            log.warning("desk lead abstained: %s", exc)
+            self.board.reject("lead", str(exc), now)
+            return f"ABSTAIN: {exc}"
+        self.board.set_desk_so_far(rep["desk_so_far"], now)
+        for u in rep["threads"]:
+            self.board.set_thread(u["thread"], status=u["status"], state=u["state"])
+        self.board.post("lead", "BRIEF", rep["brief"], now, snap=self.mesh.snap(), to="opus")
+        if rep.get("escalate"):
+            self.board.post("lead", "ESCALATE", rep["escalate"], now, snap=self.mesh.snap(), to="opus")
+            self._note_since(f"{_hhmm(now)} lead escalated: {rep['escalate']}")
+        for n in rep["chase"]:
+            try:
+                self.board.post("lead", "ASK", n["say"], now, snap=self.mesh.snap(), to=n["to"], re=n["re"])
+            except (ThreadLimit, KeyError) as exc:
+                self.board.reject("lead", f"chase dropped: {exc}", now)
+        return rep
+
+    # --- when to ask the head trader ---------------------------------------------------------------
+
+    def _trigger(self, now: datetime, changes: dict, lead: dict | str | None) -> Trigger | None:
+        t = now.time()
+        if not self.board.get("opening_opus"):
+            if t >= self.cfg.open_opus:
+                return Trigger("OPENING", ["OPENING: set the day view, mandates, approve watches"])
+            return None
+        with self._lock:
+            position, self.position_reasons = self.position_reasons, []
+        if position:
+            return Trigger("DECISION", position + self.pending, position=True)
+        if t < self.cfg.first_decision or t > self.cfg.last_decision:
+            return None
+        reasons = [f"{k} {a} -> {b}" for k, (a, b) in changes.items() if k in OPUS_LABELS or k.startswith("SC.")]
+        if isinstance(lead, dict) and lead.get("escalate"):
+            reasons.append(f"ESCALATE: {lead['escalate']}")
+        last = self._last_opus()
+        if not self.board.get("first_decision"):
+            reasons.append("FIRST: opening range complete")
+        elif last is None or now - last >= timedelta(minutes=self.cfg.opus_every_min):
+            reasons.append("HEARTBEAT: 30 minutes without a request")
+        with self._lock:
+            if self.challenge and now >= self.challenge[1]:
+                reasons.append(f"CHALLENGE: devil tested {self.challenge[0]}")
+        self.pending += [r for r in reasons if r not in self.pending]
+        if not self.pending:
+            return None
+        if last is not None and now - last < timedelta(minutes=self.cfg.opus_gap_min):
+            return None                                   # held until the gap has passed
+        reasons, self.pending = self.pending, []
+        return Trigger("DECISION", reasons)
+
+    def hold(self, trigger: Trigger) -> None:
+        """A trigger that could not be served (a request is still open): ask again next minute."""
+        with self._lock:
+            if trigger.position:
+                self.position_reasons += [r for r in trigger.reasons if r.startswith("POSITION")]
+            self.pending += [r for r in trigger.reasons if r not in self.pending and not r.startswith("POSITION")]
+
+    # --- the head trader's request -------------------------------------------------------------------
+
+    def coverage(self, now: datetime) -> int:
+        """Specialists with a non-abstained read less than `fresh_min` minutes old."""
+        fresh = timedelta(minutes=self.cfg.fresh_min)
+        return sum(1 for s in SPECIALISTS if (at := self.board.notebook(s).get("at"))
+                   and now - datetime.fromisoformat(at) <= fresh)
+
+    def fits_off(self, decision: TraderDecision) -> str | None:
+        """The scenario an ENTER's candidate was offered under, if it is no longer ACTIVE."""
+        if decision.action != Action.ENTER or not self.day:
+            return None
+        fits = next((r.get("fits") for r in self.offered if r["candidate_id"] == decision.candidate_id), None)
+        if fits and fits.startswith("FITS "):
+            sc = fits[5:]
+            if self.day.scenario_status().get(sc) != "ACTIVE":
+                return sc
+        return None
+
+    def decide(self, trigger: Trigger, market: dict, rows: list[dict], open_ids: set[str],
+               now: datetime) -> CycleResult:
+        """Ask the head trader. Rows are the tradeable candidates (empty for OPENING)."""
+        if trigger.kind == "OPENING":
+            rows = []
+        rows = [{**r, "fits": self.day.fits(r["strategy"]) if self.day else None} for r in rows]
+        self.offered = rows
+        cand_ids = {r["candidate_id"] for r in rows}
+        devil = None
+        if trigger.kind == "DECISION":
+            old = timedelta(minutes=self.cfg.refresh_older_min)
+            notebooks = self.board.notebooks()
+            stale = {s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS
+                     if not notebooks.get(s, {}).get("paused")
+                     and (not notebooks.get(s, {}).get("at") or now - datetime.fromisoformat(notebooks[s]["at"]) >= old)}
+            self._run(stale, market, now)
+            devil = self._devil(market, rows, now)
+
+        packet = self._desk_view(trigger, market, rows, open_ids, now, devil)
+        overridden = None
+        try:
+            decision = _ask(self.trader, HEAD_TRADER_MESH, packet, TraderDecision, cand_ids | set(open_ids))
+        except AgentOutputError as exc:
+            decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
+                                      thesis="Head trader reply failed validation.", invalidation="n/a")
+            overridden = f"trader reply invalid: {exc}"
+        if trigger.kind == "OPENING" and decision.action != Action.NO_TRADE:
+            overridden = "no trade before the opening range is complete"
+            decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
+                                      thesis=decision.thesis, invalidation=decision.invalidation,
+                                      working_view=decision.working_view)
+        decision, overridden = guard(decision, cand_ids, set(open_ids), overridden)
+
+        self.mesh.record_decision(decision.model_dump(mode="json"), now)
+        self.board.put("last_opus", now.isoformat(timespec="seconds"))
+        self.board.put("since", [])
+        self.board.put("seen", {s: self.board.notebook(s).get("msg") for s in SPECIALISTS})
+        if trigger.kind == "OPENING":
+            self.board.put("opening_opus", now.isoformat(timespec="seconds"))
+        else:
+            self.board.put("first_decision", self.board.get("first_decision") or now.isoformat(timespec="seconds"))
+        with self._lock:
+            if self.challenge and any(r.startswith("CHALLENGE") for r in trigger.reasons):
+                self.challenge = None
+        views: dict[str, dict | str] = {s: nb for s, nb in self.board.notebooks().items() if s in SPECIALISTS}
+        if devil is not None:
+            views["devil"] = devil
+        result = CycleResult(now, views, decision, overridden, {"trader": packet_hash(packet)})
+        if self.journal_dir:
+            _journal(result, packet, self.journal_dir, market)
+        return result
+
+    def _devil(self, market: dict, rows: list[dict], now: datetime) -> dict | str | None:
+        """The devil attacks what the head trader is most likely to take: a challenged candidate,
+        else the top one that fits an ACTIVE scenario, else the top one."""
+        if not rows:
+            return None
+        with self._lock:
+            wanted = self.challenge[0] if self.challenge else None
+        target = next((r for r in rows if r["candidate_id"] == wanted), None) \
+            or next((r for r in rows if (r.get("fits") or "").startswith("FITS")), None) or rows[0]
+        p = round_floats(section_packet({**market, "TOP_CANDIDATE": target}, "devil"))
+        p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the candidate in TOP_CANDIDATE"]))
+        try:
+            view = _ask(self.analyst, f"{MESH_RULES}\n\n{MESH_ROLES['devil']}", p, MESH_SCHEMAS["devil"],
+                        {r["candidate_id"] for r in rows}, message_ids=self.mesh.visible_ids(p["DESK"])).model_dump(mode="json")
+        except AgentOutputError as exc:
+            self.mesh.record_abstain("devil", str(exc), now)
+            return f"ABSTAIN: {exc}"
+        self.mesh.record_view("devil", view, p, now)
+        return view
+
+    def _desk_view(self, trigger: Trigger, market: dict, rows: list[dict], open_ids: set[str], now: datetime,
+                   devil: dict | str | None) -> dict:
+        notebooks = self.board.notebooks()
+        seen = self.board.get("seen", {})
+        desk = {}
+        for s in SPECIALISTS:
+            nb = notebooks.get(s, {})
+            desk[s] = {"stance": nb.get("stance"), "c": nb.get("c"), "t": nb.get("t"),
+                       "changed": nb.get("msg") != seen.get(s), "view": nb.get("view"),
+                       **({"mandate": nb["mandate"]} if nb.get("mandate") else {}),
+                       **({"paused": True} if nb.get("paused") else {})}
+        brief = next((m for m in reversed(self.board.messages()) if m["k"] == "BRIEF"), None)
+        status = (market.get("DATA") or {}).get("STATUS") or {}
+        stale = [k for k, v in status.items() if v != "OK"]
+        live = [w for w in self.watches.all() if w.status in ("LIVE", "PROPOSED")]
+        packet = {
+            "HEADER": {"KIND": trigger.kind, "TIME": _hhmm(now), "SNAP": self.mesh.snap(), "TRIGGER": trigger.reasons,
+                       "DATA_HEALTH": "STALE: " + ", ".join(stale) if stale else "OK"},
+            "SINCE_YOU_LOOKED": self._since() + self._wall_moves(market, now),
+            "DESK": {**desk, "COVERAGE": self.coverage(now)},
+            "BRIEF": {"t": brief["t"][11:16], "id": brief["id"], "text": brief["say"]} if brief else None,
+            "DEVIL": devil,
+            "WATCHES": [[w.id, w.owner, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note] for w in live],
+            "REGIME": market.get("REGIME"),
+            "CANDIDATES": rows,
+            # Every feature of the minute, for citing and for invalidation conditions (scripts.trader
+            # show feature gives its history).
+            "MARKET": {k: v for k, v in market.items() if not k.startswith("HIST_") and k not in ("REGIME", "DATA")},
+            "OPEN_POSITIONS": sorted(open_ids),
+            "TIME": _hhmm(now),
+            **({"DATA": market["DATA"]} if "DATA" in market else {}),
+        }
+        if self.day:
+            packet.update(self.day.round_context(set(open_ids)))
+        return round_floats(packet)
+
+    def _wall_moves(self, market: dict, now: datetime) -> list[str]:
+        last = self._last_opus()
+        moves = (market.get("HIST_OC") or {}).get("WALL_MOVES") or []
+        cut = _hhmm(last) if last else "00:00"
+        return [f"{t} {name} {a} -> {b}" for t, name, a, b in moves if t > cut]
+
+    # --- after an entry ---------------------------------------------------------------------------------
+
+    def position_watches(self, decision: TraderDecision, candidate_id: str, market: dict, now: datetime) -> list[Watch]:
+        """The head trader's invalidation conditions as POSITION watches, owned by the domain's specialist."""
+        values = flatten(market)
+        out = []
+        for c in decision.inval:
+            owner = DOMAIN.get(c.feature.split(".", 1)[0], "price")
+            try:
+                num = float(c.threshold)
+                kw: dict[str, Any] = {"threshold": num}
+            except ValueError:
+                kw = {"thr_ref": c.threshold}
+            try:
+                # rearm=each: if the head trader holds on, a fresh break after it clears asks again.
+                out.append(self.watches.add(owner, c.feature, c.op, values, now, priority="POSITION",
+                                            position=candidate_id, note=f"invalidation of {candidate_id}",
+                                            rearm="each", lifetime_min=None, **kw))
+            except ValueError as exc:
+                self.board.reject("opus", f"invalidation watch dropped: {exc}", now)
+        return out

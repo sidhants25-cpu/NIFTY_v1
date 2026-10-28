@@ -73,6 +73,25 @@ class DayContext:
                 rec["first"] = rec["first"] or t
                 rec["last"] = t
 
+    def scenario_status(self) -> dict[str, str]:
+        """{scenario id: ACTIVE | ARMED | OFF} as of the last update."""
+        out = {}
+        for s in (self.plan or {}).get("sc", []):
+            rec = self.state["sc"].get(s["id"], {})
+            out[s["id"]] = "ACTIVE" if rec.get("now") else "OFF" if rec.get("first") else "ARMED"
+        return out
+
+    def fits(self, strategy: str) -> str | None:
+        """FITS <id> when an ACTIVE scenario favours the strategy, AVOID <id> when one avoids it."""
+        status = self.scenario_status()
+        for s in (self.plan or {}).get("sc", []):
+            if status[s["id"]] == "ACTIVE" and strategy in s.get("avoid", []):
+                return f"AVOID {s['id']}"
+        for s in (self.plan or {}).get("sc", []):
+            if status[s["id"]] == "ACTIVE" and strategy in s.get("fav", []):
+                return f"FITS {s['id']}"
+        return None
+
     def round_context(self, open_ids: set[str]) -> dict:
         """Sections added to the head trader's packet."""
         out: dict[str, Any] = {}

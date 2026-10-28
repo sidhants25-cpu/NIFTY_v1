@@ -14,11 +14,13 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from desk.agents.schemas import AGENTS, ANALYST_KINDS, Kind
+from desk.agents.schemas import AGENTS, ANALYST_KINDS, Kind, OnFire
 
 NUM = re.compile(r"(?<![A-Za-z_])[-+]?\d[\d,]*(?:\.\d+)?")
 # Small integers are allowed as ordinary words ("two analysts", "top 3 walls").
 FREE_INTEGERS = set(range(0, 11))
+# Sections a watch cannot use: they are not in the per-minute snapshot Python checks.
+NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "TRADER_STATE", "DAY_PLAN", "VIEW")
 
 
 class AgentOutputError(ValueError):
@@ -64,9 +66,12 @@ def foreign_numbers(text: str, allowed: set[float]) -> list[str]:
 
 def _free_text_fields(obj: BaseModel) -> list[str]:
     d = obj.model_dump()
-    texts = [v for k, v in d.items() if k in ("rationale", "thesis", "invalidation", "working_view", "watch") and isinstance(v, str)]
-    texts += [n["say"] for n in d.get("post") or []]
+    texts = [v for k, v in d.items() if k in ("rationale", "thesis", "invalidation", "working_view", "watch",
+                                              "desk_so_far", "brief", "escalate") and isinstance(v, str)]
+    texts += [n["say"] for n in (d.get("post") or []) + (d.get("chase") or [])]
     texts += [h["text"] for h in d.get("hypotheses") or []]
+    texts += [w["note"] for w in d.get("watches") or [] if isinstance(w, dict)]
+    texts += [t["state"] for t in d.get("threads") or []]
     return texts
 
 
@@ -113,6 +118,18 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
                                 for h in obj.hypotheses]
     if getattr(obj, "post", None):
         update["post"] = [_check_note(n, keys, message_ids) for n in obj.post]
+    if getattr(obj, "chase", None):
+        if any(n.k != Kind.ASK for n in obj.chase):
+            raise AgentOutputError("the lead may only chase with ASK")
+        update["chase"] = [_check_note(n, keys, message_ids) for n in obj.chase]
+    for t in getattr(obj, "threads", None) or []:
+        if t.thread not in (message_ids or set()):
+            raise AgentOutputError(f"unknown thread {t.thread!r}")
+    values = flatten(packet)
+    if isinstance(getattr(obj, "watches", None), list) and obj.watches:
+        update["watches"] = [_check_watch(w, keys, values) for w in obj.watches]
+    if getattr(obj, "inval", None):
+        update["inval"] = [_check_inval(c, keys, values, packet_numbers(packet)) for c in obj.inval]
     for ref_field in ("support_strike_ref", "resistance_strike_ref", "strongest_objection_ref"):
         ref = dumped.get(ref_field)
         if ref and resolve(ref, keys) is None and ref not in (candidate_ids or set()):
@@ -142,3 +159,36 @@ def _check_note(n, keys: set[str], message_ids: set[str] | None):
     if n.re and n.re not in (message_ids or set()):
         raise AgentOutputError(f"unknown message id {n.re!r}")
     return n.model_copy(update={"refs": _resolve_all(n.refs, keys, "ref")})
+
+
+def _numeric_feature(fid: str, keys: set[str], values: dict[str, Any], what: str) -> str:
+    """The snapshot id of a numeric feature (the head trader's packet nests the market under MARKET)."""
+    full = resolve(fid, keys)
+    if full is None:
+        raise AgentOutputError(f"unknown {what} {fid!r}")
+    sid = full.removeprefix("MARKET.")
+    if sid.startswith(NOT_WATCHABLE):
+        raise AgentOutputError(f"{sid} cannot be watched (not in the per-minute snapshot)")
+    v = values.get(full)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        raise AgentOutputError(f"{sid} is not numeric")
+    return sid
+
+
+def _check_watch(w, keys: set[str], values: dict[str, Any]):
+    if w.on_fire == OnFire.ASK and w.ask not in AGENTS:
+        raise AgentOutputError(f"watch on_fire ASK needs a known agent in ask, got {w.ask!r}")
+    return w.model_copy(update={"feature": _numeric_feature(w.feature, keys, values, "watch feature"),
+                                "threshold_ref": _numeric_feature(w.threshold_ref, keys, values, "watch threshold")})
+
+
+def _check_inval(c, keys: set[str], values: dict[str, Any], allowed: set[float]):
+    feature = _numeric_feature(c.feature, keys, values, "invalidation feature")
+    try:
+        num = float(c.threshold.replace(",", ""))
+    except ValueError:
+        return c.model_copy(update={"feature": feature,
+                                    "threshold": _numeric_feature(c.threshold, keys, values, "invalidation threshold")})
+    if round(num, 6) not in allowed and round(abs(num), 6) not in allowed:
+        raise AgentOutputError(f"invalidation threshold {c.threshold} is not a number in the packet")
+    return c.model_copy(update={"feature": feature, "threshold": c.threshold.replace(",", "")})

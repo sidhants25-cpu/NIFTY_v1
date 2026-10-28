@@ -23,3 +23,17 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
    --view/--watch/--scenario are optional but carry your thinking to the next round; keep them terse.
    If it prints REJECTED, fix what it names and submit again before the deadline.
 5. Reply with a two-line summary: the decision, and the one-sentence thesis.
+
+Mesh desk (the request starts with TRIGGER, SINCE YOU LOOKED and DESK instead of ANALYSTS):
+- Read TRIGGER first: it says why you were asked (OPENING, FIRST, a scenario or regime change,
+  ESCALATE, POSITION <id>: an invalidation holds, HEARTBEAT, CHALLENGE). COVERAGE below 3 means
+  an ENTER will be refused.
+- Drill down only if you need to (read-only): `scripts.trader show agent <name>`,
+  `show thread <m id>`, `show feature <id>`, `show board --since HH:MM`, `show watches`.
+- OPENING (09:25): no trade. Answer NO_TRADE with --view (your day view), approve the proposed
+  watches (`scripts.trader approve all` or `approve w1 w3`, `drop w2`), and optionally give
+  mandates: `scripts.trader order <agent> --mandate "..."`.
+- On ENTER add `--inval "FEATURE < THRESHOLD; FEATURE > THRESHOLD"` (up to 3; threshold a feature
+  id such as OC.PUT_WALLS.PUT_WALL_1, or a number copied from the packet). Python watches them.
+- Orders between requests: `order <agent> --task "..."`, `--pause`, `--resume`, `--reset`;
+  `order devil --challenge <candidate_id>` to test another candidate (a new request follows).

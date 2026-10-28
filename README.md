@@ -16,7 +16,8 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | DeepSeek analysts (direct calls to the OpenCode Go gateway) + Claude head trader (your interactive Claude Code session via file handoff and /desk-round), with validators that reject invented numbers/ids | done, tested with fake models; not yet run against the live APIs |
 | Live paper desk (`scripts/run_desk.py`): feed + 15-min decision cycles 09:30-14:30 + exit checks every 10 s + kill switches | done, tested end-to-end with stand-in models; first live paper session pending |
 | Market-data layer for the agent mesh: 1-minute bars from ticks, per-minute snapshot log, history sections, data ages, tick-log replay | done, unit-tested and smoke-run with a fake feed; not yet run live |
-| Desk board for the agent mesh: messages, threads, notebooks in SQLite; each analyst's DESK section; short-form feature ids resolved | done, unit-tested and smoke-run with stand-in models; wakes and the head trader's desk view come next |
+| Desk board for the agent mesh: messages, threads, notebooks in SQLite; each analyst's DESK section; short-form feature ids resolved | done, unit-tested and smoke-run with stand-in models |
+| Mesh desk (opt-in, `mesh.enabled`): event-driven wakes, watches, desk lead, the head trader's desk view and orders, invalidation watches; re-price and 3-of-4 coverage on every entry, trend exits on the per-minute regime | done, unit-tested and smoke-run with stand-in models; not yet run live |
 
 ## Setup
 
@@ -77,6 +78,8 @@ desk/brief/                 morning brief: collect (Upstox + FII/DII), features 
 desk/agents/daycontext.py   day plan + head-trader notes carried across rounds (data/desk/trader_state/)
 desk/board.py               desk board in data/desk/desk.db: messages, threads, notebooks, the lead's summary, rejects
 desk/agents/mesh.py         each analyst's DESK section (notebook, changes since its last review, tape, inbox) and what is kept from its reply
+desk/agents/conductor.py    mesh desk: who wakes each minute and why, the desk lead, when and what the head trader is asked
+desk/watches.py             tripwires on live features, checked every minute (agents' watches and trades' invalidations)
 ```
 
 ## Morning brief and the trader's day context
@@ -143,6 +146,33 @@ its value in the snapshot the author saw, and shown to readers as `[value then, 
   message by id). Posts are validated like the view: known ids only, no invented numbers. A
   thread takes at most 3 questions an hour. A reply that fails twice is dropped and logged.
 - Short feature ids are resolved instead of rejected (`BR.PCT_ADVANCING` → `BR_SUMMARY.PCT_ADVANCING`).
+
+## Mesh desk (opt-in)
+
+With `mesh.enabled: true` in `config/settings.yaml` the 15-minute rounds are replaced by
+`desk/agents/conductor.py`. Every minute, after the snapshot:
+
+- Specialists (price, chain, vol+event merged, breadth) wake only for a reason: their 09:20
+  opening read, a 15-minute heartbeat until 10:15 and 30 after, a watch of theirs firing, a
+  question, challenge or task addressed to them, or a scenario or regime change in their domain.
+  Woken specialists run in parallel; then the desk lead (DeepSeek) rewrites the desk summary,
+  settles or marks threads unresolved, briefs the head trader and may escalate.
+- Watches (`desk/watches.py`): a specialist proposes up to 2 per reply (feature, op, another
+  feature as threshold; no numbers), at most 3 live each; they must hold 2 snapshots to fire.
+  Watches proposed before 09:25 go live once the head trader approves them.
+- The head trader is asked at 09:25 (day view, mandates, watch approvals; no trade), at 09:30,
+  on a scenario or trend/vol regime change, a lead escalation, a position's invalidation, and at
+  least every 30 minutes; at most every 5 minutes except for positions. Before each request,
+  reads older than 10 minutes are refreshed and the devil attacks the candidate most likely to be
+  taken (one that fits the ACTIVE scenario, or one the head trader challenged).
+- `scripts.trader pending` shows the desk view: trigger, data health, what changed since the last
+  request, one line per specialist (changed or not), coverage, the lead's brief, the devil,
+  watches, and candidates with the scenario they fit. `show`, `order`, `approve`/`drop` and
+  `decide --inval` are listed in `scripts/trader.py`.
+- Every ENTER (both modes) needs 3 of the 4 specialists with a non-abstained read under 30
+  minutes old, is re-priced from live quotes (refused if the net premium moved more than
+  `risk.reprice_tolerance_pct`), and on the mesh desk is refused if the scenario it fitted went OFF.
+  Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
 
 ## Constituent data and breadth
 
