@@ -59,7 +59,7 @@ def foreign_numbers(text: str, allowed: set[float]) -> list[str]:
 
 
 def _free_text_fields(obj: BaseModel) -> list[str]:
-    return [v for k, v in obj.model_dump().items() if k in ("rationale", "thesis", "invalidation") and isinstance(v, str)]
+    return [v for k, v in obj.model_dump().items() if k in ("rationale", "thesis", "invalidation", "working_view", "watch") and isinstance(v, str)]
 
 
 def validate(raw: str | dict, schema: type[BaseModel], packet: dict,

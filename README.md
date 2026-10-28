@@ -42,7 +42,7 @@ python -m scripts.backfill --days 30 --unit minutes --interval 5   # intraday ca
 python -m scripts.run_feed                                         # live ticks -> data/ticks/
 python -m scripts.run_desk                                         # paper-trading desk for today's session
 # then, in a Claude Code session opened in this folder:  /loop 1m /desk-round   (see CLAUDE.md)
-python -m scripts.morning_brief                                    # pre-market brief -> data/briefs/<date>.md (~08:45 IST)
+python -m scripts.morning_brief                                    # day plan -> data/briefs/<date>.plan.json (~08:45 IST)
 pytest -q
 ```
 
@@ -65,18 +65,36 @@ desk/agents/                analyst + head-trader prompts, schemas, validator, L
 desk/snapshot.py            builds the regime snapshot and the agents' market packet from fetched data
 desk/runner.py              Desk: decision_cycle() and manage_exits()
 config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT_RISK
-desk/brief/                 morning brief: collect (Upstox + FII/DII), features (packet), writer (Opus), render (Markdown)
+desk/brief/                 morning brief: collect (Upstox + FII/DII), features (packet), writer (Opus day plan)
+desk/agents/daycontext.py   day plan + head-trader notes carried across rounds (data/desk/trader_state/)
 ```
 
-## Morning brief
+## Morning brief and the trader's day context
 
-`python -m scripts.morning_brief` looks back over the last 4 sessions (`--days N`) and writes
-`data/briefs/<brief date>.md`, plus the data packet (`.json`) and Opus's structured reply (`.brief.json`).
+The brief is for the agents, not for people. `python -m scripts.morning_brief` (around 08:45 IST)
+looks back over the last 4 sessions (`--days N`) and writes:
 
-- **Upstox:** Nifty spot and India VIX (about a year of daily data for SMA, 52-week, RV and VIX percentile), and a 5-minute shape of the last session. Futures: front-month price against the total OI of every Nifty future, including the contract that expired inside the window, so build-up reads correctly across a rollover. Options: the nearest weekly chain (PCR, walls, max pain, local Black-76 ATM IV, straddle move, 25-delta skew), plus daily OI and ATM IV for ±10 strikes. Constituents: the 50 stocks in `NIFTY_FF.xlsx`, with free-float weighted breadth and point contributions.
-- **FII/DII:** the JSON API behind scanx.trade's FII/DII page, covering cash (FII/DII buy, sell and net, plus week, month and year to date) and all four F&O tabs. Those tabs are NSE participant-wise open interest (FII, DII, PRO and CLIENT long and short contracts). When scanx doesn't have a session yet, NSE's `fao_participant_oi` CSV fills it. That file is published in the evening, so a brief run before then is one session behind for F&O, and the brief says so.
-- **Opus** (`BRIEF_BACKEND=claude_code` by default, which is headless `claude -p` on the Claude subscription; `anthropic_api` is also available; `BRIEF_MODEL`, `BRIEF_EFFORT`) writes the commentary under the desk's rule. Any number it writes must appear in the packet, and levels are cited by feature id with values printed by Python. A rejected reply is retried twice. If Opus fails, the Markdown still contains the full data appendix.
-- `--no-llm` writes only the data. `--packet <file>.json` re-runs the writer on a saved packet.
+- `data/briefs/<date>.json`: the full Python packet, compact JSON, for drill-down.
+- `data/briefs/<date>.plan.json`: the **day plan**, about 500 to 800 tokens. It holds lean, conviction, a terse thesis, levels as `[kind, value, note]`, 2 to 4 scenarios, risks and caveats. Each scenario has conditions on live round features (`[feature, op, value]`) and the strategy codes it favours or avoids. Opus cites levels and thresholds by packet feature id, and Python fills in the values. Any number in its text must appear in the packet. A rejected reply is retried twice.
+
+Data in the packet:
+
+- **Upstox:** Nifty spot and India VIX (about a year of daily data for SMA, 52-week, RV and VIX percentile), and a 5-minute shape of the last session.
+- **Futures:** the front-month price against the total OI of every Nifty future, including the contract that expired in the window, so build-up reads correctly across a rollover.
+- **Options:** the nearest weekly chain (PCR, walls, max pain, local Black-76 ATM IV, straddle move, 25-delta skew), plus daily OI and ATM IV for ±10 strikes.
+- **Constituents:** free-float weighted breadth and point contributions.
+- **FII/DII:** from scanx.trade's API, covering cash and NSE participant-wise F&O OI (FII, DII, PRO and CLIENT long and short). NSE's CSV fills in a session scanx doesn't have yet.
+- **`DESK_YESTERDAY`:** the trader's last view, the scenarios that fired, and the trades from the previous session.
+
+Opus is reached through `BRIEF_BACKEND` (`claude_code` by default, or `anthropic_api`), with `BRIEF_MODEL` and `BRIEF_EFFORT`. `--no-llm` writes the packet only. `--packet <file>` re-runs Opus on a saved packet.
+
+**During the session** `desk.agents.daycontext.DayContext` carries the context, so it doesn't depend on the model's memory, survives `/loop` compaction and stateless `claude -p`, and is restored after a restart from `data/desk/trader_state/<date>.json`:
+
+- The trader packet gets `DAY_PLAN`. Python evaluates each scenario every round, and its `st` field is ACTIVE when all conditions hold now, ARMED when they haven't held yet, or OFF when they held earlier today (with `since`).
+- The trader packet also gets `TRADER_STATE`. It holds the trader's current `view`, its last 4 round notes, and the entry thesis and invalidation of each open position.
+- The price and chain analysts get only the plan's levels (`PLAN_LEVELS`), not its lean, so their reads stay independent.
+- The head trader's decision can carry `working_view`, `watch` and `scenario_id` (via `scripts.trader decide --view/--watch/--scenario`). These are number-checked like the thesis.
+- At the close, Python adds an end-of-day summary that the next morning's brief reads.
 
 ## Constituent data and breadth
 

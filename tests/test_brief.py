@@ -8,8 +8,7 @@ from desk.agents.validator import AgentOutputError
 from desk.brief import flows
 from desk.brief.collect import BriefInputs
 from desk.brief.features import all_months, brief_date, build_packet
-from desk.brief.render import render
-from desk.brief.writer import validate_brief, write_brief
+from desk.brief.writer import resolve, validate_plan, write_plan
 from desk.regime import load_regime_config
 
 NSE_CSV = """"Participant wise Open Interest (no. of contracts) in Equity Derivatives as on Oct 27, 2026",,,,,,,,,,,,,,
@@ -137,53 +136,58 @@ def test_build_packet_survives_missing_option_data(inputs):
     assert p["FLOWS_FNO"]["INDEX_FUTURES"]["FII"]["2026-10-27"]["NET"] == -221057
 
 
-def _brief(**over):
-    b = {"headline": "Range-bound into expiry week", "lean": "NEUTRAL", "conviction": "LOW",
-         "summary": "FII cash buying of 871.83 crore met a short build-up in futures.",
-         "price_and_volatility": "x", "futures_and_options": "x", "institutional_flows": "x",
-         "breadth_and_leaders": "x",
-         "levels": [{"ref": "SPOT.LAST.LOW", "kind": "SUPPORT", "why": "last session low"},
-                    {"ref": "SPOT.LAST.HIGH", "kind": "RESISTANCE", "why": "last session high"}],
-         "scenarios": [{"name": "Gap up", "trigger": "x", "implication": "x"},
-                       {"name": "Gap down", "trigger": "x", "implication": "x"}],
-         "risks": "x", "data_caveats": "None"}
+def _plan(**over):
+    b = {"lean": "MIXED", "conviction": "LOW", "thesis": "Pinned; FII cash buying 871.83 vs futures short build-up.",
+         "levels": [{"ref": "SPOT.LAST.LOW", "kind": "S", "note": "prior low, bought"},
+                    {"ref": "SPOT.LAST.HIGH", "kind": "R", "note": "prior high"}],
+         "scenarios": [{"id": "DOWN", "when": [{"feature": "PX.SPOT", "op": "<", "ref": "SPOT.LAST.LOW"}],
+                        "favour": ["S3"], "avoid": ["S1", "S4"], "note": "break of prior low"},
+                       {"id": "RANGE", "when": [{"feature": "PX.SPOT", "op": ">", "ref": "SPOT.LAST.LOW"},
+                                                {"feature": "PX.SPOT", "op": "<", "ref": "SPOT.LAST.HIGH"}],
+                        "favour": ["S1"], "avoid": ["S5"], "note": "inside prior range"}],
+         "risks": ["gap risk"], "caveats": ["F&O OI one session old"]}
     b.update(over)
     return b
 
 
 PACKET = {"SPOT": {"LAST": {"LOW": 22497.7, "HIGH": 22778.05, "DATE": "2026-10-28"}},
-          "FLOWS_CASH": {"DAYS": {"2026-10-28": {"FII_NET": 871.83}}}}
+          "FLOWS_CASH": {"DAYS": {"2026-10-28": {"FII_NET": 871.83}}},
+          "CALENDAR": {"BRIEF_FOR": "2026-10-29"}, "META": {"LAST_SESSION": "2026-10-28"}}
 
 
-def test_validate_brief_accepts_packet_numbers():
-    assert validate_brief(_brief(), PACKET).levels[0].ref == "SPOT.LAST.LOW"
+def test_validate_plan_accepts_refs_and_packet_numbers():
+    assert validate_plan(_plan(), PACKET).levels[0].ref == "SPOT.LAST.LOW"
 
 
-def test_validate_brief_rejects_invented_numbers_and_bad_refs():
+def test_validate_plan_rejects_invented_numbers_bad_refs_and_features():
     with pytest.raises(AgentOutputError, match="numbers not present"):
-        validate_brief(_brief(risks="A move to 23,500 is possible."), PACKET)
-    with pytest.raises(AgentOutputError, match="level ref"):
-        validate_brief(_brief(levels=[{"ref": "SPOT.LAST.DATE", "kind": "PIVOT", "why": "x"}] * 2), PACKET)
+        validate_plan(_plan(thesis="Target 23,500."), PACKET)
+    with pytest.raises(AgentOutputError, match="not numeric"):
+        validate_plan(_plan(levels=[{"ref": "SPOT.LAST.DATE", "kind": "P", "note": "x"}] * 2), PACKET)
+    bad = _plan()
+    bad["scenarios"][0]["when"][0]["feature"] = "PX.MADE_UP"
+    with pytest.raises(AgentOutputError, match="unknown live features"):
+        validate_plan(bad, PACKET)
 
 
-def test_write_brief_retries_with_the_rejection_reason():
+def test_resolve_fills_values_with_short_keys():
+    plan = resolve(validate_plan(_plan(), PACKET), PACKET)
+    assert plan["lv"][0] == ["S", 22497.7, "prior low, bought"]
+    assert plan["sc"][0]["if"] == [["PX.SPOT", "<", 22497.7]]
+    assert plan["for"] == "2026-10-29" and plan["lean"] == "MIXED"
+
+
+def test_write_plan_retries_with_the_rejection_reason():
     import json
 
-    replies = [json.dumps(_brief(summary="Nifty may reach 24,000.")), json.dumps(_brief())]
+    replies = [json.dumps(_plan(thesis="Nifty may reach 24,000.")), json.dumps(_plan())]
     prompts = []
 
     def fake(system, user, schema):
         prompts.append(user)
         return replies.pop(0)
 
-    brief = write_brief(PACKET, fake)
-    assert brief.headline and "24,000" in prompts[1] and "rejected" in prompts[1]
+    assert write_plan(PACKET, fake).lean.value == "MIXED"
+    assert "24,000" in prompts[1] and "rejected" in prompts[1]
 
 
-def test_render_prints_level_values_from_the_packet(inputs):
-    p = build_packet(inputs, load_regime_config(), days=4)
-    b = validate_brief(_brief(summary="x"), p)
-    md = render(p, b)
-    assert "Nifty morning brief for Thursday 2026-10-29" in md
-    assert f"{p['SPOT']['LAST']['LOW']:,}" in md or f"{p['SPOT']['LAST']['LOW']:,.2f}" in md
-    assert "could not be produced" in render(p, None, "timeout")

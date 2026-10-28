@@ -21,8 +21,8 @@ log = logging.getLogger(__name__)
 
 # Which packet sections each analyst sees.
 SECTIONS = {
-    "price": ["PX", "BR_SUMMARY", "REGIME"],
-    "chain": ["OC", "SPOT", "REGIME"],
+    "price": ["PX", "BR_SUMMARY", "REGIME", "PLAN_LEVELS"],
+    "chain": ["OC", "SPOT", "REGIME", "PLAN_LEVELS"],
     "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME"],
     "breadth": ["BR", "SPOT", "REGIME"],
     "event": ["EV", "VOL", "REGIME"],
@@ -76,8 +76,9 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
 
 def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: Transport,
               now: datetime, open_position_ids: set[str] = frozenset(),
-              journal_dir: str | Path | None = None) -> CycleResult:
-    """market: sectioned feature dict built by Python. candidates: tradeable rows (table_row())."""
+              journal_dir: str | Path | None = None, context: dict | None = None) -> CycleResult:
+    """market: sectioned feature dict built by Python. candidates: tradeable rows (table_row()).
+    context: extra trader-packet sections (DAY_PLAN, TRADER_STATE from desk.agents.daycontext)."""
     market = round_floats(market)
     candidates = round_floats(candidates)
     cand_ids = {c["candidate_id"] for c in candidates}
@@ -99,7 +100,8 @@ def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: 
         views = dict(pool.map(run, roles))
 
     trader_packet = {"REGIME": market.get("REGIME"), "ANALYSTS": views, "CANDIDATES": candidates,
-                     "OPEN_POSITIONS": sorted(open_position_ids), "TIME": now.strftime("%H:%M")}
+                     "OPEN_POSITIONS": sorted(open_position_ids), "TIME": now.strftime("%H:%M"),
+                     **(context or {})}
     overridden = None
     try:
         decision = _ask(trader, HEAD_TRADER, trader_packet, TraderDecision, cand_ids | set(open_position_ids))

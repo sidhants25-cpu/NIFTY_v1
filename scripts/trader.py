@@ -51,6 +51,11 @@ def cmd_pending(_args) -> int:
     print("ANALYSTS")
     print("\n".join(_views(p.get("ANALYSTS", {}))))
     print(f"OPEN POSITIONS  {p.get('OPEN_POSITIONS') or 'none'}")
+    if p.get("DAY_PLAN"):
+        print(f"DAY_PLAN  {json.dumps(p['DAY_PLAN'], separators=(',', ':'))}")
+    else:
+        print("DAY_PLAN  none (no morning brief today)")
+    print(f"TRADER_STATE  {json.dumps(p.get('TRADER_STATE'), separators=(',', ':'))}")
     print("CANDIDATES (eligible; Python-computed)")
     for c in p.get("CANDIDATES", []):
         print("  " + "  ".join(f"{k}={c.get(k)}" for k in CAND_COLS))
@@ -72,7 +77,9 @@ def cmd_decide(args) -> int:
     packet = req["packet"]
     ids = {c["candidate_id"] for c in packet.get("CANDIDATES", [])} | set(packet.get("OPEN_POSITIONS", []))
     decision = {"action": args.action, "candidate_id": args.candidate, "size_choice": args.size,
-                "thesis": args.thesis, "invalidation": args.invalidation}
+                "thesis": args.thesis, "invalidation": args.invalidation,
+                "working_view": args.view, "watch": args.watch, "scenario_id": args.scenario}
+    decision = {k: v for k, v in decision.items() if v is not None or k == "candidate_id"}
     try:
         validate(decision, TraderDecision, packet, ids)
     except AgentOutputError as exc:
@@ -101,6 +108,9 @@ def main(argv=None) -> int:
     d.add_argument("--size", default="NONE", choices=["FULL", "HALF", "NONE"])
     d.add_argument("--thesis", required=True)
     d.add_argument("--invalidation", required=True)
+    d.add_argument("--view", default=None, help="working view carried to later rounds")
+    d.add_argument("--watch", default=None, help="what to check next round")
+    d.add_argument("--scenario", default=None, help="DAY_PLAN scenario id acted under")
     d.set_defaults(fn=cmd_decide)
     args = ap.parse_args(argv)
     return args.fn(args)

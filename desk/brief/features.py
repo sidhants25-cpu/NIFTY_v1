@@ -390,6 +390,8 @@ def build_packet(x: BriefInputs, regime_cfg: dict, days: int = 4) -> dict[str, A
         if fno_asof and fno_asof < _iso(sessions[-1]):
             gaps.append(f"Participant-wise F&O OI is published in the evening; latest available is {fno_asof}, "
                         f"one session behind {_iso(sessions[-1])}.")
+    # What the desk did and thought last session; filled by the caller from the trader state.
+    packet["DESK_YESTERDAY"] = None
     packet["DATA_GAPS"] = gaps
     return clean(packet)
 
