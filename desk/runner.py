@@ -166,11 +166,12 @@ class Desk:
             "realized_today": round(self.state.realized_today, 2),
             "unrealized": round(self.state.unrealized, 2),
             "daily_stop": self.gate.daily_limit,
+            "profit_target": self.gate.profit_target,
             "halted": self.state.halted_reason,
             "consecutive_losses": self.state.consecutive_losses,
             "last_trend": self.last_trend.value if self.last_trend else None,
             "open": [{"candidate_id": p.cand.candidate_id, "lots": p.lots, "opened": p.opened_at.isoformat(),
-                      "net_mtm": round(p.mtm(self.quote), 2), "worst_case": next(
+                      "net_mtm": round(self._mark(p), 2), "quoted": p.quoted(self.quote), "worst_case": next(
                           (o.max_loss for o in self.state.open if o.candidate_id == p.cand.candidate_id), None)}
                      for p in self.broker.open],
             "charges_today": round(sum(p.entry_costs + p.exit_costs for p in self.broker.closed)
@@ -187,13 +188,26 @@ class Desk:
         with self.lock:
             return self._manage_exits(now, spot)
 
+    def _mark(self, pos: Position) -> float:
+        """Net MTM from live quotes; the last good value while any leg lacks a two-sided quote
+        (e.g. right after a restart, before the feed has ticked), so a missing quote never
+        reads as a total loss."""
+        if pos.quoted(self.quote):
+            pos.last_mtm = pos.mtm(self.quote)
+        return pos.last_mtm
+
     def _manage_exits(self, now: datetime, spot: float | None) -> list[Position]:
         closed = []
-        self.state.unrealized = sum(p.mtm(self.quote) for p in self.broker.open)
+        self.state.unrealized = sum(self._mark(p) for p in self.broker.open)
         was_halted = self.state.halted_reason
         halted = self.gate.update_kill_switch(self.state)
         flat = self.gate.must_be_flat(now) or bool(halted)
         for pos in list(self.broker.open):
+            if not pos.quoted(self.quote):
+                if not flat:  # stops and targets wait for real quotes
+                    log.warning("%s: a leg has no two-sided quote; exit checks skipped", pos.cand.candidate_id)
+                    continue
+                log.warning("%s: closing on forced flat without a full quote", pos.cand.candidate_id)
             short_delta = self._short_delta(pos, now, spot) if pos.cand.strategy == "S1" else None
             reason = exit_signal(pos, self.quote, now, force_flat=flat, short_strike_delta=short_delta,
                                  trend_invalidated=self._trend_invalidated(pos), spot=spot)

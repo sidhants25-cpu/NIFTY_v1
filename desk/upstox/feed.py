@@ -45,14 +45,16 @@ class Subscriptions:
                 raise ValueError(f"{n} keys in mode {mode!r} exceeds Upstox's limit of {cap}")
 
 
-def build_subscriptions(universe: Universe, spot: float, cfg: dict) -> Subscriptions:
+def build_subscriptions(universe: Universe, spot: float, cfg: dict,
+                        pinned: set[str] = frozenset()) -> Subscriptions:
+    """pinned: option keys that stay subscribed wherever spot is (legs of open positions)."""
     fcfg, ucfg = cfg["feed"], cfg["universe"]
     subs = Subscriptions()
     subs.set(fcfg["index_mode"], {universe.index_key, universe.vix_key})
     subs.by_mode[fcfg["futures_mode"]] |= set(universe.futures["instrument_key"])
     subs.by_mode[fcfg["equity_mode"]] |= set(universe.constituents["instrument_key"])
     near = universe.strikes_near(spot, ucfg["strikes_each_side"])
-    subs.by_mode[fcfg["option_mode"]] |= set(near["instrument_key"])
+    subs.by_mode[fcfg["option_mode"]] |= set(near["instrument_key"]) | set(pinned)
     subs.check_limits()
     return subs
 
@@ -72,8 +74,10 @@ class MarketFeed:
         universe: Universe,
         cfg: dict,
         on_tick: TickHandler,
+        pinned: Callable[[], set[str]] = set,
     ) -> None:
         self.client = client
+        self.pinned = pinned
         self.universe = universe
         self.cfg = cfg
         self.on_tick = on_tick
@@ -83,7 +87,7 @@ class MarketFeed:
         self.connected = asyncio.Event()
 
     async def run(self, initial_spot: float) -> None:
-        self.subs = build_subscriptions(self.universe, initial_spot, self.cfg)
+        self.subs = build_subscriptions(self.universe, initial_spot, self.cfg, self.pinned())
         self._centre = self.universe.atm_strike(initial_spot)
         backoff = 1
         while True:
@@ -131,7 +135,7 @@ class MarketFeed:
         if self._centre is not None and abs(atm - self._centre) < threshold:
             return
         old_mode = self.cfg["feed"]["option_mode"]
-        new = build_subscriptions(self.universe, spot, self.cfg)
+        new = build_subscriptions(self.universe, spot, self.cfg, self.pinned())
         added = new.all_keys() - self.subs.all_keys()
         removed = self.subs.all_keys() - new.all_keys()
         self.subs, self._centre = new, atm

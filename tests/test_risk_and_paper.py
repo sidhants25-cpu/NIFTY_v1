@@ -131,3 +131,17 @@ def test_paper_pnl_is_net_of_every_charge(costs):
     closed = broker.exit(pos, NOON, "test")
     assert closed.pnl == pytest.approx(closed.gross_pnl - closed.entry_costs - closed.exit_costs)
     assert closed.charges["stt"] > 0 and closed.charges["gst"] > 0 and closed.charges["brokerage"] == 20 * 8
+
+
+def test_daily_profit_target_stops_new_entries(gate, costs):
+    c, _ = condor(costs)
+    assert gate.profit_target == 10000
+    assert check(gate, c, RiskState(realized_today=9999)).ok
+    d = check(gate, c, RiskState(realized_today=10000))
+    assert not d.ok and any("profit target" in r for r in d.reasons)
+
+
+def test_profit_target_can_be_disabled(costs):
+    risk = {**load_settings()["risk"], "daily_profit_target_pct": None}
+    c, _ = condor(costs)
+    assert check(RiskGate(risk), c, RiskState(realized_today=50000)).ok

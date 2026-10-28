@@ -43,6 +43,7 @@ class Position:
     exit_reason: str | None = None
     gross_pnl: float = 0.0
     pnl: float = 0.0                           # net of every charge
+    last_mtm: float = 0.0                      # latest net MTM from a full set of two-sided quotes
 
     @property
     def qty(self) -> int:
@@ -59,6 +60,10 @@ class Position:
             bid, ask = quote(l.instrument_key)
             out[l.instrument_key] = bid if l.action == "BUY" else ask
         return out
+
+    def quoted(self, quote: Quote) -> bool:
+        """True if every leg has a two-sided quote. A leg with no tick yet reads (0, 0)."""
+        return all(b > 0 and a > 0 for b, a in (quote(l.instrument_key) for l in self.cand.legs))
 
     def mtm(self, quote: Quote) -> float:
         """Net rupee P&L if closed now: executable prices, minus entry charges and the

@@ -29,6 +29,7 @@ risk:                          # set by Sidhant 2026-10-28: Rs 2L capital, 10% d
   capital: 200000
   intraday_only: true
   max_daily_loss_pct: 10.0
+  daily_profit_target_pct: 5.0     # Rs 10,000; once realised P&L reaches it, no new entries today
   max_loss_per_trade_pct: 5.0      # Rs 10,000; two full losses = daily stop
   max_weekly_loss_pct: 20.0
   max_open_structures: 2
