@@ -8,14 +8,22 @@ import pandas as pd
 import numpy as np
 
 
+def _chg_pct(stocks: pd.DataFrame) -> pd.Series:
+    return (stocks["ltp"] / stocks["prev_close"] - 1) * 100
+
+
+def _contribution_pts(stocks: pd.DataFrame, chg_pct: pd.Series, index_prev_close: float) -> pd.Series:
+    """Estimated index points per stock. Previous-close weights match changes measured from previous close."""
+    return stocks.get("previous_weight", stocks["weight"]) / 100 * chg_pct / 100 * index_prev_close
+
+
 def breadth(stocks: pd.DataFrame, index_prev_close: float) -> dict[str, float]:
     weights = pd.to_numeric(stocks['weight'], errors='coerce')
     if stocks.empty or not np.isfinite(weights).all() or (weights < 0).any() or weights.sum() <= 0:
         raise ValueError('Breadth requires valid non-negative constituent weights with a positive total')
     weights = weights / weights.sum()
-    chg_pct = (stocks["ltp"] / stocks["prev_close"] - 1) * 100
-    # Previous-close weights match changes measured from previous close.
-    contrib = stocks.get("previous_weight", stocks["weight"]) / 100 * chg_pct / 100 * index_prev_close
+    chg_pct = _chg_pct(stocks)
+    contrib = _contribution_pts(stocks, chg_pct, index_prev_close)
     adv = int((chg_pct > 0).sum())
     dec = int((chg_pct < 0).sum())
     return {
@@ -28,10 +36,10 @@ def breadth(stocks: pd.DataFrame, index_prev_close: float) -> dict[str, float]:
 
 
 def contributions(stocks: pd.DataFrame, index_prev_close: float) -> pd.DataFrame:
-    chg_pct = (stocks["ltp"] / stocks["prev_close"] - 1) * 100
+    chg_pct = _chg_pct(stocks)
     out = stocks[["symbol"]].copy()
     out["chg_pct"] = chg_pct
-    out["contribution_pts"] = stocks.get("previous_weight", stocks["weight"]) / 100 * chg_pct / 100 * index_prev_close
+    out["contribution_pts"] = _contribution_pts(stocks, chg_pct, index_prev_close)
     return out.sort_values("contribution_pts", key=abs, ascending=False).reset_index(drop=True)
 
 

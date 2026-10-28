@@ -19,6 +19,7 @@ from typing import Callable
 import pandas as pd
 
 from desk.bars import BarBuilder, resample
+from desk.clock import naive_ist
 from desk.store import MarketState
 
 # Seconds after which an input counts as stale (overridable in settings feed.stale_after_s).
@@ -117,12 +118,6 @@ class QuoteBook:
         return n
 
 
-def naive_ist(ts: pd.Series) -> pd.Series:
-    """Timestamps as naive IST (REST candles carry +05:30; the feed's bars are naive IST)."""
-    ts = pd.to_datetime(ts)
-    return ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None) if ts.dt.tz is not None else ts
-
-
 def intraday_5m(previous_5m: pd.DataFrame, bars: BarBuilder, key: str, now: datetime) -> pd.DataFrame:
     """Previous sessions' 5-minute candles + today's, resampled from the 1-minute bars."""
     today = resample(bars.frame(key, day=now.date()), 5)
@@ -174,7 +169,27 @@ def seed_today(client, bars: BarBuilder, keys: list[str]) -> dict[str, int]:
     return out
 
 
+def add_today(client, key: str, unit: str, interval: int, hist: pd.DataFrame) -> pd.DataFrame:
+    """`hist` plus today's candles so far (the historical endpoint stops at yesterday; before
+    the open there is no intraday bar, which is not an error)."""
+    try:
+        today = client.intraday_candles(key, unit, interval)
+    except Exception:
+        return hist
+    if today.empty:
+        return hist
+    return pd.concat([hist, today]).drop_duplicates("ts", keep="last").sort_values("ts").reset_index(drop=True)
+
+
+def candles(client, key: str, unit: str, interval: int, now: datetime, lookback_days: int,
+            include_today: bool = True) -> pd.DataFrame:
+    """Candles from `lookback_days` ago up to yesterday, plus today's so far unless
+    include_today is False (blocking; the desk calls it from a worker thread)."""
+    hist = client.historical_candles(key, unit, interval, (now - timedelta(days=1)).date(),
+                                     (now - timedelta(days=lookback_days)).date())
+    return add_today(client, key, unit, interval, hist) if include_today else hist
+
+
 def previous_5m(client, key: str, now: datetime, days: int = 7) -> pd.DataFrame:
     """Completed sessions' 5-minute candles (blocking; once at start)."""
-    return client.historical_candles(key, "minutes", 5, (now - timedelta(days=1)).date(),
-                                     (now - timedelta(days=days)).date())
+    return candles(client, key, "minutes", 5, now, days, include_today=False)

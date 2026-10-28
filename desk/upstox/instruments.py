@@ -4,20 +4,21 @@ from __future__ import annotations
 import gzip
 import json
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
 
-IST = ZoneInfo("Asia/Kolkata")
+from desk.clock import IST, now_ist
+from desk.features.options import nearest, strike_step
+
 NSE_MASTER_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 
 
 def download_master(cache_dir: str | Path, today: date | None = None) -> pd.DataFrame:
     """Fetch NSE.json.gz once per day and cache it under cache_dir."""
-    today = today or datetime.now(IST).date()
+    today = today or now_ist().date()
     cache = Path(cache_dir) / f"instruments_NSE_{today:%Y%m%d}.json.gz"
     if not cache.exists():
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -52,12 +53,10 @@ class Universe:
 
     @property
     def strike_step(self) -> float:
-        strikes = sorted(self.options["strike_price"].unique())
-        return float(pd.Series(strikes).diff().dropna().mode().iloc[0])
+        return strike_step(self.options["strike_price"])
 
     def atm_strike(self, spot: float) -> float:
-        strikes = self.options["strike_price"].unique()
-        return float(min(strikes, key=lambda k: abs(k - spot)))
+        return nearest(self.options["strike_price"].unique(), spot)
 
     def strikes_near(self, spot: float, each_side: int) -> pd.DataFrame:
         """Options within +/- each_side strikes of ATM, all selected expiries."""
@@ -69,7 +68,7 @@ class Universe:
 
 
 def resolve_universe(master: pd.DataFrame, cfg: dict, today: date | None = None) -> Universe:
-    today = today or datetime.now(IST).date()
+    today = today or now_ist().date()
     ucfg = cfg["universe"]
     sym = ucfg["underlying_symbol"]
 

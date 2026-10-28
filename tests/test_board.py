@@ -183,3 +183,15 @@ def test_two_processes_posting_never_reuse_an_id(tmp_path):
     for t in threads:
         t.join()
     assert not errors and len(ids) == 80 and len(set(ids)) == 80
+
+
+def test_board_and_watches_share_one_connection(tmp_path):
+    from desk.db import DeskDB
+
+    db = DeskDB(tmp_path / "desk.db")
+    b, w = Board(db, NOW.date()), Watches(db, NOW.date())
+    b.post("price", "OBS", "Spot above VWAP.", at("10:00"))
+    w.add("price", "PX.SPOT", "<", {"PX.SPOT": 25500.0, "PX.VWAP": 25480.0}, at("10:00"), thr_ref="PX.VWAP")
+    b.close(), w.close()                      # neither closes the shared connection
+    assert b.messages()[0]["say"] == "Spot above VWAP." and w.all()[0].feature == "PX.SPOT"
+    db.close()

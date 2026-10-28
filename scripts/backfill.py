@@ -5,14 +5,15 @@ Usage:  UPSTOX_ACCESS_TOKEN=... python -m scripts.backfill --days 365 --unit min
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
-import pandas as pd
 
 from desk.config import access_token, load_settings
+from desk.marketdata import add_today
 from desk.upstox.client import UpstoxClient
-from desk.upstox.instruments import IST, download_master, resolve_universe
+from desk.clock import now_ist
+from desk.upstox.instruments import download_master, resolve_universe
 
 
 def main() -> None:
@@ -25,7 +26,7 @@ def main() -> None:
     cfg = load_settings()
     client = UpstoxClient(access_token())
     universe = resolve_universe(download_master(cfg["storage"]["dir"]), cfg)
-    end = datetime.now(IST).date()
+    end = now_ist().date()
     start = end - timedelta(days=args.days)
 
     targets = {"NIFTY_SPOT": universe.index_key, "INDIA_VIX": universe.vix_key}
@@ -37,9 +38,7 @@ def main() -> None:
     for name, key in targets.items():
         df = client.historical_range(key, args.unit, args.interval, start, end)
         if args.unit in ("minutes", "hours"):
-            # The historical endpoint stops at yesterday; today's bars come from the intraday one.
-            today = client.intraday_candles(key, args.unit, args.interval)
-            df = pd.concat([df, today]).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+            df = add_today(client, key, args.unit, args.interval, df)
         safe = name.replace(" ", "_").replace("&", "and")
         df.to_parquet(out / f"{safe}.parquet", index=False)
         print(f"{name:<28} {len(df):>7} candles")

@@ -1,0 +1,28 @@
+"""Who is on the desk and what each seat reads, in one place. Prompts are in
+desk.agents.prompts and reply schemas in desk.agents.schemas, both keyed by these roles."""
+from __future__ import annotations
+
+# The four specialists the conductor wakes; an ENTER needs fresh reads from three of them.
+SPECIALISTS = ("price", "chain", "vol", "breadth")
+# Everyone who can be addressed on the board.
+AGENTS = (*SPECIALISTS, "devil", "lead", "opus")
+
+# Which packet sections each analyst sees. HIST_* (the day's series, desk.history) and DATA
+# (input ages, desk.marketdata) come from the live desk; missing sections are left out.
+SECTIONS = {
+    "price": ["PX", "BR_SUMMARY", "REGIME", "PLAN_LEVELS", "HIST_PX", "DATA"],
+    "chain": ["OC", "SPOT", "REGIME", "PLAN_LEVELS", "HIST_OC", "DATA"],
+    "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME", "HIST_VOL", "DATA"],
+    "breadth": ["BR", "SPOT", "REGIME", "HIST_BR", "DATA"],
+    "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE", "DATA"],
+}
+
+# The view field that is each specialist's stance in its notebook and on the tape.
+STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend"}
+
+# Which specialist owns a feature, by its packet section (for a position's invalidation watch).
+DOMAIN = {"PX": "price", "BR_SUMMARY": "price", "REGIME": "price", "OC": "chain", "OC_EXPECTED": "chain",
+          "SPOT": "chain", "VOL": "vol", "EV": "vol", "BR": "breadth", "DATA": "price"}
+
+# Regime labels and the specialists woken when one changes.
+LABELS = {"REGIME.TREND": ("price", "chain"), "REGIME.POSITIONING": ("price", "chain"), "REGIME.VOL": ("vol",)}

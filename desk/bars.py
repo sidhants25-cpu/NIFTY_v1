@@ -14,11 +14,11 @@ from __future__ import annotations
 import threading
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-IST = ZoneInfo("Asia/Kolkata")
+from desk.clock import IST, naive_ist
+
 COLUMNS = ["ts", "open", "high", "low", "close", "volume", "oi", "mid"]
 
 
@@ -79,7 +79,7 @@ class BarBuilder:
             bars = self._bars.setdefault(key, {})
             for r in candles.itertuples(index=False):
                 ts = pd.Timestamp(r.ts)
-                minute = (ts.tz_convert(IST).tz_localize(None) if ts.tzinfo else ts).to_pydatetime()
+                minute = naive_ist(ts).to_pydatetime()
                 minute = minute.replace(second=0, microsecond=0)
                 if minute in bars and not bars[minute].get("seeded"):
                     continue
@@ -151,10 +151,11 @@ class BarBuilder:
 def resample(df: pd.DataFrame, minutes: int) -> pd.DataFrame:
     """Bars of `minutes` length from 1-minute bars, labelled by their start (as Upstox does).
     The last bar may still be forming."""
-    cols = ["ts", "open", "high", "low", "close", "volume", "oi"]
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum", "oi": "last"}
+    agg = {c: f for c, f in agg.items() if c in df.columns}       # e.g. index candles carry no oi
+    cols = ["ts", *agg]
     if df.empty:
         return pd.DataFrame(columns=cols)
     d = df.set_index(pd.to_datetime(df["ts"]))
-    agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum", "oi": "last"}
     out = d.resample(f"{minutes}min", label="left", closed="left").agg(agg).dropna(subset=["close"])
-    return out.reset_index()[cols]
+    return out.reset_index(names="ts")[cols]

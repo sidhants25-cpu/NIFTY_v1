@@ -14,20 +14,12 @@ from typing import Any
 from pydantic import BaseModel
 
 from desk.agents.llm import Transport
+from desk.agents.roles import SECTIONS
 from desk.agents.schemas import Action, Size, TraderDecision
 from desk.agents.validator import AgentOutputError, validate
 
 log = logging.getLogger(__name__)
 
-# Which packet sections each analyst sees. HIST_* (the day's series, desk.history) and DATA
-# (input ages, desk.marketdata) come from the live desk; missing sections are left out.
-SECTIONS = {
-    "price": ["PX", "BR_SUMMARY", "REGIME", "PLAN_LEVELS", "HIST_PX", "DATA"],
-    "chain": ["OC", "SPOT", "REGIME", "PLAN_LEVELS", "HIST_OC", "DATA"],
-    "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME", "HIST_VOL", "DATA"],
-    "breadth": ["BR", "SPOT", "REGIME", "HIST_BR", "DATA"],
-    "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE", "DATA"],
-}
 
 
 def round_floats(x: Any, nd: int = 2) -> Any:

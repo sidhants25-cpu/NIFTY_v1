@@ -15,11 +15,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 from pathlib import Path
 
 import pandas as pd
-import yaml
 
 from desk.agents.daycontext import DayContext, load_plan
 from desk.agents.handoff import write_status
@@ -27,11 +26,13 @@ from desk.agents.llm import analyst_transport_from_env, trader_transport_from_en
 from desk.agents.conductor import Conductor, MeshConfig, Trigger
 from desk.agents.mesh import Mesh
 from desk.bars import BarBuilder
-from desk.config import ROOT, access_token, load_free_float_shares, load_settings
+from desk.config import access_token, load_events, load_free_float_shares, load_groups, load_settings
 from desk.board import Board
+from desk.db import DeskDB
+from desk.features.baseline import daily_baseline
 from desk.history import SnapshotLog, history_sections
-from desk.marketdata import (ChainCache, QuoteBook, data_health, intraday_5m, overlay_live, previous_5m,
-                             seed_today, stale_limits)
+from desk.marketdata import (ChainCache, QuoteBook, candles, data_health, intraday_5m, overlay_live,
+                             previous_5m, seed_today, stale_limits)
 from desk.regime import load_regime_config
 from desk.runner import Desk
 from desk.snapshot import Inputs
@@ -39,7 +40,8 @@ from desk.store import MarketState, TickLog
 from desk.strategies import load_costs
 from desk.upstox.client import UpstoxClient
 from desk.upstox.feed import MarketFeed
-from desk.upstox.instruments import IST, download_master, resolve_universe
+from desk.clock import now_ist
+from desk.upstox.instruments import download_master, resolve_universe
 from desk.watches import Watches
 
 log = logging.getLogger("run_desk")
@@ -50,21 +52,6 @@ REST_QUOTES_EVERY_S = 5      # while the feed is down, open legs are re-quoted o
 # The feature clock builds one snapshot a minute, just after the feed's once-a-minute OI batch
 # (around second 40 in the 2026-10-28 tick log).
 FEATURE_FROM, FEATURE_UNTIL, FEATURE_SECOND = time(9, 16), time(15, 30), 45
-
-
-def todays_events(now: datetime) -> list[dict]:
-    with open(ROOT / "config" / "events.yaml") as fh:
-        evs = yaml.safe_load(fh).get("events") or []
-    return [e for e in evs if str(e["date"]) == now.date().isoformat()]
-
-
-def load_groups() -> dict[str, list[str]]:
-    """Constituent groups for BR.<GROUP> vs BR.REST (config/sectors.yaml)."""
-    path = ROOT / "config" / "sectors.yaml"
-    if not path.exists():
-        return {}
-    with open(path) as fh:
-        return {k.upper(): list(v) for k, v in (yaml.safe_load(fh) or {}).items()}
 
 
 def stocks_frame(state: MarketState, universe, cfg, shares: dict[str, float]) -> tuple[pd.DataFrame, str]:
@@ -94,7 +81,7 @@ async def main() -> None:
     client = UpstoxClient(access_token())
     universe = resolve_universe(download_master(cfg["storage"]["dir"]), cfg)
     lot_size = universe.lot_size
-    now = datetime.now(IST).replace(tzinfo=None)
+    now = now_ist()
     spot0 = client.ltp([universe.index_key])[universe.index_key]
     fut = universe.futures.iloc[0]
     expiry = universe.option_expiries[0]
@@ -103,7 +90,7 @@ async def main() -> None:
     groups = load_groups()
     # Read once per session: edits to the workbook or the events file need a restart.
     shares = load_free_float_shares()
-    events = todays_events(now)
+    events = load_events(now.date())
 
     state = MarketState()
     ticks = TickLog(cfg["storage"]["dir"], cfg["storage"]["flush_every_s"])
@@ -130,7 +117,8 @@ async def main() -> None:
         return history_sections(snapshots, built.market, built.chain, bars, fut.instrument_key, spot_today, x.now)
 
     # Messages, threads and notebooks; the database survives a restart.
-    board = Board(store / "desk" / "desk.db", now.date(), export_dir=store / "desk" / "board")
+    db = DeskDB(store / "desk" / "desk.db")
+    board = Board(db, now.date(), export_dir=store / "desk" / "board")
 
     plan = load_plan(store / "briefs", now.date())
     if plan is None:
@@ -146,7 +134,7 @@ async def main() -> None:
     desk.quote_source = quotes.source
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
-    conductor = Conductor(board, desk.mesh, Watches(store / "desk" / "desk.db", now.date()), desk.analyst,
+    conductor = Conductor(board, desk.mesh, Watches(db, now.date()), desk.analyst,
                           desk.trader, day, MeshConfig.from_cfg(cfg), journal_dir=store / "journal")
 
     def open_legs() -> set[str]:
@@ -165,12 +153,13 @@ async def main() -> None:
     # daily history, previous sessions' 5-minute candles, today's 1-minute candles so far
     # (the feed builds every minute after this), and the first option chain.
     spot_daily, vix_daily, prev_spot_5m, prev_fut_5m = await asyncio.gather(
-        asyncio.to_thread(client.historical_candles, universe.index_key, "days", 1,
-                          (now - timedelta(days=1)).date(), (now - timedelta(days=400)).date()),
-        asyncio.to_thread(client.historical_candles, universe.vix_key, "days", 1,
-                          (now - timedelta(days=1)).date(), (now - timedelta(days=400)).date()),
+        asyncio.to_thread(candles, client, universe.index_key, "days", 1, now, 400, False),
+        asyncio.to_thread(candles, client, universe.vix_key, "days", 1, now, 400, False),
         asyncio.to_thread(previous_5m, client, universe.index_key, now),
         asyncio.to_thread(previous_5m, client, fut.instrument_key, now))
+    # The session's fixed numbers (previous day, CPR, realised vol, VIX history, the future's
+    # previous close and OI), computed once instead of every minute.
+    baseline = daily_baseline(spot_daily, vix_daily, prev_fut_5m)
     seed_keys = [universe.index_key, universe.vix_key, fut.instrument_key]
     seeded = await asyncio.to_thread(seed_today, client, bars, seed_keys)
     log.info("1-minute bars seeded from REST: %s", seeded)
@@ -211,7 +200,7 @@ async def main() -> None:
             vix_now=float((state.get(universe.vix_key) or {}).get("ltp") or vix_daily["close"].iloc[-1]),
             chain=overlay_live(chain, state, limits["option_oi"]),
             expiry=datetime.combine(expiry, time()), fut_expiry=datetime.combine(fut.expiry_date, time()),
-            stocks=stocks, weights_source=wsrc, events=events, groups=groups, health=health,
+            stocks=stocks, weights_source=wsrc, events=events, groups=groups, health=health, baseline=baseline,
         )
 
     work_task: asyncio.Task | None = None
@@ -232,7 +221,7 @@ async def main() -> None:
         try:
             x = gather(now)
             built = await asyncio.to_thread(desk.prepare, x)
-            sid = snapshots.append(now, built.market)
+            sid = snapshots.append(now, built.market, built.flat)
             desk.observe_regime(built.regime.trend)
             log.debug("snapshot %s: %s", sid, built.market.get("DATA", {}).get("STATUS"))
         except Exception as exc:
@@ -241,7 +230,7 @@ async def main() -> None:
         # Nothing open and no entry possible for the rest of today: the agents stand down.
         quiet = desk.done_for_the_day(now) and not desk.open_ids()
         try:
-            obs = await asyncio.to_thread(conductor.observe, built.market, now, desk.open_ids(), quiet)
+            obs = await asyncio.to_thread(conductor.observe, built.market, now, desk.open_ids(), quiet, built.flat)
         except Exception:
             log.exception("mesh minute %s: observe failed", now.strftime("%H:%M"))
             return
@@ -267,7 +256,7 @@ async def main() -> None:
     async def opus_round(trigger: Trigger, x: Inputs, built) -> None:
         try:
             out = await asyncio.to_thread(desk.request, conductor, trigger, built, x, lot_size, feed.subs.all_keys(),
-                                          lambda: datetime.now(IST).replace(tzinfo=None))
+                                          now_ist)
             d = out.agents.decision
             log.info("request %s (%s): %s %s%s%s", x.now.strftime("%H:%M"), "; ".join(trigger.reasons),
                      d.action.value, d.candidate_id or "", f" refused: {out.blocked}" if out.blocked else "",
@@ -287,7 +276,7 @@ async def main() -> None:
     last_snap: datetime | None = None
     last_rest = 0.0
     while True:
-        now = datetime.now(IST).replace(tzinfo=None)
+        now = now_ist()
         # Feed supervision: a feed task that died (e.g. a refused token) is restarted.
         if feed_task.done():
             if feed_error is None:
@@ -316,7 +305,7 @@ async def main() -> None:
         await asyncio.sleep(EXIT_CHECK_S)
 
     ticks.flush()
-    day.close_day(desk.status(datetime.now(IST).replace(tzinfo=None))["closed"])
+    day.close_day(desk.status(now_ist())["closed"])
     pnl = sum(p.pnl for p in desk.broker.closed)
     log.info("session done: %d trades, realised P&L %.0f", len(desk.broker.closed), pnl)
 

@@ -17,8 +17,8 @@ from desk.brief import flows
 from desk.brief.collect import BriefInputs
 from desk.features import breadth as br
 from desk.features import futures as fu
-from desk.features import indicators as ind
 from desk.features import options as op
+from desk.features.baseline import daily_baseline, pctl_rank
 
 CLOSE = time(15, 30)
 OPEN = time(9, 15)
@@ -69,7 +69,9 @@ def spot_section(spot_daily: pd.DataFrame, spot_5m: pd.DataFrame, sessions: list
     window = sd.loc[sessions]
     year = sd.iloc[-252:]
     sma20, sma50 = closes.rolling(20).mean().iloc[-1], closes.rolling(50).mean().iloc[-1]
-    cpr = ind.cpr(float(last["high"]), float(last["low"]), float(last["close"]))
+    # The same session numbers the live desk starts from (desk.features.baseline).
+    base = daily_baseline(spot_daily)
+    cpr = base.cpr
     out = {
         "DAYS": days,
         "LAST": {
@@ -82,8 +84,8 @@ def spot_section(spot_daily: pd.DataFrame, spot_5m: pd.DataFrame, sessions: list
             "CLOSE_VS_SMA50_PCT": (last["close"] / sma50 - 1) * 100,
             "HIGH_52W": year["high"].max(), "LOW_52W": year["low"].min(),
             "FROM_52W_HIGH_PCT": (last["close"] / year["high"].max() - 1) * 100,
-            "RV_10D": ind.realized_vol_cc(closes, 10).iloc[-1] * 100,
-            "RV_20D": ind.realized_vol_cc(closes, 20).iloc[-1] * 100,
+            "RV_10D": base.rv10 * 100,
+            "RV_20D": base.rv20 * 100,
         },
         "NEXT_SESSION_CPR": {"PIVOT": cpr["pivot"], "BC": cpr["bc"], "TC": cpr["tc"],
                              "WIDTH_PCT": cpr["width_pct"]},
@@ -127,7 +129,7 @@ def vix_section(vix_daily: pd.DataFrame, spot_close: float, sessions: list[date]
     year = closes.iloc[-252:]
     return {
         "DAYS": days,
-        "LAST": {"DATE": _iso(dates[-1]), "CLOSE": now, "PCTL_1Y": (year <= now).mean() * 100,
+        "LAST": {"DATE": _iso(dates[-1]), "CLOSE": now, "PCTL_1Y": pctl_rank(year, now),
                  "AVG_20D": closes.iloc[-20:].mean(), "HIGH_1Y": year.max(), "LOW_1Y": year.min(),
                  # one standard deviation for a single session implied by VIX (annualised over 252 days)
                  "IMPLIED_1D_MOVE_PTS": spot_close * now / 100 / math.sqrt(252),
@@ -213,12 +215,10 @@ def options_snapshot(x: BriefInputs, regime_cfg: dict) -> dict[str, Any]:
     last_day = _by_date(x.spot_daily).index[-1]
     rate = regime_cfg["pricing"]["risk_free_rate"]
     t = op.year_fraction(datetime.combine(last_day, CLOSE), datetime.combine(x.expiry, CLOSE))
-    ch, fwd = op.with_local_greeks(x.chain, spot, t, rate)
-    ch = ch.assign(oi=ch["oi"].fillna(0), prev_oi=ch["prev_oi"].fillna(0))
-    pcr = op.pcr(ch)
-    em = op.straddle_expected_move(ch, spot)
-    window = regime_cfg["positioning"]["wall_window_em_mult"] * em["expected_move"]
-    walls = op.oi_walls(ch, top=3, spot=spot, window=window)
+    cs = op.chain_summary(x.chain.assign(oi=x.chain["oi"].fillna(0), prev_oi=x.chain["prev_oi"].fillna(0)),
+                          spot, t, rate, regime_cfg["positioning"]["wall_window_em_mult"])
+    ch, pcr, em, window = cs["chain"], cs["pcr"], cs["em"], cs["wall_window"]
+    walls = {"call_walls": cs["call_walls"], "put_walls": cs["put_walls"]}
     oi = ch.pivot_table(index="strike", columns="side", values="oi", aggfunc="sum").fillna(0) / x.lot_size
     chg = (ch.assign(c=ch["oi"] - ch["prev_oi"])
            .pivot_table(index="strike", columns="side", values="c", aggfunc="sum").fillna(0) / x.lot_size)
@@ -232,20 +232,15 @@ def options_snapshot(x: BriefInputs, regime_cfg: dict) -> dict[str, Any]:
         s = inside[side].sort_values(ascending=False).head(3)
         return [{"STRIKE": k, "OI_CHG_CONTRACTS": v} for k, v in s.items()]
 
-    atm = ch[ch["strike"] == em["atm_strike"]]
-    try:
-        skew = op.skew_25d(ch)
-    except Exception:
-        skew = None
     return {
         "EXPIRY": _iso(x.expiry), "AS_OF_CLOSE": _iso(last_day),
         "CALENDAR_DAYS_TO_EXPIRY": (x.expiry - last_day).days,
         "TOTAL_CE_OI_CONTRACTS": oi["CE"].sum(), "TOTAL_PE_OI_CONTRACTS": oi["PE"].sum(),
         "PCR_OI": pcr["pcr_oi"], "PCR_OI_CHANGE": pcr["pcr_oi_change"],
-        "MAX_PAIN": op.max_pain(ch), "ATM_STRIKE": em["atm_strike"],
-        "ATM_IV": float(atm["iv"].mean()), "ATM_STRADDLE": em["expected_move"],
+        "MAX_PAIN": cs["max_pain"], "ATM_STRIKE": em["atm_strike"],
+        "ATM_IV": cs["atm_iv"], "ATM_STRADDLE": em["expected_move"],
         "EXPECTED_UPPER": em["upper"], "EXPECTED_LOWER": em["lower"], "EXPECTED_MOVE_PCT": em["expected_move_pct"],
-        "SKEW_25D": skew, "FORWARD": fwd, "IV_SOURCE": "LOCAL_BLACK76",
+        "SKEW_25D": cs["skew"], "FORWARD": cs["forward"], "IV_SOURCE": "LOCAL_BLACK76",
         "CALL_WALLS": wall("CE", walls["call_walls"], "CALL_WALL"),
         "PUT_WALLS": wall("PE", walls["put_walls"], "PUT_WALL"),
         "BIGGEST_CALL_OI_ADDS": added("CE"), "BIGGEST_PUT_OI_ADDS": added("PE"),

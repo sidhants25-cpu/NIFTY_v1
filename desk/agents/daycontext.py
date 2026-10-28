@@ -15,12 +15,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from desk.agents.validator import flatten
+from desk.files import atomic_write
 
 log = logging.getLogger(__name__)
 
@@ -58,12 +58,13 @@ class DayContext:
 
     # --- per round ---------------------------------------------------------------
 
-    def update_scenarios(self, market: dict, now: datetime) -> None:
+    def update_scenarios(self, market: dict, now: datetime, values: dict | None = None) -> None:
         """Mark each plan scenario ACTIVE (all conditions hold now), ARMED (never held yet)
-        or OFF (held earlier today, not now). Unknown feature values leave a scenario ARMED."""
+        or OFF (held earlier today, not now). Unknown feature values leave a scenario ARMED.
+        `values`: the market already flattened (Built.flat), if the caller has it."""
         if not self.plan:
             return
-        values = flatten(market)
+        values = values if values is not None else flatten(market)
         t = now.strftime("%H:%M")
         for s in self.plan["sc"]:
             checks = [_holds(c, values) for c in s["if"]]
@@ -143,10 +144,7 @@ class DayContext:
         self.save()
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, separators=(",", ":"), default=str), encoding="utf-8")
-        os.replace(tmp, self.path)
+        atomic_write(self.path, json.dumps(self.state, separators=(",", ":"), default=str))
 
 
 def yesterday_summary(state_dir: str | Path, before: date) -> dict | None:

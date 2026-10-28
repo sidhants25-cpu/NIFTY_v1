@@ -26,8 +26,3 @@ def classify_buildup(price_chg_pct: float, oi_chg_pct: float,
     if price_chg_pct > 0:
         return Buildup.LONG_BUILDUP if oi_chg_pct > 0 else Buildup.SHORT_COVERING
     return Buildup.SHORT_BUILDUP if oi_chg_pct > 0 else Buildup.LONG_UNWINDING
-
-
-def rollover_pct(next_month_oi: float, current_month_oi: float) -> float:
-    total = next_month_oi + current_month_oi
-    return next_month_oi / total * 100 if total else float("nan")

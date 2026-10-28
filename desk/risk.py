@@ -8,12 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 
+from desk.clock import parse_hhmm as _t
 from desk.strategies import Candidate
-
-
-def _t(s: str) -> time:
-    h, m = s.split(":")
-    return time(int(h), int(m))
 
 
 @dataclass
@@ -38,13 +34,6 @@ class RiskState:
         self.realized_today += pnl
         self.realized_week += pnl
         self.consecutive_losses = self.consecutive_losses + 1 if pnl < 0 else 0
-
-    def new_day(self) -> None:
-        self.realized_today = 0.0
-        self.unrealized = 0.0
-        self.consecutive_losses = 0
-        if self.halted_reason and "weekly" not in self.halted_reason:
-            self.halted_reason = None
 
 
 @dataclass

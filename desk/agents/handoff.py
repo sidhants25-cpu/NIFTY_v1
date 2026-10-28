@@ -11,22 +11,19 @@ arrives before the deadline the round is NO_TRADE.
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
 from desk.config import ROOT
+from desk.files import atomic_write
 
 DESK_DIR = ROOT / "data" / "desk"
 
 
 def _atomic_write(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write(path, json.dumps(data, indent=2, default=str))
 
 
 class InteractiveTraderTransport:

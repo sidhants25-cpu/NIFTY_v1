@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from dataclasses import asdict
 from datetime import date, datetime
 from pathlib import Path
 
+from desk.files import atomic_write
 from desk.paper import Position
 from desk.risk import OpenRisk, RiskState
 from desk.strategies import Candidate, Leg
@@ -42,8 +42,6 @@ def _position_from_dict(d: dict, costs: dict) -> Position:
 
 def save(path: str | Path, day: date, state: RiskState, open_pos: list[Position],
          closed_pos: list[Position]) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "date": day.isoformat(),
         "risk": {"realized_today": state.realized_today, "realized_week": state.realized_week,
@@ -52,9 +50,7 @@ def save(path: str | Path, day: date, state: RiskState, open_pos: list[Position]
         "open_positions": [_position_to_dict(p) for p in open_pos],
         "closed_positions": [_position_to_dict(p) for p in closed_pos],
     }
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write(path, json.dumps(data, indent=2))
 
 
 def load(path: str | Path, today: date, costs: dict) -> tuple[RiskState, list[Position], list[Position]] | None:

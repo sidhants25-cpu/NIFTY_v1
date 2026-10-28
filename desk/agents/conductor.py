@@ -38,10 +38,12 @@ from pathlib import Path
 from typing import Any
 
 from desk.agents.daycontext import DayContext
-from desk.agents.desk import SECTIONS, CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
+from desk.clock import hhmm as _hhmm
+from desk.agents.desk import CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
 from desk.agents.llm import Transport
 from desk.agents.mesh import Mesh
 from desk.agents.prompts import HEAD_TRADER, LEAD, ROLES, RULES
+from desk.agents.roles import DOMAIN, LABELS, SECTIONS, SPECIALISTS
 from desk.agents.schemas import ANALYST_SCHEMAS, Action, LeadReport, OnFire, Size, TraderDecision
 from desk.agents.validator import AgentOutputError, flatten
 from desk.board import Board, ThreadLimit
@@ -49,11 +51,6 @@ from desk.watches import Watch, Watches
 
 log = logging.getLogger(__name__)
 
-SPECIALISTS = ("price", "chain", "vol", "breadth")
-# Which specialist owns a feature, by its packet section (for a position's invalidation watch).
-DOMAIN = {"PX": "price", "BR_SUMMARY": "price", "REGIME": "price", "OC": "chain", "OC_EXPECTED": "chain",
-          "SPOT": "chain", "VOL": "vol", "EV": "vol", "BR": "breadth", "DATA": "price"}
-LABELS = {"REGIME.TREND": ("price", "chain"), "REGIME.POSITIONING": ("price", "chain"), "REGIME.VOL": ("vol",)}
 OPUS_LABELS = ("REGIME.TREND", "REGIME.VOL")
 ON_FIRE = {OnFire.OWNER.value: "owner", OnFire.OWNER_LEAD.value: "owner+lead"}
 LEAD_THREADS = 8
@@ -103,10 +100,6 @@ class TickResult:
     trigger: Trigger | None = None
 
 
-def _hhmm(t: datetime) -> str:
-    return t.strftime("%H:%M")
-
-
 class Conductor:
     def __init__(self, board: Board, mesh: Mesh, watches: Watches, analyst: Transport, trader: Transport,
                  day: DayContext | None = None, cfg: MeshConfig | None = None,
@@ -123,6 +116,9 @@ class Conductor:
         self._lead_wake: list[str] = []
         self._changes: dict[str, tuple[Any, Any]] = {}
         self._quiet = False
+        # The market packet the desk is on and its flattened values, so observe, work and decide
+        # flatten it once between them (one tuple, swapped whole, so threads never see a mix).
+        self._flat: tuple[dict, dict] | None = None
         # Bookkeeping that must survive a restart lives on the board (kv); the rest is per process.
         self.labels: dict[str, Any] = {}
         self.pending: list[str] = []                 # head-trader reasons held back by the gap
@@ -143,6 +139,18 @@ class Conductor:
         with self._kv_lock:
             self.board.put("since", (self._since() + [line])[-20:])
 
+    def _values(self, market: dict, values: dict | None = None) -> dict:
+        """The market flattened to dotted ids: `values` if given (Built.flat), else computed once per packet."""
+        cached = self._flat
+        if values is not None:
+            self._flat = (market, values)
+            return values
+        if cached is not None and cached[0] is market:
+            return cached[1]
+        values = flatten(market)
+        self._flat = (market, values)
+        return values
+
     # --- every minute ------------------------------------------------------------------------
 
     def tick(self, market: dict, now: datetime, open_ids: set[str] = frozenset(), quiet: bool = False) -> TickResult:
@@ -152,16 +160,18 @@ class Conductor:
         out.fired = fired
         return out
 
-    def observe(self, market: dict, now: datetime, open_ids: set[str] = frozenset(), quiet: bool = False) -> TickResult:
+    def observe(self, market: dict, now: datetime, open_ids: set[str] = frozenset(), quiet: bool = False,
+                values: dict | None = None) -> TickResult:
         """The minute's Python side: orders, watches, label changes and the wakes they cause
-        (queued for `work`). `market` is the minute's built packet (with HIST_*, DATA)."""
+        (queued for `work`). `market` is the minute's built packet (with HIST_*, DATA);
+        `values` the same flattened (Built.flat), if the caller has it."""
         out = TickResult()
         t = now.time()
-        values = flatten(market)
+        values = self._values(market, values)
         self.watches.drop_positions(set(open_ids))
         self._apply_orders(now)
         out.fired = self.watches.evaluate(values, now)
-        changes = self._label_changes(market)
+        changes = self._label_changes(values)
         for w in out.fired:
             line = f"{_hhmm(now)} watch {w.describe()} fired ({w.owner})"
             self._note_since(line)
@@ -259,8 +269,8 @@ class Conductor:
             reasons, self.pending = position + self.pending, []
         return Trigger("DECISION", reasons, position=True)
 
-    def _label_changes(self, market: dict) -> dict[str, tuple[Any, Any]]:
-        now = {fid: flatten(market).get(fid) for fid in LABELS}
+    def _label_changes(self, values: dict) -> dict[str, tuple[Any, Any]]:
+        now = {fid: values.get(fid) for fid in LABELS}
         if self.day:
             now.update({f"SC.{k}": v for k, v in self.day.scenario_status().items()})
         prev, self.labels = self.labels, now
@@ -325,7 +335,7 @@ class Conductor:
         packets = {}
         for r in roles:
             p = round_floats(section_packet(market, r))
-            p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r]))
+            p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market)))
             packets[r] = p
 
         def run(role: str):
@@ -339,7 +349,7 @@ class Conductor:
 
         with ThreadPoolExecutor(max_workers=len(roles)) as pool:
             views = dict(pool.map(run, roles))
-        values = flatten(market)
+        values = self._values(market)
         before_opening = not self.board.get("opening_opus")
         for r in roles:
             if not isinstance(views[r], dict):
@@ -522,7 +532,8 @@ class Conductor:
         target = next((r for r in rows if r["candidate_id"] == wanted), None) \
             or next((r for r in rows if (r.get("fits") or "").startswith("FITS")), None) or rows[0]
         p = round_floats(section_packet({**market, "TOP_CANDIDATE": target}, "devil"))
-        p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the candidate in TOP_CANDIDATE"]))
+        p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the candidate in TOP_CANDIDATE"],
+                                                values=self._values(market)))
         try:
             view = _ask(self.analyst, f"{RULES}\n\n{ROLES['devil']}", p, ANALYST_SCHEMAS["devil"],
                         {r["candidate_id"] for r in rows}, message_ids=self.mesh.visible_ids(p["DESK"])).model_dump(mode="json")
@@ -581,7 +592,7 @@ class Conductor:
 
     def position_watches(self, decision: TraderDecision, candidate_id: str, market: dict, now: datetime) -> list[Watch]:
         """The head trader's invalidation conditions as POSITION watches, owned by the domain's specialist."""
-        values = flatten(market)
+        values = self._values(market)
         out = []
         for c in decision.inval:
             owner = DOMAIN.get(c.feature.split(".", 1)[0], "price")

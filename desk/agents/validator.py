@@ -14,7 +14,8 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from desk.agents.schemas import AGENTS, ANALYST_KINDS, Kind, OnFire
+from desk.agents.roles import AGENTS
+from desk.agents.schemas import ANALYST_KINDS, Kind, OnFire
 
 NUM = re.compile(r"(?<![A-Za-z_])[-+]?\d[\d,]*(?:\.\d+)?")
 # Small integers are allowed as ordinary words ("two analysts", "top 3 walls").
@@ -108,7 +109,8 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
     except (json.JSONDecodeError, ValidationError) as exc:
         raise AgentOutputError(f"schema: {exc}") from exc
 
-    keys = set(flatten(packet))
+    values = flatten(packet)
+    keys = set(values)
     dumped = obj.model_dump()
     update: dict[str, Any] = {}
     if "evidence" in dumped:
@@ -125,7 +127,6 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
     for t in getattr(obj, "threads", None) or []:
         if t.thread not in (message_ids or set()):
             raise AgentOutputError(f"unknown thread {t.thread!r}")
-    values = flatten(packet)
     if isinstance(getattr(obj, "watches", None), list) and obj.watches:
         update["watches"] = [_check_watch(w, keys, values) for w in obj.watches]
     if getattr(obj, "inval", None):

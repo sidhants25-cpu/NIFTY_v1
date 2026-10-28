@@ -99,3 +99,27 @@ def test_opening_range_flagged_until_fifteen_minutes(inputs):
         df = getattr(inputs, name)
         setattr(inputs, name, df[pd.to_datetime(df["ts"]) <= early])
     assert build(inputs, load_regime_config()).market["PX"]["OR_COMPLETE"] is False
+
+
+def test_a_baseline_computed_once_gives_the_same_snapshot(inputs):
+    # The live desk computes the session's fixed numbers once at startup and passes them in.
+    import dataclasses
+
+    from desk.agents.validator import flatten
+    from desk.features.baseline import daily_baseline
+    from desk.snapshot import _before_today
+
+    cfg = load_regime_config()
+    base = daily_baseline(inputs.spot_daily, inputs.vix_daily, _before_today(inputs.fut_5m, inputs.now))
+    assert flatten(build(inputs, cfg).market) == flatten(build(dataclasses.replace(inputs, baseline=base), cfg).market)
+
+
+def test_brief_and_desk_share_the_session_numbers(inputs):
+    from desk.brief.features import sessions_of, spot_section
+    from desk.features.baseline import daily_baseline
+
+    base = daily_baseline(inputs.spot_daily, inputs.vix_daily)
+    last = spot_section(inputs.spot_daily, inputs.spot_5m, sessions_of(inputs.spot_daily, 2))
+    market = build(inputs, load_regime_config()).market
+    assert last["LAST"]["RV_20D"] == market["VOL"]["RV_20D"] == base.rv20 * 100
+    assert last["NEXT_SESSION_CPR"]["PIVOT"] == market["PX"]["CPR_PIVOT"] == base.cpr["pivot"]

@@ -11,27 +11,22 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 
-import yaml
 
 from desk.agents.daycontext import yesterday_summary
 from desk.agents.validator import AgentOutputError
 from desk.brief.collect import collect
 from desk.brief.features import build_packet
 from desk.brief.writer import brief_transport_from_env, compact, resolve, write_plan
-from desk.config import ROOT, access_token, load_free_float_shares, load_settings
+from desk.config import access_token, load_events, load_free_float_shares, load_settings
 from desk.regime import load_regime_config
 from desk.upstox.client import UpstoxClient
-from desk.upstox.instruments import IST, download_master, resolve_universe
+from desk.clock import now_ist
+from desk.upstox.instruments import download_master, resolve_universe
 
 log = logging.getLogger("morning_brief")
-
-
-def all_events() -> list[dict]:
-    with open(ROOT / "config" / "events.yaml") as fh:
-        return yaml.safe_load(fh).get("events") or []
 
 
 def main() -> int:
@@ -49,11 +44,11 @@ def main() -> int:
     if args.packet:
         packet = json.loads(Path(args.packet).read_text())
     else:
-        now = datetime.now(IST).replace(tzinfo=None)
+        now = now_ist()
         client = UpstoxClient(access_token())
         try:
             universe = resolve_universe(download_master(cfg["storage"]["dir"]), cfg)
-            x = collect(client, universe, load_free_float_shares(), now, days=args.days, events=all_events())
+            x = collect(client, universe, load_free_float_shares(), now, days=args.days, events=load_events())
         finally:
             client.close()
         packet = build_packet(x, load_regime_config(), days=args.days)

@@ -58,11 +58,6 @@ def realized_vol_cc(close: pd.Series, n: int = 20, periods_per_year: int = TRADI
     return r.rolling(n).std() * np.sqrt(periods_per_year)
 
 
-def realized_vol_parkinson(df: pd.DataFrame, n: int = 20, periods_per_year: int = TRADING_DAYS) -> pd.Series:
-    hl = np.log(df["high"] / df["low"]) ** 2
-    return np.sqrt(hl.rolling(n).mean() / (4 * np.log(2)) * periods_per_year)
-
-
 def opening_range(df: pd.DataFrame, minutes: int = 15) -> tuple[float, float]:
     """High/low of the first `minutes` of the latest session in df."""
     ts = pd.to_datetime(df["ts"])

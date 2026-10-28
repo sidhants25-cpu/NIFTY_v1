@@ -59,17 +59,23 @@ desk/upstox/decoder.py      protobuf frame -> flat tick dicts
 desk/upstox/feed.py         websocket: subscribe by mode, reconnect with backoff, re-centre ATM strikes
 desk/store.py               latest-state cache + Parquet tick log
 desk/bars.py                1-minute bars (OHLC, volume, OI, mid) built from ticks; REST seeds missed minutes
-desk/marketdata.py          option-chain cache, feed quotes/OI over the chain, candles from bars, DATA (input ages)
+desk/marketdata.py          option-chain cache, feed quotes/OI over the chain, candle fetching (history + today), candles from bars,
+                            quotes for exits (feed, or REST while the feed is down), DATA (input ages)
+desk/clock.py               India time and HH:MM helpers used everywhere
+desk/files.py               atomic file writes (state.json, trader state, head-trader requests)
+desk/db.py                  the one connection to data/desk/desk.db shared by the board and the watches
 desk/history.py             per-minute snapshot log (data/desk/snapshots/) and the analysts' HIST_* sections
 desk/replay.py              replays a day's tick log through the same bar builder
-desk/features/              indicators, options analytics (local Black-76 IV + greeks), futures, breadth (pure functions)
+desk/features/              indicators, options analytics (local Black-76 IV + greeks; chain_summary shared with the
+                            morning brief), futures, breadth, baseline (the session's fixed numbers, computed once)
 desk/regime.py              rule-based regime labels with evidence (config/regime.yaml)
 desk/costs.py               Dhan charges per order (brokerage, STT, exchange, SEBI, stamp, GST) from config/costs.yaml
 desk/strategies.py          candidate trades: payoff, POP, EV, breakevens and sizing, all net of charges
 desk/risk.py                hard risk gate and kill switches
 desk/paper.py               paper fills (cross the spread + slippage) and playbook exit rules
 desk/persist.py             data/desk/state.json: today's P&L, loss streak, halts and positions survive a restart
-desk/agents/                analyst + head-trader prompts, schemas, validator, LLM transports, decision cycle + journal
+desk/agents/                analyst + head-trader prompts, schemas, validator, LLM transports, journal;
+                            roles.py lists every seat, the sections it reads and what it owns
 desk/snapshot.py            builds the regime snapshot and the agents' market packet from fetched data
 desk/runner.py              Desk: prepare() every minute, request() per head-trader request, manage_exits()
 config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT_RISK
@@ -182,7 +188,7 @@ waiting on any model; the model calls then run whenever the previous ones have f
 
 ## Constituent data and breadth
 
-`NIFTY_FF.xlsx` is the source of the constituent universe and free-float share counts. On startup, the desk reads `Sheet1`, starting at row 4: column B contains the `NSEI:` ticker and column D contains the free-float share count. It requires exactly 50 unique symbols with positive share counts. `NSEI:BAJAJ.AUTO` is mapped to the Upstox symbol `BAJAJ-AUTO`; all other ticker suffixes must match the Upstox instrument master. The workbook determines the universe even if a settings file contains a `universe.constituents` list. The older `config/constituent_weights.yaml` and `universe.constituent_weights` do not drive the live desk weights.
+`NIFTY_FF.xlsx` is the source of the constituent universe and free-float share counts. On startup, the desk reads `Sheet1`, starting at row 4: column B contains the `NSEI:` ticker and column D contains the free-float share count. It requires exactly 50 unique symbols with positive share counts. `NSEI:BAJAJ.AUTO` is mapped to the Upstox symbol `BAJAJ-AUTO`; all other ticker suffixes must match the Upstox instrument master. The workbook determines the universe even if a settings file contains a `universe.constituents` list.
 
 For each decision cycle, the desk multiplies each stock's latest websocket price by its free-float shares and divides by the total across all 50 stocks. The resulting percentages sum to 100 and appear in the market packet as `BR.WEIGHTS`, with `BR.WEIGHTS_SOURCE` set to `LIVE_FREE_FLOAT`. The percentages advancing and above VWAP sum those live weights for matching stocks; the trend classifier uses the weighted advancing percentage with 60/40 thresholds. Advance and decline counts remain stock counts. Estimated index-point contributions use free-float weights calculated from previous closing prices, because the stock returns are also measured from those closes. These are estimates based on the supplied shares, not necessarily official index weights.
 
