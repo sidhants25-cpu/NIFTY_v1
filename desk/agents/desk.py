@@ -20,13 +20,15 @@ from desk.agents.llm import Transport
 log = logging.getLogger(__name__)
 
 # Which packet sections each analyst sees.
+# HIST_* (the day's series, desk.history) and DATA (input ages, desk.marketdata) are added
+# by the live desk; sections missing from a packet are simply left out.
 SECTIONS = {
-    "price": ["PX", "BR_SUMMARY", "REGIME", "PLAN_LEVELS"],
-    "chain": ["OC", "SPOT", "REGIME", "PLAN_LEVELS"],
-    "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME"],
-    "breadth": ["BR", "SPOT", "REGIME"],
-    "event": ["EV", "VOL", "REGIME"],
-    "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE"],
+    "price": ["PX", "BR_SUMMARY", "REGIME", "PLAN_LEVELS", "HIST_PX", "DATA"],
+    "chain": ["OC", "SPOT", "REGIME", "PLAN_LEVELS", "HIST_OC", "DATA"],
+    "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME", "HIST_VOL", "DATA"],
+    "breadth": ["BR", "SPOT", "REGIME", "HIST_BR", "DATA"],
+    "event": ["EV", "VOL", "REGIME", "DATA"],
+    "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE", "DATA"],
 }
 
 
@@ -101,7 +103,7 @@ def run_cycle(market: dict, candidates: list[dict], analyst: Transport, trader: 
 
     trader_packet = {"REGIME": market.get("REGIME"), "ANALYSTS": views, "CANDIDATES": candidates,
                      "OPEN_POSITIONS": sorted(open_position_ids), "TIME": now.strftime("%H:%M"),
-                     **(context or {})}
+                     **({"DATA": market["DATA"]} if "DATA" in market else {}), **(context or {})}
     overridden = None
     try:
         decision = _ask(trader, HEAD_TRADER, trader_packet, TraderDecision, cand_ids | set(open_position_ids))

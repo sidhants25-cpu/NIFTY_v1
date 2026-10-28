@@ -15,6 +15,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | Risk gate (worst-case-of-all-positions vs daily stop, time windows, naked-short block, stale quotes) + paper broker + mechanical exits | done, tested |
 | DeepSeek analysts (direct calls to the OpenCode Go gateway) + Claude head trader (your interactive Claude Code session via file handoff and /desk-round), with validators that reject invented numbers/ids | done, tested with fake models; not yet run against the live APIs |
 | Live paper desk (`scripts/run_desk.py`): feed + 15-min decision cycles 09:30-14:30 + exit checks every 10 s + kill switches | done, tested end-to-end with stand-in models; first live paper session pending |
+| Market-data layer for the agent mesh: 1-minute bars from ticks, per-minute snapshot log, history sections, data ages, tick-log replay | done, unit-tested and smoke-run with a fake feed; not yet run live |
 
 ## Setup
 
@@ -43,6 +44,7 @@ python -m scripts.run_feed                                         # live ticks 
 python -m scripts.run_desk                                         # paper-trading desk for today's session
 # then, in a Claude Code session opened in this folder:  /loop 1m /desk-round   (see CLAUDE.md)
 python -m scripts.morning_brief                                    # day plan -> data/briefs/<date>.plan.json (~08:45 IST)
+python -m scripts.replay_bars --date 2026-10-28                    # rebuild a day's 1-minute bars from data/ticks/
 pytest -q
 ```
 
@@ -54,6 +56,10 @@ desk/upstox/client.py       REST: feed authorise, v3 historical/intraday candles
 desk/upstox/decoder.py      protobuf frame -> flat tick dicts
 desk/upstox/feed.py         websocket: subscribe by mode, reconnect with backoff, re-centre ATM strikes
 desk/store.py               latest-state cache + Parquet tick log
+desk/bars.py                1-minute bars (OHLC, volume, OI, mid) built from ticks; REST seeds missed minutes
+desk/marketdata.py          option-chain cache, feed quotes/OI over the chain, candles from bars, DATA (input ages)
+desk/history.py             per-minute snapshot log (data/desk/snapshots/) and the analysts' HIST_* sections
+desk/replay.py              replays a day's tick log through the same bar builder
 desk/features/              indicators, options analytics (local Black-76 IV + greeks), futures, breadth (pure functions)
 desk/regime.py              rule-based regime labels with evidence (config/regime.yaml)
 desk/costs.py               Dhan charges per order (brokerage, STT, exchange, SEBI, stamp, GST) from config/costs.yaml
@@ -65,6 +71,7 @@ desk/agents/                analyst + head-trader prompts, schemas, validator, L
 desk/snapshot.py            builds the regime snapshot and the agents' market packet from fetched data
 desk/runner.py              Desk: decision_cycle() and manage_exits()
 config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT_RISK
+config/sectors.yaml         constituent groups for breadth (BR.BANKS vs BR.REST)
 desk/brief/                 morning brief: collect (Upstox + FII/DII), features (packet), writer (Opus day plan)
 desk/agents/daycontext.py   day plan + head-trader notes carried across rounds (data/desk/trader_state/)
 ```
@@ -95,6 +102,26 @@ Opus is reached through `BRIEF_BACKEND` (`claude_code` by default, or `anthropic
 - The price and chain analysts get only the plan's levels (`PLAN_LEVELS`), not its lean, so their reads stay independent.
 - The head trader's decision can carry `working_view`, `watch` and `scenario_id` (via `scripts.trader decide --view/--watch/--scenario`). These are number-checked like the thesis.
 - At the close, Python adds an end-of-day summary that the next morning's brief reads.
+
+## Market data during the session
+
+`scripts.run_desk` keeps one websocket open and turns its ticks into 1-minute bars (`desk/bars.py`).
+Nothing in a decision round waits on the network any more:
+
+- At start, in worker threads: about 400 days of daily spot and VIX, the previous sessions' 5-minute
+  candles, today's 1-minute candles so far (REST seeds any minute the feed missed), and the first
+  option chain.
+- In the background: the full REST option chain every `feed.chain_refresh_s` (180 s) and a REST
+  re-seed of missed minutes every `feed.reconcile_every_s` (300 s).
+- Today's 5-minute candles are resampled from the feed's 1-minute bars. The feed's bid/ask/ltp and
+  OI (sent in a batch about once a minute) replace the REST chain's values for the strikes it streams.
+- Every minute from 09:16 to 15:30 (at second 45, after the OI batch) the desk builds a snapshot and
+  appends it to `data/desk/snapshots/<date>.jsonl`; a restart reloads it.
+- Each packet carries `DATA`: the age of every input and `STATUS` per section (`OK` or `STALE`,
+  thresholds in `feed.stale_after_s`). `PX.OR_COMPLETE` is false until the 15-minute opening range is in.
+- The analysts also get `HIST_PX`, `HIST_OC`, `HIST_VOL` and `HIST_BR`: the last hour of their key
+  features at 5-minute steps, OI change at each wall over 15 and 30 minutes and since the open, wall
+  migrations, futures OI change, intraday realised vol, and banks vs the rest of the index.
 
 ## Constituent data and breadth
 

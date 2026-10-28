@@ -46,13 +46,15 @@ class Desk:
     def __init__(self, cfg: dict, regime_cfg: dict, costs: dict, analyst: Transport, trader: Transport,
                  quote: Quote, tick_age: Callable[[str], float], delta: Callable[[str], float | None] | None = None,
                  journal_dir: str | None = None, max_candidates: int = 8, state_path: str | None = None,
-                 day: DayContext | None = None):
+                 day: DayContext | None = None, extra_sections: Callable[[Built, Inputs], dict] | None = None):
         self.cfg, self.regime_cfg, self.costs = cfg, regime_cfg, costs
         self.analyst, self.trader = analyst, trader
         # `delta` is the vendor's (Upstox feed) delta, logged for comparison only; exits use local deltas.
         self.quote, self.tick_age, self.delta = quote, tick_age, delta
         self.journal_dir, self.max_candidates, self.state_path = journal_dir, max_candidates, state_path
         self.day = day   # morning plan + the head trader's notes across rounds
+        # Live desk: the day's history sections (HIST_*), computed from the snapshot log.
+        self.extra_sections = extra_sections
         self.gate = RiskGate(cfg["risk"])
         self.state = RiskState()
         self.broker = PaperBroker(costs, quote)
@@ -90,6 +92,8 @@ class Desk:
         started = time.monotonic()
         built = build(x, self.regime_cfg)
         self.last_trend = built.regime.trend
+        if self.extra_sections:
+            built.market.update(self.extra_sections(built, x))
         allowed, half = allowed_strategies(built.regime, self.regime_cfg)
         ctx = Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv,
                       forecast_vol=built.forecast_vol, lot_size=lot_size,

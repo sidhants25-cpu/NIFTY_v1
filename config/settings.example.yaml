@@ -20,6 +20,16 @@ feed:
   equity_mode: full
   constituent_max_age_s: 300   # reject a decision cycle if any constituent quote is older
   max_reconnect_backoff_s: 30
+  chain_refresh_s: 180         # full REST option chain (far strikes, max pain); near strikes' OI comes from the feed
+  reconcile_every_s: 300       # re-seed 1-minute bars from REST for minutes the feed missed
+  stale_after_s:               # an input older than this marks its packet section STALE (DATA.STATUS)
+    spot: 10
+    futures: 10
+    vix: 10
+    option_oi: 180             # the feed sends option OI in a batch about once a minute
+    chain_rest: 360
+    constituents: 300
+    bars: 120
 
 storage:
   dir: data

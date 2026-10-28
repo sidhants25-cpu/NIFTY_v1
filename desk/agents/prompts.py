@@ -9,6 +9,10 @@ Hard rules:
 - Cite evidence by feature id, exactly as the packet spells it (e.g. "OC.PCR_OI").
 - Use only the enum values the schema allows. When the evidence is mixed, say so and
   choose LOW conviction or NEUTRAL rather than forcing a view.
+- HIST_* sections are the session so far: "T" is the time axis and each list is one feature at
+  those times, oldest first. Use them to judge change, not just the current level.
+- DATA.STATUS marks a section STALE when its inputs are old. Do not read a stale value as
+  "unchanged"; lower your conviction and say the data is stale.
 - Keep "rationale" under 600 characters (about four sentences); longer replies are rejected.
 - Reply with a single JSON object matching the schema. No prose outside the JSON."""
 

@@ -33,3 +33,14 @@ def contributions(stocks: pd.DataFrame, index_prev_close: float) -> pd.DataFrame
     out["chg_pct"] = chg_pct
     out["contribution_pts"] = stocks.get("previous_weight", stocks["weight"]) / 100 * chg_pct / 100 * index_prev_close
     return out.sort_values("contribution_pts", key=abs, ascending=False).reset_index(drop=True)
+
+
+def group_breadth(stocks: pd.DataFrame, index_prev_close: float, members: set[str]) -> dict[str, float] | None:
+    """Breadth inside one group (e.g. banks): its share of live weight, weighted % advancing
+    within the group, and its estimated index-point contribution. None if no member is quoted."""
+    g = stocks[stocks["symbol"].isin(members)]
+    if g.empty:
+        return None
+    b = breadth(g, index_prev_close)
+    return {"WEIGHT_PCT": float(g["weight"].sum() / stocks["weight"].sum() * 100),
+            "PCT_ADVANCING": b["pct_advancing"], "CONTRIBUTION_PTS": b["weighted_contribution_pts"]}

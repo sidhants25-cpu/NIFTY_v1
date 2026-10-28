@@ -18,10 +18,14 @@ import yaml
 from desk.agents.daycontext import DayContext, load_plan
 from desk.agents.handoff import write_status
 from desk.agents.llm import analyst_transport_from_env, trader_transport_from_env
+from desk.bars import BarBuilder
 from desk.config import ROOT, access_token, load_free_float_shares, load_settings
+from desk.history import SnapshotLog, history_sections
+from desk.marketdata import (ChainCache, data_health, intraday_5m, overlay_live, previous_5m, seed_today,
+                             stale_limits)
 from desk.regime import load_regime_config
 from desk.runner import Desk
-from desk.snapshot import Inputs
+from desk.snapshot import Inputs, build
 from desk.store import MarketState, TickLog
 from desk.strategies import load_costs
 from desk.upstox.client import UpstoxClient
@@ -32,6 +36,9 @@ log = logging.getLogger("run_desk")
 
 FIRST_CYCLE, LAST_CYCLE, CYCLE_EVERY = time(9, 30), time(14, 30), timedelta(minutes=15)
 EXIT_CHECK_S = 10
+# The feature clock builds one snapshot a minute, just after the feed's once-a-minute OI batch
+# (around second 40 in the 2026-10-28 tick log).
+FEATURE_FROM, FEATURE_UNTIL, FEATURE_SECOND = time(9, 16), time(15, 30), 45
 
 
 def cycle_times(day) -> list[datetime]:
@@ -49,22 +56,13 @@ def todays_events(now: datetime) -> list[dict]:
     return [e for e in evs if str(e["date"]) == now.date().isoformat()]
 
 
-def five_min(client: UpstoxClient, key: str, now: datetime) -> pd.DataFrame:
-    hist = client.historical_candles(key, "minutes", 5, (now - timedelta(days=1)).date(),
-                                     (now - timedelta(days=7)).date())
-    today = client.intraday_candles(key, "minutes", 5)
-    return pd.concat([hist, today]).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
-
-
-def with_live_quotes(chain: pd.DataFrame, state: MarketState) -> pd.DataFrame:
-    """Overlay the newest feed bid/ask/ltp on the REST chain, so local IV uses the latest prices."""
-    chain = chain.copy()
-    for i, key in chain["instrument_key"].items():
-        t = state.get(key) or {}
-        for col in ("bid", "ask", "ltp"):
-            if t.get(col):
-                chain.at[i, col] = t[col]
-    return chain
+def load_groups() -> dict[str, list[str]]:
+    """Constituent groups for BR.<GROUP> vs BR.REST (config/sectors.yaml)."""
+    path = ROOT / "config" / "sectors.yaml"
+    if not path.exists():
+        return {}
+    with open(path) as fh:
+        return {k.upper(): list(v) for k, v in (yaml.safe_load(fh) or {}).items()}
 
 
 def stocks_frame(state: MarketState, universe, cfg) -> tuple[pd.DataFrame, str]:
@@ -90,32 +88,48 @@ def stocks_frame(state: MarketState, universe, cfg) -> tuple[pd.DataFrame, str]:
 
 async def main() -> None:
     cfg = load_settings()
+    regime_cfg = load_regime_config()
     client = UpstoxClient(access_token())
     universe = resolve_universe(download_master(cfg["storage"]["dir"]), cfg)
     lot_size = universe.lot_size
     now = datetime.now(IST).replace(tzinfo=None)
     spot0 = client.ltp([universe.index_key])[universe.index_key]
+    fut = universe.futures.iloc[0]
+    expiry = universe.option_expiries[0]
+    fcfg = cfg["feed"]
+    limits = stale_limits(cfg)
+    groups = load_groups()
 
     state = MarketState()
     ticks = TickLog(cfg["storage"]["dir"], cfg["storage"]["flush_every_s"])
+    bars = BarBuilder()
 
     def on_tick(t: dict) -> None:
         state.apply(t)
         ticks.append(t)
+        bars.apply(t)
 
     def quote(key: str) -> tuple[float, float]:
         t = state.get(key) or {}
         return float(t.get("bid") or 0.0), float(t.get("ask") or 0.0)
 
     store = Path(cfg["storage"]["dir"])
+    snapshots = SnapshotLog(store / "desk" / "snapshots" / f"{now:%Y-%m-%d}.jsonl")
+    if snapshots.items:
+        log.info("restart: %d snapshots from earlier today reloaded", len(snapshots.items))
+
+    def history(built, x: Inputs) -> dict:
+        spot_today = x.spot_5m[pd.to_datetime(x.spot_5m["ts"]).dt.date == x.now.date()]
+        return history_sections(snapshots, built.market, built.chain, bars, fut.instrument_key, spot_today, x.now)
+
     plan = load_plan(store / "briefs", now.date())
     if plan is None:
         log.warning("no day plan for %s (run scripts.morning_brief before the open); trading without one", now.date())
     day = DayContext(store / "desk" / "trader_state" / f"{now:%Y-%m-%d}.json", now.date(), plan)
-    desk = Desk(cfg, load_regime_config(), load_costs(), analyst_transport_from_env(), trader_transport_from_env(),
+    desk = Desk(cfg, regime_cfg, load_costs(), analyst_transport_from_env(), trader_transport_from_env(),
                 quote=quote, tick_age=state.age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
-                journal_dir=str(Path(cfg["storage"]["dir"]) / "journal"),
-                state_path=str(Path(cfg["storage"]["dir"]) / "desk" / "state.json"), day=day)
+                journal_dir=str(store / "journal"), state_path=str(store / "desk" / "state.json"), day=day,
+                extra_sections=history)
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
 
@@ -129,29 +143,73 @@ async def main() -> None:
     asyncio.create_task(feed.run(spot0))
     await asyncio.wait_for(feed.connected.wait(), timeout=60)
 
-    # Daily history once per session (completed sessions only).
-    spot_daily = client.historical_candles(universe.index_key, "days", 1, (now - timedelta(days=1)).date(),
-                                           (now - timedelta(days=400)).date())
-    vix_daily = client.historical_candles(universe.vix_key, "days", 1, (now - timedelta(days=1)).date(),
-                                          (now - timedelta(days=400)).date())
-    fut = universe.futures.iloc[0]
-    expiry = universe.option_expiries[0]
+    # Once per session, in worker threads so exit checks never wait on the network:
+    # daily history, previous sessions' 5-minute candles, today's 1-minute candles so far
+    # (the feed builds every minute after this), and the first option chain.
+    spot_daily, vix_daily, prev_spot_5m, prev_fut_5m = await asyncio.gather(
+        asyncio.to_thread(client.historical_candles, universe.index_key, "days", 1,
+                          (now - timedelta(days=1)).date(), (now - timedelta(days=400)).date()),
+        asyncio.to_thread(client.historical_candles, universe.vix_key, "days", 1,
+                          (now - timedelta(days=1)).date(), (now - timedelta(days=400)).date()),
+        asyncio.to_thread(previous_5m, client, universe.index_key, now),
+        asyncio.to_thread(previous_5m, client, fut.instrument_key, now))
+    seed_keys = [universe.index_key, universe.vix_key, fut.instrument_key]
+    seeded = await asyncio.to_thread(seed_today, client, bars, seed_keys)
+    log.info("1-minute bars seeded from REST: %s", seeded)
+    chains = ChainCache(lambda: client.option_chain(universe.index_key, f"{expiry:%Y-%m-%d}"))
+    try:
+        await asyncio.to_thread(chains.refresh)
+    except Exception:
+        log.exception("first option chain fetch failed; retrying in the background")
+
+    async def every(seconds: float, fn, *args) -> None:
+        """Run a blocking refresh in a worker thread every `seconds`; failures are logged and retried."""
+        while True:
+            await asyncio.sleep(seconds)
+            try:
+                await asyncio.to_thread(fn, *args)
+            except Exception:
+                log.exception("background refresh %s failed", getattr(fn, "__name__", fn))
+
+    asyncio.create_task(every(fcfg.get("chain_refresh_s", 180), chains.refresh))
+    asyncio.create_task(every(fcfg.get("reconcile_every_s", 300), seed_today, client, bars, seed_keys))
+
     pending = [t for t in cycle_times(now.date()) if t > now]
     log.info("desk up: lot %d, expiry %s, %d cycles left today", lot_size, expiry, len(pending))
 
+    def gather(now: datetime) -> Inputs:
+        """Everything a snapshot needs, from memory only (no network)."""
+        stocks, wsrc = stocks_frame(state, universe, cfg)
+        chain, chain_age = chains.get()
+        if chain is None:
+            raise RuntimeError("no option chain fetched yet")
+        streamed = feed.subs.all_keys()
+        health = data_health(state, bars, chain_age, now, universe.index_key, universe.vix_key, fut.instrument_key,
+                             [k for k in chain["instrument_key"] if k in streamed],
+                             list(universe.constituents["instrument_key"]), limits)
+        return Inputs(
+            now=now,
+            spot_5m=intraday_5m(prev_spot_5m, bars, universe.index_key, now),
+            fut_5m=intraday_5m(prev_fut_5m, bars, fut.instrument_key, now),
+            spot_daily=spot_daily, vix_daily=vix_daily,
+            vix_now=float((state.get(universe.vix_key) or {}).get("ltp") or vix_daily["close"].iloc[-1]),
+            chain=overlay_live(chain, state, limits["option_oi"]),
+            expiry=datetime.combine(expiry, time()), fut_expiry=datetime.combine(fut.expiry_date, time()),
+            stocks=stocks, weights_source=wsrc, events=todays_events(now), groups=groups, health=health,
+        )
+
+    async def snapshot(now: datetime) -> None:
+        try:
+            x = gather(now)
+            built = await asyncio.to_thread(build, x, regime_cfg)
+            sid = snapshots.append(now, built.market)
+            log.debug("snapshot %s: %s", sid, built.market.get("DATA", {}).get("STATUS"))
+        except Exception as exc:
+            log.warning("snapshot %s skipped: %s", now.strftime("%H:%M"), exc)
+
     async def run_round(now: datetime) -> None:
         try:
-            stocks, wsrc = stocks_frame(state, universe, cfg)
-            x = Inputs(
-                now=now,
-                spot_5m=five_min(client, universe.index_key, now),
-                fut_5m=five_min(client, fut.instrument_key, now),
-                spot_daily=spot_daily, vix_daily=vix_daily,
-                vix_now=float((state.get(universe.vix_key) or {}).get("ltp") or vix_daily["close"].iloc[-1]),
-                chain=with_live_quotes(client.option_chain(universe.index_key, f"{expiry:%Y-%m-%d}"), state),
-                expiry=datetime.combine(expiry, time()), fut_expiry=datetime.combine(fut.expiry_date, time()),
-                stocks=stocks, weights_source=wsrc, events=todays_events(now),
-            )
+            x = gather(now)
             streamable = feed.subs.all_keys()
             out = await asyncio.to_thread(desk.decision_cycle, x, lot_size, streamable)
             r = out.built.regime
@@ -161,8 +219,11 @@ async def main() -> None:
             log.exception("decision cycle failed; desk stays in its current positions")
 
     # A round can wait minutes for the head trader, so it runs as a task and this loop
-    # keeps marking positions and firing stops meanwhile. One round at a time.
+    # keeps marking positions and firing stops meanwhile. One round at a time; the feature
+    # clock runs alongside it.
     cycle_task: asyncio.Task | None = None
+    snap_task: asyncio.Task | None = None
+    last_snap: datetime | None = None
     while True:
         now = datetime.now(IST).replace(tzinfo=None)
         spot = (state.get(universe.index_key) or {}).get("ltp")
@@ -171,6 +232,11 @@ async def main() -> None:
         idle = cycle_task is None or cycle_task.done()
         if now.time() >= time(15, 20) and not desk.broker.open and idle:
             break
+        minute = now.replace(second=0, microsecond=0)
+        if (FEATURE_FROM <= now.time() <= FEATURE_UNTIL and now.second >= FEATURE_SECOND and minute != last_snap
+                and (snap_task is None or snap_task.done())):
+            last_snap = minute
+            snap_task = asyncio.create_task(snapshot(now))
         if pending and now >= pending[0] and idle:
             pending.pop(0)
             cycle_task = asyncio.create_task(run_round(now))

@@ -148,3 +148,18 @@ def test_missing_quote_does_not_fire_stops_or_kill_switch(inputs):
     # Forced flat still happens without quotes.
     closed = desk.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
     assert closed and closed[0].exit_reason == "time: forced flat"
+
+
+def test_extra_sections_reach_the_analysts(inputs):
+    seen = {}
+
+    def analyst(system, user, schema):
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        seen.setdefault("keys", set()).update(packet)
+        return "{}"
+
+    desk, book = make_desk(inputs, picking_trader("NO_TRADE"))
+    desk.analyst = analyst
+    desk.extra_sections = lambda built, x: {"HIST_OC": {"T": ["10:55"], "PCR_OI": [1.1]}}
+    desk.decision_cycle(inputs, lot_size=65, streamable=set(book))
+    assert "HIST_OC" in seen["keys"]
