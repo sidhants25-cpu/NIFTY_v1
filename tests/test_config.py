@@ -13,9 +13,10 @@ def test_dotenv_does_not_override_existing(tmp_path, monkeypatch):
     monkeypatch.delenv("NDESK_A")
 
 
-def test_constituent_weights_fall_back_to_file():
-    from desk.config import load_constituent_weights
+def test_events_and_groups_load_from_config():
+    from datetime import date
 
-    w = load_constituent_weights({"universe": {}})
-    assert w["HDFCBANK"] > w["SUNPHARMA"] > 0 and len(w) == 15
-    assert load_constituent_weights({"universe": {"constituent_weights": {"X": 1.0}}}) == {"X": 1.0}
+    from desk.config import load_events, load_groups
+
+    assert load_events(date(2026, 10, 28)) == [e for e in load_events() if str(e["date"]) == "2026-10-28"]
+    assert "HDFCBANK" in load_groups()["BANKS"]

@@ -20,12 +20,12 @@ closes. Watches live in the desk database (data/desk/desk.db), so a restart resu
 from __future__ import annotations
 
 import json
-import sqlite3
-import threading
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from desk.db import DeskDB, open_db
 
 OPS = ("<", ">", "crosses", "moves_by")
 STATUS = ("PROPOSED", "LIVE", "FIRED", "EXPIRED", "DROPPED")
@@ -76,17 +76,17 @@ def _side(v: float, thr: float) -> float:
 
 
 class Watches:
-    def __init__(self, path: str | Path, day: date):
-        self.path, self.day = Path(path), day.isoformat()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
-        self._lock = threading.RLock()
+    def __init__(self, db: str | Path | DeskDB, day: date):
+        """db: the desk database (shared with the board), or its path."""
+        self._dbh, self._owned = open_db(db)
+        self.path, self.day = self._dbh.path, day.isoformat()
+        self._db, self._lock = self._dbh.conn, self._dbh.lock
         with self._lock, self._db:
-            self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
 
     def close(self) -> None:
-        self._db.close()
+        if self._owned:
+            self._dbh.close()
 
     # --- storage -----------------------------------------------------------------------
 

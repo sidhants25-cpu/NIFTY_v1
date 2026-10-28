@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from datetime import datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-IST = ZoneInfo("Asia/Kolkata")
+from desk.clock import now_ist
+
 
 
 class MarketState:
@@ -71,7 +70,7 @@ class TickLog:
         self._last_flush = time.time()
         if not self._buf:
             return
-        day = datetime.now(IST).strftime("%Y-%m-%d")
+        day = now_ist().strftime("%Y-%m-%d")
         out = self.root / day
         out.mkdir(parents=True, exist_ok=True)
         n = self._parts[day]

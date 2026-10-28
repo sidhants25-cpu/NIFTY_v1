@@ -24,6 +24,7 @@ from desk.agents.desk import CycleResult
 from desk.agents.llm import Transport
 from desk.agents.mesh import Mesh
 from desk.agents.schemas import Action, Size
+from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.paper import PaperBroker, Position, exit_signal
 from desk.regime import Trend, allowed_strategies
@@ -121,11 +122,13 @@ class Desk:
         self.basis, self.rate = built.forward - built.spot, built.risk_free_rate
         if self.extra_sections:
             built.market.update(self.extra_sections(built, x))
+        levels = self.day.plan_levels() if self.day else None
+        if levels:
+            built.market["PLAN_LEVELS"] = levels
+        # The packet is complete: flatten it once for every reader this minute.
+        built.flat = flatten(built.market)
         if self.day:
-            self.day.update_scenarios(built.market, x.now)
-            levels = self.day.plan_levels()
-            if levels:
-                built.market["PLAN_LEVELS"] = levels
+            self.day.update_scenarios(built.market, x.now, values=built.flat)
         return built
 
     def open_ids(self) -> set[str]:

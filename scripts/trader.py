@@ -28,7 +28,8 @@ import sys
 from datetime import datetime
 
 from desk.agents.handoff import DESK_DIR, pending_requests, write_decision
-from desk.agents.schemas import AGENTS, TraderDecision
+from desk.agents.roles import AGENTS
+from desk.agents.schemas import TraderDecision
 from desk.agents.validator import AgentOutputError, foreign_numbers, packet_numbers, validate
 from desk.board import Board
 from desk.history import SnapshotLog

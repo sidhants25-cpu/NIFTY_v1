@@ -18,7 +18,7 @@ class Bias(str, Enum):
     NEUTRAL = "NEUTRAL"
 
 
-class _Strict(BaseModel):
+class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
@@ -39,11 +39,9 @@ class Kind(str, Enum):
 
 # Kinds an analyst may post from its own reply; the rest belong to the lead, the head trader or Python.
 ANALYST_KINDS = {Kind.OBS, Kind.CLAIM, Kind.SUPPORT, Kind.CHALLENGE, Kind.ASK, Kind.ANSWER}
-# Who can be addressed on the board.
-AGENTS = ("price", "chain", "vol", "breadth", "devil", "lead", "opus")
 
 
-class Note(_Strict):
+class Note(Strict):
     """A message an analyst posts to the board. Python adds id, time and snapshot."""
     k: Kind
     to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, devil, lead, opus), or null for the whole desk")
@@ -52,7 +50,7 @@ class Note(_Strict):
     say: str = Field(max_length=400, description="the point and its reason; numbers only if copied from the packet")
 
 
-class Hypothesis(_Strict):
+class Hypothesis(Strict):
     text: str = Field(max_length=200, description="what you expect; numbers only if copied")
     kill_ref: str = Field(description="feature id whose change would prove it wrong")
 
@@ -70,7 +68,7 @@ class OnFire(str, Enum):
     ASK = "ASK"                  # wake me and ask `ask`
 
 
-class WatchProposal(_Strict):
+class WatchProposal(Strict):
     """A tripwire for Python to check every minute (desk.watches). No numbers: the threshold is
     another feature, read live (e.g. PX.SPOT < PX.VWAP, or OC.PCR_OI crosses ...)."""
     feature: str = Field(description="numeric feature id to watch")
@@ -81,7 +79,7 @@ class WatchProposal(_Strict):
     note: str = Field(default="", max_length=120, description="why this matters")
 
 
-class AnalystBase(_Strict):
+class AnalystBase(Strict):
     conviction: Conviction
     evidence: list[str] = Field(description="feature ids from the packet that support the view", min_length=1)
     rationale: str = Field(max_length=600, description="Plain words. Any number must be copied from the packet.")
@@ -147,13 +145,13 @@ class ThreadStatus(str, Enum):
     ESCALATED = "ESCALATED"
 
 
-class ThreadUpdate(_Strict):
+class ThreadUpdate(Strict):
     thread: str = Field(description="thread id (the id of its first message)")
     status: ThreadStatus
     state: str = Field(max_length=160, description="one line: where the thread stands; both positions if unresolved")
 
 
-class LeadReport(_Strict):
+class LeadReport(Strict):
     """The desk lead (chief of staff). It summarises and chases; it does not trade or judge the plan."""
     desk_so_far: str = Field(max_length=600, description="one paragraph: the day on the desk so far (replaces the last)")
     threads: list[ThreadUpdate] = Field(default_factory=list, max_length=6)
@@ -170,13 +168,13 @@ class Action(str, Enum):
     EXIT_REQUEST = "EXIT_REQUEST"
 
 
-class InvalCondition(_Strict):
+class InvalCondition(Strict):
     feature: str = Field(description="numeric feature id")
     op: str = Field(pattern="^[<>]$")
     threshold: str = Field(description="a numeric feature id, or a number copied from the packet")
 
 
-class TraderDecision(_Strict):
+class TraderDecision(Strict):
     action: Action
     candidate_id: str | None = Field(description="exact id from the candidate table (ENTER) or open position (EXIT_REQUEST)")
     size_choice: Size

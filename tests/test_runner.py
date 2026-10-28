@@ -316,3 +316,13 @@ def test_head_trader_sees_the_book(inputs):
     assert b["ROOM_TO_STOP"] == pytest.approx(20000 + b["DAY_PNL"], abs=0.01)
     assert b["TO_TARGET"] == 11500.0 and b["OPEN"][held]["WORST_CASE"] == desk.state.open[0].max_loss
     assert seen[-1]["HEADER"]["ENTRIES"] == "OPEN"
+
+
+def test_prepare_flattens_the_finished_packet_once(inputs, tmp_path):
+    from desk.agents.validator import flatten
+    from tests.test_daycontext import PLAN, _ctx
+
+    desk, _ = make_desk(inputs, picking_trader("NO_TRADE"))
+    desk.day = _ctx(tmp_path, {**PLAN, "for": inputs.now.date().isoformat()})
+    built = desk.prepare(inputs)
+    assert built.flat == flatten(built.market) and "PLAN_LEVELS.LEVELS" in built.flat

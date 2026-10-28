@@ -168,9 +168,19 @@ def oi_walls(chain: pd.DataFrame, top: int = 3, spot: float | None = None,
     }
 
 
+def nearest(strikes, x: float) -> float:
+    """The strike closest to x."""
+    strikes = np.asarray(strikes, dtype=float)
+    return float(strikes[np.argmin(np.abs(strikes - x))])
+
+
+def strike_step(strikes) -> float:
+    """The usual gap between listed strikes (the most common difference)."""
+    return float(pd.Series(np.sort(pd.unique(np.asarray(strikes, dtype=float)))).diff().dropna().mode().iloc[0])
+
+
 def atm_strike(chain: pd.DataFrame, spot: float) -> float:
-    strikes = chain["strike"].unique()
-    return float(strikes[np.argmin(np.abs(strikes - spot))])
+    return nearest(chain["strike"].unique(), spot)
 
 
 def straddle_expected_move(chain: pd.DataFrame, spot: float) -> dict[str, float]:
@@ -197,6 +207,25 @@ def skew_25d(chain: pd.DataFrame) -> float:
     return float(iv[(put_k, "PE")] - iv[(call_k, "CE")])
 
 
-def bid_ask_spread_pct(chain: pd.DataFrame) -> pd.Series:
-    mid = (chain["bid"] + chain["ask"]) / 2
-    return ((chain["ask"] - chain["bid"]) / mid * 100).where(mid > 0)
+def chain_summary(chain: pd.DataFrame, spot: float, t: float, r: float, wall_mult: float,
+                  top: int = 3) -> dict:
+    """The chain block the morning brief and the live desk both read, computed one way:
+    local IV and greeks on the parity forward, PCR, max pain, the straddle's expected move,
+    OI walls ranked only within `wall_mult` x the expected move of spot, ATM IV (local, and
+    the vendor's for comparison) and the 25-delta skew (None when it cannot be solved)."""
+    ch, fwd = with_local_greeks(chain, spot, t, r)
+    em = straddle_expected_move(ch, spot)
+    window = wall_mult * em["expected_move"]
+    walls = oi_walls(ch, top=top, spot=spot, window=window)
+    atm = ch[ch["strike"] == em["atm_strike"]]
+    try:
+        skew = skew_25d(ch)
+    except (KeyError, ValueError, IndexError):
+        skew = None
+    return {
+        "chain": ch, "forward": fwd, "pcr": pcr(ch), "max_pain": max_pain(ch), "em": em,
+        "wall_window": window, "call_walls": walls["call_walls"], "put_walls": walls["put_walls"],
+        "atm_iv": float(atm["iv"].mean()),
+        "atm_iv_vendor": float(atm["iv_vendor"].mean()) if atm["iv_vendor"].notna().any() else None,
+        "skew": skew,
+    }

@@ -11,6 +11,7 @@ from urllib.parse import quote
 import pandas as pd
 
 from desk.brief import flows
+from desk.marketdata import candles
 from desk.upstox.client import UpstoxClient, _candles_df
 from desk.upstox.instruments import Universe
 
@@ -38,26 +39,14 @@ class BriefInputs:
 
 
 def daily(client: UpstoxClient, key: str, now: datetime, lookback_days: int) -> pd.DataFrame:
-    """Completed daily candles plus today's (the historical endpoint stops at yesterday)."""
-    hist = client.historical_candles(key, "days", 1, (now - timedelta(days=1)).date(),
-                                     (now - timedelta(days=lookback_days)).date())
-    try:
-        today = client.intraday_candles(key, "days", 1)
-    except Exception:  # before the open there is no intraday bar
-        today = hist.iloc[0:0]
-    df = pd.concat([hist, today]) if not today.empty else hist
+    """Completed daily candles plus today's, one row per date."""
+    df = candles(client, key, "days", 1, now, lookback_days)
     df = df.assign(date=pd.to_datetime(df["ts"]).dt.date)
     return df.drop_duplicates("date", keep="last").sort_values("ts").reset_index(drop=True)
 
 
 def five_min(client: UpstoxClient, key: str, now: datetime, lookback_days: int = 7) -> pd.DataFrame:
-    hist = client.historical_candles(key, "minutes", 5, (now - timedelta(days=1)).date(),
-                                     (now - timedelta(days=lookback_days)).date())
-    try:
-        today = client.intraday_candles(key, "minutes", 5)
-    except Exception:
-        today = hist.iloc[0:0]
-    return pd.concat([hist, today]).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+    return candles(client, key, "minutes", 5, now, lookback_days)
 
 
 def collect(client: UpstoxClient, universe: Universe, shares: dict[str, float], now: datetime,

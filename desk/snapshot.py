@@ -11,13 +11,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, time
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
+from desk.bars import resample
+from desk.clock import parse_hhmm
 from desk.features import breadth as br
 from desk.features import futures as fu
 from desk.features import indicators as ind
 from desk.features import options as op
+from desk.features.baseline import DailyBaseline, daily_baseline, pctl_rank
 from desk.regime import Regime, Snapshot, classify
 
 EXPIRY_TIME = time(15, 30)
@@ -40,6 +42,9 @@ class Inputs:
     events: list[dict]             # [{"name":..., "time": "HH:MM"}] for today
     groups: dict[str, list[str]] = field(default_factory=dict)   # e.g. {"BANKS": [...]} (config/sectors.yaml)
     health: dict | None = None     # DATA section: input ages and section status (desk.marketdata.data_health)
+    # The session's fixed numbers (desk.features.baseline), computed once at startup by the live
+    # desk; built from spot_daily, vix_daily and fut_5m when not given.
+    baseline: DailyBaseline | None = None
 
 
 @dataclass
@@ -57,6 +62,9 @@ class Built:
     chain: pd.DataFrame            # x.chain with locally solved iv/greeks (+ *_vendor columns)
     forward: float                 # put-call-parity forward for the trading expiry
     risk_free_rate: float
+    # The market packet flattened to dotted ids, once per snapshot (desk.runner.Desk.prepare sets
+    # it after the live sections are added); readers take it instead of flattening again.
+    flat: dict[str, Any] = field(default_factory=dict)
 
 
 def _today(df: pd.DataFrame, now: datetime) -> pd.DataFrame:
@@ -69,20 +77,6 @@ def _before_today(df: pd.DataFrame, now: datetime) -> pd.DataFrame:
     return df[ts.dt.date < now.date()]
 
 
-def _resample(df: pd.DataFrame, rule: str) -> pd.DataFrame:
-    d = df.set_index(pd.to_datetime(df["ts"]))
-    out = d.resample(rule, label="left", closed="left").agg(
-        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
-    return out.reset_index().rename(columns={"index": "ts"})
-
-
-def _walls(chain: pd.DataFrame, spot: float, window: float) -> tuple[dict, dict, list[float], list[float]]:
-    w = op.oi_walls(chain, top=3, spot=spot, window=window)
-    calls = {f"CALL_WALL_{i + 1}": k for i, k in enumerate(w["call_walls"])}
-    puts = {f"PUT_WALL_{i + 1}": k for i, k in enumerate(w["put_walls"])}
-    return calls, puts, w["call_walls"], w["put_walls"]
-
-
 def build(x: Inputs, regime_cfg: dict) -> Built:
     now = x.now
     spot_today = _today(x.spot_5m, now)
@@ -93,7 +87,7 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     # --- price / futures -----------------------------------------------------------
     closes = x.spot_5m["close"]
     ema9, ema21, ema50 = (float(ind.ema(closes, n).iloc[-1]) for n in (9, 21, 50))
-    adx15 = float(ind.adx(_resample(x.spot_5m, "15min")).iloc[-1])
+    adx15 = float(ind.adx(resample(x.spot_5m, 15)).iloc[-1])
     fut_vwap = float(ind.session_vwap(fut_today).iloc[-1])
     vwap = fut_vwap - (fut - spot)            # futures VWAP shifted by the live basis
     or_high, or_low = ind.opening_range(spot_today, minutes=15)
@@ -101,14 +95,11 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     session_start = pd.Timestamp(spot_today["ts"].iloc[0]).tz_localize(None)
     or_complete = pd.Timestamp(now) - session_start >= pd.Timedelta(minutes=15)
 
-    prev = x.spot_daily.iloc[-1]
-    cpr = ind.cpr(float(prev["high"]), float(prev["low"]), float(prev["close"]))
-    fut_prev = _before_today(x.fut_5m, now)
-    fut_prev_close = float(fut_prev["close"].iloc[-1])
-    fut_prev_oi = float(fut_prev["oi"].iloc[-1])
+    base = x.baseline or daily_baseline(x.spot_daily, x.vix_daily, _before_today(x.fut_5m, now))
+    cpr = base.cpr
     fut_oi = float(fut_today["oi"].iloc[-1])
-    price_chg = (fut / fut_prev_close - 1) * 100
-    oi_chg = (fut_oi / fut_prev_oi - 1) * 100 if fut_prev_oi else 0.0
+    price_chg = (fut / base.fut_prev_close - 1) * 100
+    oi_chg = (fut_oi / base.fut_prev_oi - 1) * 100 if base.fut_prev_oi else 0.0
     buildup = fu.classify_buildup(price_chg, oi_chg).value
     fut_days = max((datetime.combine(x.fut_expiry.date(), EXPIRY_TIME) - now).total_seconds() / 86400, 1e-6)
     basis = fu.basis(fut, spot, fut_days)
@@ -117,35 +108,24 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     expiry_dt = datetime.combine(x.expiry.date(), EXPIRY_TIME)
     t_years = op.year_fraction(now, expiry_dt)
     rate = regime_cfg["pricing"]["risk_free_rate"]
-    ch, forward = op.with_local_greeks(x.chain, spot, t_years, rate)
-    strikes = np.sort(ch["strike"].unique())
-    step = float(pd.Series(strikes).diff().dropna().mode().iloc[0])
-    pcr = op.pcr(ch)
-    mp = op.max_pain(ch)
-    em = op.straddle_expected_move(ch, spot)
-    wall_window = regime_cfg["positioning"]["wall_window_em_mult"] * em["expected_move"]
-    calls, puts, call_list, put_list = _walls(ch, spot, wall_window)
-    atm = em["atm_strike"]
-    atm_rows = ch[ch["strike"] == atm]
-    atm_iv_pct = float(atm_rows["iv"].mean())
-    atm_iv_vendor = float(atm_rows["iv_vendor"].mean()) if atm_rows["iv_vendor"].notna().any() else None
-    skew = op.skew_25d(ch)
+    cs = op.chain_summary(x.chain, spot, t_years, rate, regime_cfg["positioning"]["wall_window_em_mult"])
+    ch, forward, pcr, mp, em, skew = cs["chain"], cs["forward"], cs["pcr"], cs["max_pain"], cs["em"], cs["skew"]
+    step = op.strike_step(ch["strike"])
+    call_list, put_list = cs["call_walls"], cs["put_walls"]
+    calls = {f"CALL_WALL_{i + 1}": k for i, k in enumerate(call_list)}
+    puts = {f"PUT_WALL_{i + 1}": k for i, k in enumerate(put_list)}
+    atm, atm_iv_pct, atm_iv_vendor = em["atm_strike"], cs["atm_iv"], cs["atm_iv_vendor"]
 
     # --- volatility -----------------------------------------------------------------
-    vix_hist = x.vix_daily["close"].astype(float)
-    vix_prev = float(vix_hist.iloc[-1])
-    vix_chg = (x.vix_now / vix_prev - 1) * 100
-    window = vix_hist.iloc[-252:]
-    iv_pctl = float((window <= x.vix_now).mean() * 100)
-    rv20 = float(ind.realized_vol_cc(x.spot_daily["close"], 20).iloc[-1])
-    rv10 = float(ind.realized_vol_cc(x.spot_daily["close"], 10).iloc[-1])
-    forecast_vol = 0.5 * rv10 + 0.5 * rv20
+    vix_chg = (x.vix_now / base.vix_prev - 1) * 100
+    iv_pctl = pctl_rank(base.vix_year, x.vix_now)
+    rv10, rv20, forecast_vol = base.rv10, base.rv20, base.forecast_vol
     vrp = atm_iv_pct - rv20 * 100
     bbw = ind.bollinger_width(closes)
     squeeze = bool(ind.percentile_rank(bbw.dropna(), min(75, len(bbw.dropna()))).iloc[-1] <= 20)
 
     # --- breadth --------------------------------------------------------------------
-    prev_index_close = float(prev["close"])
+    prev_index_close = base.prev_close
     b = br.breadth(x.stocks, prev_index_close)
     contrib = br.contributions(x.stocks, prev_index_close).head(5)
     groups = {}
@@ -157,7 +137,7 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
 
     # --- calendar -------------------------------------------------------------------
     is_expiry_day = x.expiry.date() == now.date()
-    upcoming = [e for e in x.events if now.time() <= _hhmm(e["time"]) <= SESSION_END]
+    upcoming = [e for e in x.events if now.time() <= parse_hhmm(e["time"]) <= SESSION_END]
     event_risk = bool(upcoming)
 
     snap = Snapshot(
@@ -176,7 +156,7 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
             "ADX_15M": adx15, "OR_HIGH": or_high, "OR_LOW": or_low,
             "OR_BREAK": "ABOVE" if spot > or_high else "BELOW" if spot < or_low else "INSIDE",
             "OR_COMPLETE": or_complete,
-            "PREV_HIGH": float(prev["high"]), "PREV_LOW": float(prev["low"]), "PREV_CLOSE": prev_index_close,
+            "PREV_HIGH": base.prev_high, "PREV_LOW": base.prev_low, "PREV_CLOSE": prev_index_close,
             "CPR_PIVOT": cpr["pivot"], "CPR_BC": cpr["bc"], "CPR_TC": cpr["tc"],
             "FUT_PRICE_CHG_PCT": price_chg, "FUT_OI_CHG_PCT": oi_chg, "FUT_BUILDUP": buildup,
             "BASIS_PTS": basis["basis_pts"], "BASIS_ANNUALISED_PCT": basis["basis_annualised_pct"],
@@ -212,8 +192,3 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
         market["DATA"] = x.health
     return Built(snap, regime, market, spot, atm_iv_pct / 100, forecast_vol, t_years,
                  em["expected_move"], step, is_expiry_day, ch, forward, rate)
-
-
-def _hhmm(s: str) -> time:
-    h, m = s.split(":")
-    return time(int(h), int(m))

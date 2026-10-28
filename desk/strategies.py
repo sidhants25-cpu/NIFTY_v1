@@ -23,14 +23,12 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, field, replace
 from itertools import product
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yaml
 
-from desk.config import ROOT
 from desk.costs import load_costs, order_charges, slippage  # noqa: F401  (load_costs re-exported)
+from desk.features.options import atm_strike
 
 STRATEGY_NAMES = {
     "S1": "Iron condor",
@@ -134,11 +132,6 @@ def make_leg(chain: pd.DataFrame, strike: float, side: str, action: str) -> Leg 
 def strikes_by_delta(chain: pd.DataFrame, side: str, lo: float, hi: float) -> list[float]:
     legs = chain[(chain["side"] == side) & chain["delta"].abs().between(lo, hi)]
     return sorted(legs["strike"].astype(float).tolist())
-
-
-def nearest_strike(chain: pd.DataFrame, x: float) -> float:
-    strikes = chain["strike"].unique().astype(float)
-    return float(strikes[np.argmin(np.abs(strikes - x))])
 
 
 # --- payoff analytics ----------------------------------------------------------
@@ -294,7 +287,7 @@ def gen_iron_condor(chain, expiry, step, short_delta=(0.15, 0.22), wings=(100, 1
 
 
 def gen_iron_fly(chain, expiry, step, spot, expected_move):
-    atm = nearest_strike(chain, spot)
+    atm = atm_strike(chain, spot)
     out = []
     for adj in (-step, 0, step):
         w = max(step, round((expected_move + adj) / step) * step)
@@ -332,7 +325,7 @@ def gen_credit_spreads(chain, expiry, step, direction, short_delta=(0.18, 0.28),
 
 
 def gen_long_vol(chain, expiry, step, spot):
-    atm = nearest_strike(chain, spot)
+    atm = atm_strike(chain, spot)
     out = [_cand("S5", "LONG_VOL", expiry, [make_leg(chain, atm, "CE", "BUY"), make_leg(chain, atm, "PE", "BUY")])]
     for kc, kp in zip(strikes_by_delta(chain, "CE", 0.27, 0.34), reversed(strikes_by_delta(chain, "PE", 0.27, 0.34))):
         out.append(_cand("S5", "LONG_VOL", expiry, [make_leg(chain, kc, "CE", "BUY"), make_leg(chain, kp, "PE", "BUY")]))

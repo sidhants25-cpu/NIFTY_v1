@@ -79,3 +79,38 @@ def test_quote_book_falls_back_to_rest_while_the_feed_is_down():
     assert q("L") == (10.0, 11.0) and q.source() == "STALE"
     live[0] = True
     assert q("L") == (10.0, 11.0) and q.source() == "FEED"
+
+
+def test_candles_add_today_and_tolerate_no_bar_before_the_open():
+    from desk.marketdata import candles
+
+    hist = pd.DataFrame({"ts": pd.to_datetime(["2026-10-27 09:15", "2026-10-27 09:20"]), "close": [1.0, 2.0]})
+    today = pd.DataFrame({"ts": pd.to_datetime(["2026-10-28 09:15"]), "close": [3.0]})
+
+    class Client:
+        def __init__(self, today):
+            self.today = today
+
+        def historical_candles(self, key, unit, interval, to, frm):
+            assert (to, frm) == (date(2026, 10, 27), date(2026, 10, 21))
+            return hist
+
+        def intraday_candles(self, key, unit, interval):
+            if self.today is None:
+                raise RuntimeError("no intraday bar yet")
+            return self.today
+
+    assert list(candles(Client(today), "K", "minutes", 5, NOW, 7)["close"]) == [1.0, 2.0, 3.0]
+    assert list(candles(Client(today), "K", "minutes", 5, NOW, 7, include_today=False)["close"]) == [1.0, 2.0]
+    assert list(candles(Client(None), "K", "minutes", 5, NOW, 7)["close"]) == [1.0, 2.0]
+
+
+def test_clock_helpers():
+    from datetime import time
+
+    from desk.clock import hhmm, naive_ist, parse_hhmm
+
+    aware = pd.Series(pd.to_datetime(["2026-10-28T09:15:00+05:30"]))
+    assert naive_ist(aware).iloc[0] == pd.Timestamp("2026-10-28 09:15")
+    assert naive_ist(pd.Timestamp("2026-10-28T03:45:00Z")) == pd.Timestamp("2026-10-28 09:15")
+    assert parse_hhmm("14:30") == time(14, 30) and hhmm(time(9, 5)) == "09:05"

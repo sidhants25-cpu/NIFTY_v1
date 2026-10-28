@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from desk.db import DeskDB, open_db
 
 MAX_ASKS_PER_HOUR = 3
 THREAD_STATUS = ("OPEN", "SETTLED", "UNRESOLVED", "ESCALATED")
@@ -47,20 +48,18 @@ class ThreadLimit(ValueError):
 
 
 class Board:
-    def __init__(self, path: str | Path, day: date, export_dir: str | Path | None = None):
-        self.path, self.day = Path(path), day.isoformat()
+    def __init__(self, db: str | Path | DeskDB, day: date, export_dir: str | Path | None = None):
+        """db: the desk database, or its path (then the board opens its own connection)."""
+        self._dbh, self._owned = open_db(db)
+        self.path, self.day = self._dbh.path, day.isoformat()
         self.export = Path(export_dir) / f"{self.day}.jsonl" if export_dir else None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Analysts post from worker threads; one connection, serialised by the lock.
-        self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
-        self._db.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        self._db, self._lock = self._dbh.conn, self._dbh.lock
         with self._lock, self._db:
-            self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
 
     def close(self) -> None:
-        self._db.close()
+        if self._owned:
+            self._dbh.close()
 
     # --- messages --------------------------------------------------------------------
 

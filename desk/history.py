@@ -32,11 +32,12 @@ def snapshot_id(t: datetime) -> str:
     return f"S{t:%H%M}"
 
 
-def _leaves(market: dict) -> dict[str, Any]:
-    """Scalar leaves only, keyed by dotted id; HIST_* sections are not logged (they are derived)."""
-    flat = flatten({k: v for k, v in market.items() if not k.startswith("HIST_")})
+def _leaves(market: dict, values: dict | None = None) -> dict[str, Any]:
+    """Scalar leaves only, keyed by dotted id; HIST_* sections are not logged (they are derived).
+    `values`: the market already flattened (Built.flat), if the caller has it."""
+    flat = values if values is not None else flatten(market)
     return {k: v for k, v in flat.items()
-            if isinstance(v, (int, float, str, bool)) or v is None}
+            if not k.startswith("HIST_") and (isinstance(v, (int, float, str, bool)) or v is None)}
 
 
 class SnapshotLog:
@@ -49,10 +50,10 @@ class SnapshotLog:
                     rec = json.loads(line)
                     self.items.append({"id": rec["id"], "t": datetime.fromisoformat(rec["t"]), "v": rec["v"]})
 
-    def append(self, t: datetime, market: dict) -> str:
+    def append(self, t: datetime, market: dict, values: dict | None = None) -> str:
         t = t.replace(second=0, microsecond=0)
         sid = snapshot_id(t)
-        rec = {"id": sid, "t": t, "v": _leaves(market)}
+        rec = {"id": sid, "t": t, "v": _leaves(market, values)}
         if self.items and self.items[-1]["id"] == sid:
             self.items[-1] = rec           # a second build in the same minute replaces the first
         else:

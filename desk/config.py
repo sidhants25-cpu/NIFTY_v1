@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -60,16 +61,20 @@ def load_free_float_shares(path: str | Path | None = None) -> dict[str, float]:
         workbook.close()
 
 
-def load_constituent_weights(cfg: dict) -> dict[str, float]:
-    """Index weights in %: settings universe.constituent_weights, else config/constituent_weights.yaml."""
-    weights = cfg.get("universe", {}).get("constituent_weights")
-    if weights:
-        return weights
-    path = ROOT / "config" / "constituent_weights.yaml"
+def load_events(day: date | None = None) -> list[dict]:
+    """Scheduled events (config/events.yaml), all of them or only those on `day`."""
+    with open(ROOT / "config" / "events.yaml") as fh:
+        events = (yaml.safe_load(fh) or {}).get("events") or []
+    return events if day is None else [e for e in events if str(e["date"]) == day.isoformat()]
+
+
+def load_groups() -> dict[str, list[str]]:
+    """Constituent groups for BR.<GROUP> vs BR.REST (config/sectors.yaml)."""
+    path = ROOT / "config" / "sectors.yaml"
     if not path.exists():
         return {}
     with open(path) as fh:
-        return yaml.safe_load(fh) or {}
+        return {k.upper(): list(v) for k, v in (yaml.safe_load(fh) or {}).items()}
 
 
 def access_token() -> str:

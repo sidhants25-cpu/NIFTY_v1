@@ -21,14 +21,13 @@ import re
 from datetime import datetime
 from typing import Any
 
+from desk.agents.roles import STANCE
 from desk.agents.validator import flatten
 from desk.board import Board, ThreadLimit
 from desk.history import SnapshotLog
 
 log = logging.getLogger(__name__)
 
-# The view field that is the agent's stance in its notebook and on the tape.
-STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend"}
 CHANGES_KEPT = 20
 SKIP_IN_CHANGES = ("HIST_", "DATA", "DESK")
 MSG_ID = re.compile(r"^m\d+$")
@@ -57,9 +56,11 @@ class Mesh:
 
     # --- what an agent sees ----------------------------------------------------------
 
-    def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "HEARTBEAT") -> dict:
+    def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "HEARTBEAT",
+             values: dict | None = None) -> dict:
+        """`values`: the market already flattened (Built.flat), if the caller has it."""
         nb = self.board.notebook(role)
-        now_values = flatten(market)
+        now_values = values if values is not None else flatten(market)
         out: dict[str, Any] = {"WAKE": wake}
         if nb.get("mandate"):
             out["MANDATE"] = nb["mandate"]

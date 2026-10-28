@@ -12,10 +12,12 @@ import logging
 import os
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import Field, ValidationError
 
 from desk.agents.llm import ClaudeCodeTransport, ClaudeTransport, Transport
+from desk.agents.schemas import Conviction, Strict
 from desk.agents.validator import AgentOutputError, flatten, foreign_numbers, packet_numbers
+from desk.strategies import STRATEGY_NAMES
 
 log = logging.getLogger(__name__)
 
@@ -28,8 +30,7 @@ LIVE_FEATURES = {
     "BR_SUMMARY.PCT_ADVANCING": "weighted % of constituents up",
     "BR_SUMMARY.PCT_ABOVE_VWAP": "weighted % of constituents above VWAP",
 }
-STRATEGIES = {"S1": "iron condor", "S2": "iron butterfly", "S3": "debit spread", "S4": "credit spread",
-              "S5": "long straddle/strangle", "S7": "opening-range breakout debit spread"}
+STRATEGIES = {k: v.lower() for k, v in STRATEGY_NAMES.items()}
 
 
 class Lean(str, Enum):
@@ -37,12 +38,6 @@ class Lean(str, Enum):
     BEAR = "BEAR"
     NEUTRAL = "NEUTRAL"
     MIXED = "MIXED"
-
-
-class Conviction(str, Enum):
-    LOW = "LOW"
-    MED = "MED"
-    HIGH = "HIGH"
 
 
 class Kind(str, Enum):
@@ -56,32 +51,23 @@ class Op(str, Enum):
     GT = ">"
 
 
-class Strategy(str, Enum):
-    S1 = "S1"
-    S2 = "S2"
-    S3 = "S3"
-    S4 = "S4"
-    S5 = "S5"
-    S7 = "S7"
+# The strategy codes the engine builds (desk.strategies), as an enum for the plan's schema.
+Strategy = Enum("Strategy", {k: k for k in STRATEGY_NAMES}, type=str)
 
 
-class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class Level(_Strict):
+class Level(Strict):
     ref: str = Field(description="dotted id of a numeric value in the packet, e.g. 'SPOT.LAST.LOW'")
     kind: Kind
     note: str = Field(max_length=80)
 
 
-class Condition(_Strict):
+class Condition(Strict):
     feature: str = Field(description="one of the live round features listed in the instructions")
     op: Op
     ref: str = Field(description="dotted id of the numeric packet value used as the threshold")
 
 
-class Scenario(_Strict):
+class Scenario(Strict):
     id: str = Field(max_length=12, description="short upper-case id, e.g. 'DOWN_BREAK'")
     when: list[Condition] = Field(min_length=1, max_length=3, description="all must hold")
     favour: list[Strategy] = Field(max_length=4)
@@ -89,7 +75,7 @@ class Scenario(_Strict):
     note: str = Field(max_length=160)
 
 
-class DayPlan(_Strict):
+class DayPlan(Strict):
     lean: Lean
     conviction: Conviction
     thesis: str = Field(max_length=300)
