@@ -335,7 +335,7 @@ class Conductor:
         tried = self.board.get("tried", {})
         self.board.put("tried", {**tried, **{r: now.isoformat(timespec="seconds") for r in roles}})
         read_upto = self.board.get("read_upto", {})
-        self.board.put("read_upto", {**read_upto, **{r: self.board.last_n() for r in roles}})
+        shown = self.board.last_n()
         packets = {}
         for r in roles:
             p = round_floats(section_packet(market, r))
@@ -358,6 +358,10 @@ class Conductor:
 
         with ThreadPoolExecutor(max_workers=len(roles)) as pool:
             views = dict(pool.map(run, roles))
+        # Only an accepted reply marks the board read: an agent that abstained is woken again
+        # by the questions it was shown and did not answer.
+        answered = [r for r in roles if isinstance(views[r], dict)]
+        self.board.put("read_upto", {**self.board.get("read_upto", {}), **{r: shown for r in answered}})
         values = self._values(market)
         before_opening = not self.board.get("opening_opus")
         for r in roles:

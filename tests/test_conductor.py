@@ -242,3 +242,14 @@ def test_a_refresh_waits_for_the_running_review_instead_of_calling_twice(tmp_pat
     release.set()
     t1.join(5), t2.join(5)
     assert d.called().count("price") == 1              # the refresh found a fresh read and skipped it
+
+
+def test_an_agent_that_abstained_is_asked_again(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    c.board.post("price", "ASK", "Are puts still being written?", at("10:00"), to="chain")
+    d.abstain.add("chain")
+    assert "chain" in minute(c, snaps, day, "10:01").woken
+    d.abstain.discard("chain")
+    assert any(r.startswith("ASK") for r in minute(c, snaps, day, "10:02").woken.get("chain", []))
+    assert "chain" not in minute(c, snaps, day, "10:03").woken                    # answered: not again
