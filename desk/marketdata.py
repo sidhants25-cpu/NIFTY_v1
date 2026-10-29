@@ -21,7 +21,6 @@ import pandas as pd
 from desk.bars import BarBuilder, resample
 from desk.clock import naive_ist
 from desk.store import MarketState
-from desk.paper import valid_quote
 
 # Seconds after which an input counts as stale (overridable in settings feed.stale_after_s).
 STALE_AFTER_S = {"spot": 10, "futures": 10, "vix": 10, "option_oi": 180, "chain_rest": 360,
@@ -63,8 +62,7 @@ def overlay_live(chain: pd.DataFrame, state: MarketState, oi_max_age_s: float = 
     for i, key in chain["instrument_key"].items():
         t = state.get(key) or {}
         for col in ("bid", "ask", "ltp"):
-            age = state.price_age_s(key) if col == "ltp" else state.quote_age_s(key)
-            if t.get(col) is not None and age <= STALE_AFTER_S["spot"]:
+            if t.get(col):
                 chain.at[i, col] = t[col]
         if t.get("oi") is not None and state.oi_age_s(key) <= oi_max_age_s:
             chain.at[i, "oi"] = t["oi"]
@@ -75,7 +73,7 @@ def overlay_live(chain: pd.DataFrame, state: MarketState, oi_max_age_s: float = 
 class QuoteBook:
     """Bid/ask for marking and exits. While the feed is live, its quotes; when it is down,
     REST quotes for the open legs (`refresh`, from a worker thread) while they are fresh;
-    otherwise (0, 0), an unavailable quote that execution must never fill."""
+    otherwise the last quote the feed gave, so a dead feed never reads as a zero price."""
 
     def __init__(self, state: MarketState, feed_live: Callable[[], bool], rest_max_age_s: float = 30.0,
                  clock: Callable[[], float] = time.time):
@@ -88,12 +86,11 @@ class QuoteBook:
         return float(t.get("bid") or 0.0), float(t.get("ask") or 0.0)
 
     def __call__(self, key: str) -> tuple[float, float]:
-        if not self.feed_live() or self.state.quote_age_s(key) > self.rest_max_age_s:
+        if not self.feed_live():
             with self._lock:
                 r = self._rest.get(key)
-            if r and valid_quote(r[0], r[1]) and self._clock() - r[2] <= self.rest_max_age_s:
+            if r and r[0] > 0 and r[1] > 0 and self._clock() - r[2] <= self.rest_max_age_s:
                 return r[0], r[1]
-            return 0.0, 0.0
         return self._feed(key)
 
     def source(self) -> str:
@@ -115,7 +112,7 @@ class QuoteBook:
         with self._lock:
             self._rest = {k: v for k, v in self._rest.items() if k in keys}
             for k, q in got.items():
-                if q.get("bid") is not None and q.get("ask") is not None and valid_quote(float(q['bid']), float(q['ask'])):
+                if q.get("bid") and q.get("ask"):
                     self._rest[k] = (float(q["bid"]), float(q["ask"]), now)
                     n += 1
         return n
@@ -146,7 +143,7 @@ def data_health(state: MarketState, bars: BarBuilder, chain_age_s: float, now: d
         "FUT_AGE_S": state.price_age_s(fut_key),
         "VIX_AGE_S": state.price_age_s(vix_key),
         "CHAIN_REST_AGE_S": chain_age_s,
-        "OPTION_OI_AGE_S": max((state.oi_age_s(k) for k in option_keys), default=float("inf")),
+        "OPTION_OI_AGE_S": min((state.oi_age_s(k) for k in option_keys), default=float("inf")),
         "STOCKS_MAX_AGE_S": max((state.price_age_s(k) for k in stock_keys), default=float("inf")),
     }
     last_bar = bars.last_minute(spot_key)

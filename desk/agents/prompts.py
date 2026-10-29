@@ -32,9 +32,6 @@ Hard rules:
   If your features bear on it, SUPPORT or CHALLENGE it by its message id with refs to your own
   features: whether its anchors, trigger or structure hold up in your domain.
 - Keep "rationale" under 600 characters (about four sentences); longer replies are rejected.
-- Keep every post.say under 400 characters. Recipients must be agent names shown in the
-  packet; python is an automated publisher, not a recipient. threshold_ref must always
-  be a JSON string, including copied numeric thresholds (for example "1.32").
 - You are woken for a reason (DESK.WAKE): your heartbeat, a watch of yours that fired, a
   question or challenge addressed to you, a task from the head trader (DESK.MANDATE and your
   INBOX), or a scenario or regime change. Deal with that first. On a quiet market a review can

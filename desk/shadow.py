@@ -131,7 +131,7 @@ class ShadowBook:
                     reason = "idea invalidation holds" if part == "inval" else "idea target holds"
             if quoted or flat:
                 reason = exit_reason(pos) if flat else reason or exit_reason(pos)
-            if reason and quoted:
+            if reason and (quoted or flat):
                 b = self._broker()
                 b.open.append(pos)
                 b.exit(pos, now, reason)

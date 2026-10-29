@@ -72,11 +72,11 @@ def test_quote_book_falls_back_to_rest_while_the_feed_is_down():
     q = QuoteBook(state, lambda: live[0], rest_max_age_s=30, clock=lambda: clock[0])
     assert q("L") == (10.0, 11.0) and q.source() == "FEED"
     live[0] = False                                    # feed dies; its last quote is frozen
-    assert q("L") == (0.0, 0.0) and q.source() == "STALE"
+    assert q("L") == (10.0, 11.0) and q.source() == "STALE"
     assert q.refresh(lambda keys: {"L": {"bid": 14.0, "ask": 15.0}}, ["L"]) == 1
     assert q("L") == (14.0, 15.0) and q.source() == "REST"
     clock[0] += 31                                     # REST quote too old: back to the last known
-    assert q("L") == (0.0, 0.0) and q.source() == "STALE"
+    assert q("L") == (10.0, 11.0) and q.source() == "STALE"
     live[0] = True
     assert q("L") == (10.0, 11.0) and q.source() == "FEED"
 

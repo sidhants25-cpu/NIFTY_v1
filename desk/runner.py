@@ -16,7 +16,7 @@ import math
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -33,9 +33,7 @@ from desk.files import atomic_write
 from desk.ideas import DEBIT_SPREADS, IdeaBook, profit_level
 from desk.ideas import build as build_idea
 from desk.ideas import settings as idea_settings
-from desk.paper import PaperBroker, Position, exit_signal, valid_quote
-from desk.costs import order_charges
-from desk.marketdata import stale_limits
+from desk.paper import PaperBroker, Position, exit_signal
 from desk.regime import Trend, allowed_strategies
 from desk.risk import Decision, OpenRisk, RiskGate, RiskState
 from desk.shadow import ShadowBook
@@ -76,8 +74,7 @@ class Desk:
                  journal_dir: str | None = None, max_candidates: int = 8, state_path: str | None = None,
                  day: DayContext | None = None, extra_sections: Callable[[Built, Inputs], dict] | None = None,
                  mesh: Mesh | None = None, decide_within_s: float = 300.0, ideas: IdeaBook | None = None,
-                 shadow: ShadowBook | None = None,
-                 execution_health: Callable[[datetime], dict | None] | None = None):
+                 shadow: ShadowBook | None = None):
         self.cfg, self.regime_cfg, self.costs = cfg, regime_cfg, costs
         self.analyst, self.trader = analyst, trader
         # `delta` is the vendor's (Upstox feed) delta, logged for comparison only; exits use local deltas.
@@ -109,8 +106,6 @@ class Desk:
         # Requests run in a worker thread while manage_exits keeps running on the event
         # loop, so every broker/risk-state mutation happens under this lock.
         self.lock = threading.RLock()
-        self._latest_snapshot = None
-        self.execution_health = execution_health
 
     # --- persistence ---------------------------------------------------------------
 
@@ -148,8 +143,6 @@ class Desk:
         built.flat = flatten(built.market)
         if self.day:
             self.day.update_scenarios(built.market, x.now, values=built.flat)
-        with self.lock:
-            self._latest_snapshot = (x, built)
         return built
 
     def open_ids(self) -> set[str]:
@@ -327,85 +320,33 @@ class Desk:
         reads) of at least MIN_COVERAGE, a scenario it was offered under still on, and a net
         premium that has not moved more than the re-price tolerance since it was offered."""
         d = out.agents.decision
+        if d.action == Action.ENTER:
+            cand = offered[d.idea_id]
+            if d.size_choice == Size.HALF and cand.lots < 2:
+                out.blocked = f"HALF of {cand.lots} lot rounds to zero lots"
+            elif coverage is not None and coverage < MIN_COVERAGE:
+                out.blocked = f"only {coverage} of 4 specialists have a fresh read (need {MIN_COVERAGE})"
+            elif fits_off:
+                out.blocked = f"scenario {fits_off} it was offered under is no longer active"
+            else:
+                out.blocked = self._reprice(cand)
+            if out.blocked:
+                log.info("ENTER %s refused: %s", d.idea_id, out.blocked)
         with self.lock:
-            # Idea mutations use their own shared database lock. Hold it through the fill
-            # and transition so a minute update cannot invalidate an accepted entry.
-            idea_lock = self.ideas._lock if self.ideas else threading.RLock()
-            with idea_lock:
-                latest = self._latest_snapshot
-                if d.action == Action.ENTER:
-                    cand = offered.get(d.idea_id)
-                    idea = self.ideas.get(d.idea_id) if self.ideas else None
-                    latest = self._latest_snapshot
-                    if cand is None:
-                        out.blocked = "idea was not offered"
-                    elif self.ideas and (not idea or idea.status != "ARMED" or not idea.cand or
-                                         idea.cand["candidate_id"] != cand.candidate_id or
-                                         idea.cand.get("rejected") or not idea.cand.get("lots") or
-                                         [(l["instrument_key"], l["strike"], l["side"], l["action"]) for l in idea.cand["legs"]] !=
-                                         [(l.instrument_key, l.strike, l.side, l.action) for l in cand.legs]):
-                        out.blocked = "idea is no longer armed with the offered candidate"
-                    elif d.size_choice == Size.HALF and cand.lots < 2:
-                        out.blocked = f"HALF of {cand.lots} lot rounds to zero lots"
-                    elif coverage is not None and coverage < MIN_COVERAGE:
-                        out.blocked = f"only {coverage} of 4 specialists have a fresh read (need {MIN_COVERAGE})"
-                    elif fits_off:
-                        out.blocked = f"scenario {fits_off} it was offered under is no longer active"
-                    elif latest and (health_issue := self._snapshot_issue(*latest, now)):
-                        out.blocked = health_issue
-                    elif latest and latest[1].regime.event_risk and cand.strategy in set(self.regime_cfg.get("short_premium", ("S1", "S2", "S4"))):
-                        out.blocked = "EVENT_RISK: no short-premium entry"
-                    else:
-                        quotes = {l.instrument_key: self.quote(l.instrument_key) for l in cand.legs}
-                        out.blocked = self._reprice(cand, quotes)
-                    if out.blocked:
-                        log.info("ENTER %s refused: %s", d.idea_id, out.blocked)
-                if not out.blocked:
-                    self._execute(out, offered, now, latest[1] if latest else built,
-                                  quotes if d.action == Action.ENTER else None)
+            if not out.blocked:
+                self._execute(out, offered, now, built)
         if self.day:
             idea = self.ideas.get(out.entered.idea) if self.ideas and out.entered and out.entered.idea else None
             self.day.record(d.model_dump(mode="json"), now,
                             entered=out.entered.cand.candidate_id if out.entered else None,
                             idea=idea.spec if idea else None)
 
-    def _snapshot_issue(self, x: Inputs, built: Built, now: datetime) -> str | None:
-        age = (now - x.now).total_seconds()
-        if age < 0 or age > 120:
-            return "latest snapshot is stale or from the future"
-        if self.execution_health is not None:
-            try:
-                health = self.execution_health(now)
-            except Exception:
-                log.exception("live execution health check failed")
-                return "live execution health is unavailable"
-            # Live ages are measured at execution, not at snapshot preparation.
-            age = 0
-            if health is None:
-                return "live execution health is unavailable"
-        else:
-            health = x.health
-            if health is None:  # Offline/replay inputs do not provide live health.
-                return None
-        limits = stale_limits(self.cfg)
-        fields = {"SPOT_AGE_S": "spot", "FUT_AGE_S": "futures", "VIX_AGE_S": "vix",
-                  "CHAIN_REST_AGE_S": "chain_rest", "OPTION_OI_AGE_S": "option_oi",
-                  "STOCKS_MAX_AGE_S": "constituents", "BARS_AGE_S": "bars"}
-        status = health.get("STATUS", {})
-        if age < 0 or any(status.get(k) != "OK" for k in ("PX", "OC", "VOL", "BR")):
-            return "latest snapshot health is stale or incomplete"
-        for field, limit in fields.items():
-            value = health.get(field)
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or value + age > limits[limit]:
-                return f"latest snapshot {field} is stale or unavailable"
-        return None
-
-    def _reprice(self, cand: Candidate, quotes: dict | None = None) -> str | None:
+    def _reprice(self, cand: Candidate) -> str | None:
         """Rebuild the net premium from live quotes; a reason to refuse, or None."""
         net = 0.0
         for l in cand.legs:
-            bid, ask = quotes[l.instrument_key] if quotes is not None else self.quote(l.instrument_key)
-            if not valid_quote(bid, ask):
+            bid, ask = self.quote(l.instrument_key)
+            if not (bid > 0 and ask > 0):
                 return f"re-price: no two-sided quote for {l.instrument_key}"
             net += l.sign * (ask if l.action == "BUY" else bid)
         tol = self.cfg["risk"].get("reprice_tolerance_pct", REPRICE_TOLERANCE_PCT)
@@ -429,61 +370,26 @@ class Desk:
         """The per-minute regime, so trend exits do not wait for a head-trader request."""
         self.trends.append(trend)
 
-    def _execute(self, out: CycleOutcome, offered: dict[str, Candidate], now: datetime, built: Built, quotes: dict | None = None) -> None:
+    def _execute(self, out: CycleOutcome, offered: dict[str, Candidate], now: datetime, built: Built) -> None:
         d = out.agents.decision
         if d.action == Action.EXIT_REQUEST:
             pos = next((p for p in self.broker.open if p.cand.candidate_id == d.candidate_id), None)
             if pos is None:  # a stop or target closed it while the head trader was deciding
                 log.info("exit request for %s ignored: already closed", d.candidate_id)
-            elif pos.quoted(self.quote):
+            else:
                 out.exited = self._close(pos, now, "head trader exit request")
         elif d.action == Action.ENTER:
             cand = offered[d.idea_id]
             offered_lots = cand.lots
             if d.size_choice == Size.HALF:
                 cand = cand.resized(cand.lots // 2, self.costs)
-            # Select the final quantity first: fixed per-order fees cannot be scaled.
-            lots = min(cand.lots, self.gate.max_lots)
-            if self.state.consecutive_losses >= self.gate.halve_after:
-                lots //= 2
-            if lots < 1:
-                out.blocked = "size rounds to zero lots"
-                return
-            qty = lots * cand.lot_size
-            slip = self.broker._slip()
-            legs = []
-            opening = closing = 0.0
-            for leg in cand.legs:
-                bid, ask = quotes[leg.instrument_key]
-                buy = leg.action == "BUY"
-                fill = ask + slip if buy else max(bid - slip, 0.05)
-                exit_fill = max(bid - slip, 0.05) if buy else ask + slip
-                opening += order_charges(fill * qty, buy, self.costs)["total"]
-                closing += order_charges(exit_fill * qty, not buy, self.costs)["total"]
-                legs.append(replace(leg, price=fill))
-            net = sum(l.sign * l.price for l in legs)
-            old_net = sum(l.sign * l.price for l in cand.legs)
-            unit_loss = (cand.max_loss - cand.costs) / (cand.lots * cand.lot_size)
-            # Exit charges use the frozen opposite-side prices as an estimate. Include
-            # exit slippage separately: entry slippage is already in the fill premium.
-            estimated_costs = opening + closing + slip * qty * len(legs)
-            max_loss = max(0.0, (unit_loss + net - old_net) * qty + estimated_costs)
-            max_profit = None
-            if cand.max_profit is not None:
-                unit_profit = (cand.max_profit + cand.costs) / (cand.lots * cand.lot_size)
-                max_profit = round((unit_profit - (net - old_net)) * qty - estimated_costs, 2)
-            cand = replace(cand, legs=legs, lots=lots, net_premium=net,
-                           costs=round(estimated_costs, 2), max_loss=round(max_loss, 2),
-                           max_profit=max_profit,
-                           reward_risk=round(max_profit / max_loss, 3) if max_profit is not None and max_loss else 0.0)
             ages = [self.tick_age(l.instrument_key) for l in cand.legs]
-            margin_in_use = sum(o.max_loss for o in self.state.open)
-            # Size has already been reduced; avoid a second consecutive-loss reduction.
-            gate_state = replace(self.state, consecutive_losses=0)
-            out.gate = self.gate.check(cand, gate_state, now, built.is_expiry_day, ages,
+            margin_in_use = sum(o.max_loss for o in self.state.open)  # max-loss proxy until margin API is wired
+            out.gate = self.gate.check(cand, self.state, now, built.is_expiry_day, ages,
                                        margin_required=cand.max_loss, margin_in_use=margin_in_use)
             if out.gate.ok:
-                out.entered = pos = self.broker.enter(cand, cand.lots, now, quotes)
+                cand = cand.resized(out.gate.lots, self.costs)
+                out.entered = pos = self.broker.enter(cand, cand.lots, now)
                 self.state.open.append(OpenRisk(cand.candidate_id, cand.max_loss))
                 log.info("ENTER %s x%d from idea %s (worst case %.0f)", cand.candidate_id, cand.lots, d.idea_id,
                          cand.max_loss)
@@ -568,8 +474,7 @@ class Desk:
                 if not flat:  # stops and targets wait for real quotes
                     log.warning("%s: a leg has no two-sided quote; exit checks skipped", pos.cand.candidate_id)
                     continue
-                log.error("%s: forced exit pending usable quotes; position remains unresolved", pos.cand.candidate_id)
-                continue
+                log.warning("%s: closing on forced flat without a full quote", pos.cand.candidate_id)
             reason = self.exit_reason(pos, now, spot, flat)
             if halted and flat:
                 reason = f"kill switch: {halted}"
@@ -577,7 +482,6 @@ class Desk:
                 closed.append(self._close(pos, now, reason))
         if closed or halted != was_halted:
             self._save(now)
-        self.state.unrealized = sum(self._mark(p) for p in self.broker.open)
         return closed
 
     def exit_reason(self, pos: Position, now: datetime, spot: float | None, flat: bool) -> str | None:

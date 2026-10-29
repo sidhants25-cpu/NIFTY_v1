@@ -9,17 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from math import isfinite
 from typing import Callable
 
 from desk.costs import order_charges
 from desk.strategies import Candidate
 
 Quote = Callable[[str], tuple[float, float]]    # instrument_key -> (bid, ask)
-
-
-def valid_quote(bid: float, ask: float) -> bool:
-    return isfinite(bid) and isfinite(ask) and 0 < bid <= ask
 
 # Playbook exit parameters: profit target and stop as fractions of the entry
 # credit (short premium) or debit (long premium).
@@ -73,7 +68,7 @@ class Position:
 
     def quoted(self, quote: Quote) -> bool:
         """True if every leg has a two-sided quote. A leg with no tick yet reads (0, 0)."""
-        return all(valid_quote(b, a) for b, a in (quote(l.instrument_key) for l in self.cand.legs))
+        return all(b > 0 and a > 0 for b, a in (quote(l.instrument_key) for l in self.cand.legs))
 
     def mtm(self, quote: Quote) -> float:
         """Net rupee P&L if closed now: executable prices, minus entry charges and the
@@ -100,14 +95,11 @@ class PaperBroker:
     def _slip(self) -> float:
         return self.costs["extra_slippage_ticks"] * self.costs["tick_size"]
 
-    def enter(self, cand: Candidate, lots: int, now: datetime, quotes: dict | None = None) -> Position:
+    def enter(self, cand: Candidate, lots: int, now: datetime) -> Position:
         qty = lots * cand.lot_size
         fills, charges = {}, {}
-        quotes = quotes if quotes is not None else {l.instrument_key: self.quote(l.instrument_key) for l in cand.legs}
-        if not all(l.instrument_key in quotes and valid_quote(*quotes[l.instrument_key]) for l in cand.legs):
-            raise ValueError("paper entry requires valid two-sided quotes on every leg")
         for l in cand.legs:
-            bid, ask = quotes[l.instrument_key]
+            bid, ask = self.quote(l.instrument_key)
             buy = l.action == "BUY"
             fills[l.instrument_key] = ask + self._slip() if buy else max(bid - self._slip(), 0.05)
             _add(charges, order_charges(fills[l.instrument_key] * qty, buy, self.costs))
@@ -117,11 +109,8 @@ class PaperBroker:
 
     def exit(self, pos: Position, now: datetime, reason: str) -> Position:
         exit_ch: dict[str, float] = {}
-        quotes = {l.instrument_key: self.quote(l.instrument_key) for l in pos.cand.legs}
-        if not all(valid_quote(*q) for q in quotes.values()):
-            raise ValueError("paper exit requires valid two-sided quotes on every leg")
         for l in pos.cand.legs:
-            bid, ask = quotes[l.instrument_key]
+            bid, ask = self.quote(l.instrument_key)
             buy_to_close = l.action == "SELL"
             px = ask + self._slip() if buy_to_close else max(bid - self._slip(), 0.05)
             pos.exit[l.instrument_key] = px

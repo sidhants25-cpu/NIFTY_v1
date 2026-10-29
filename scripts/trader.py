@@ -297,17 +297,8 @@ def cmd_watch(args) -> int:
 
 def cmd_status(_args) -> int:
     path = DESK_DIR / "status.json"
-    if not path.exists():
-        print("desk not running (no status.json)")
-        return 1
-    from desk.clock import now_ist
-    from datetime import datetime
-    status = json.loads(path.read_text(encoding="utf-8"))
-    age = (now_ist() - datetime.fromisoformat(status["time"])).total_seconds()
-    status["heartbeat_age_s"] = round(age, 1)
-    status["process_status"] = "RESPONDING" if 0 <= age <= 60 else "STALE_OR_STOPPED"
-    print(json.dumps(status, indent=2))
-    return 0 if status["process_status"] == "RESPONDING" else 1
+    print(path.read_text(encoding="utf-8") if path.exists() else "desk not running (no status.json)")
+    return 0
 
 
 def main(argv=None) -> int:

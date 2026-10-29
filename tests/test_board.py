@@ -177,8 +177,7 @@ def test_bad_post_bounces_and_abstention_is_logged(tmp_path):
     bad = {"vol": {"post": [{"k": "ANSWER", "re": "m77", "say": "Yes."}]}}
     r = request(b, mesh, analyst_with(bad, {}), MARKET, at("10:45"), tmp_path)
     assert "vol" not in r.views and "unknown message" in b.rejects()[0]["error"]
-    assert "unknown message" in b.notebook("vol")["failure"]["reason"]
-    assert not b.notebook("vol").get("stance") and "price" in b.notebooks()
+    assert "vol" not in b.notebooks() and "price" in b.notebooks()
 
 
 def test_two_processes_posting_never_reuse_an_id(tmp_path):

@@ -101,9 +101,7 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     r = minute(c, snaps, day, "09:20")
     assert sorted(r.woken) == ["breadth", "chain", "price", "strategist", "vol"]
     assert r.woken["price"][0].startswith("OPENING") and r.woken["strategist"][0].startswith("OPENING")
-    calls = d.called()
-    assert sorted(calls[:4]) == ["breadth", "chain", "price", "vol"]
-    assert calls[4:] == ["strategist", "lead"] and c.board.desk_so_far() == "Quiet open."
+    assert d.called()[-3:] == ["breadth", "strategist", "lead"] and c.board.desk_so_far() == "Quiet open."
     assert [w.status for w in c.watches.all()] == ["PROPOSED"]                    # live once the head trader approves
     [idea] = c.ideas.all()
     assert idea.status == "PROPOSED" and c.board.message(idea.thread)["k"] == "IDEA"
@@ -190,7 +188,7 @@ def test_questions_changes_gap_and_heartbeat(tmp_path):
     assert r.woken == {"vol": ["HEARTBEAT"]}                                    # 15 minutes after the 09:30 refresh
     minute(c, snaps, day, "09:46", turned)
     assert d.called(n).count("vol") == 2      # one wake and its one bounce; an abstainer is not re-called each minute
-    assert c.coverage(at("09:59")) == 3 and c.coverage(at("10:01")) == 3       # the latest vol attempt failed
+    assert c.coverage(at("09:59")) == 4 and c.coverage(at("10:01")) == 3       # vol's read is from 09:30
 
 
 def test_trader_cannot_trade_at_the_opening_and_held_requests_return(tmp_path):

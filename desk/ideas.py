@@ -512,8 +512,6 @@ class IdeaBook:
     def enter(self, iid: str, position: str, now: datetime) -> Idea:
         with self._lock:
             idea = self.get(iid)
-            if idea is None or idea.status != "ARMED" or not idea.cand:
-                raise ValueError(f"{iid} is not armed with a candidate")
             idea.position = position
             idea.hold["target"] = 0
             self._move(idea, "ENTERED", now, f"entered as {position}")

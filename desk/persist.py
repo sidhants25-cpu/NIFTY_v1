@@ -60,8 +60,6 @@ def load(path: str | Path, today: date, costs: dict) -> tuple[RiskState, list[Po
     data = json.loads(path.read_text(encoding="utf-8"))
     saved = date.fromisoformat(data["date"])
     r = data["risk"]
-    if saved != today and data["open_positions"]:
-        raise RuntimeError(f"Unresolved paper positions from {saved}; reconcile before starting a new session")
     if saved == today:
         st = RiskState(realized_today=r["realized_today"], realized_week=r["realized_week"],
                        consecutive_losses=r["consecutive_losses"], halted_reason=r["halted_reason"],
@@ -69,6 +67,8 @@ def load(path: str | Path, today: date, costs: dict) -> tuple[RiskState, list[Po
         return (st, [_position_from_dict(d, costs) for d in data["open_positions"]],
                 [_position_from_dict(d, costs) for d in data["closed_positions"]])
     if saved.isocalendar()[:2] == today.isocalendar()[:2]:
+        if data["open_positions"]:
+            log.warning("state from %s still lists open positions; intraday desk drops them", saved)
         halted = r["halted_reason"] if r["halted_reason"] and "weekly" in r["halted_reason"] else None
         return RiskState(realized_week=r["realized_week"], halted_reason=halted), [], []
     return None

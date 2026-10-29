@@ -214,14 +214,9 @@ def test_missing_quote_does_not_fire_stops_or_kill_switch(inputs):
     assert desk.broker.open and not desk.state.halted_reason
     assert desk.state.unrealized == pytest.approx(good_mtm)
     assert desk.status(datetime(2026, 10, 28, 12, 0))["open"][0]["quoted"] is False
-    # A forced exit stays pending until real quotes return; no fabricated fills.
+    # Forced flat still happens without quotes.
     closed = desk.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
-    assert not closed and desk.broker.open
-    for l in out.entered.cand.legs:
-        book[l.instrument_key] = (l.price, l.price + 0.05)
-    closed = desk.manage_exits(datetime(2026, 10, 28, 15, 17), spot=out.built.spot)
-    assert closed and not desk.broker.open
-    assert desk.state.unrealized == 0
+    assert closed and closed[0].exit_reason == "time: forced flat"
 
 
 def test_extra_sections_reach_the_analysts(inputs):

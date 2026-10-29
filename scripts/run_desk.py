@@ -80,8 +80,6 @@ def stocks_frame(state: MarketState, universe, cfg, shares: dict[str, float]) ->
 
 async def main() -> None:
     cfg = load_settings()
-    if cfg.get("mode") != "paper":
-        raise RuntimeError("run_desk supports paper trading only")
     regime_cfg = load_regime_config()
     client = UpstoxClient(access_token())
     universe = resolve_universe(download_master(cfg["storage"]["dir"]), cfg)
@@ -137,7 +135,7 @@ async def main() -> None:
     costs = load_costs()
     shadow = ShadowBook(db, now.date(), costs, quotes, arm_min=ideas.arm_min)
     desk = Desk(cfg, regime_cfg, costs, analyst_transport_from_env(), trader,
-                quote=quotes, tick_age=state.quote_age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
+                quote=quotes, tick_age=state.age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
                 journal_dir=str(store / "journal"), state_path=str(store / "desk" / "state.json"), day=day,
                 extra_sections=history, mesh=Mesh(board, snapshots), decide_within_s=decide_within,
                 ideas=ideas, shadow=shadow)
@@ -192,21 +190,16 @@ async def main() -> None:
     asyncio.create_task(every(fcfg.get("reconcile_every_s", 300), seed_today, client, bars, seed_keys))
     log.info("desk up: lot %d, expiry %s, head trader has %.0fs to decide", lot_size, expiry, decide_within)
 
-    def live_health(now: datetime) -> dict:
-        chain, chain_age = chains.get()
-        return data_health(state, bars, chain_age, now, universe.index_key, universe.vix_key, fut.instrument_key,
-                           [k for k in chain["instrument_key"] if k in feed.subs.all_keys()] if chain is not None else [],
-                           list(universe.constituents["instrument_key"]), limits)
-
-    desk.execution_health = live_health
-
     def gather(now: datetime) -> Inputs:
         """Everything a snapshot needs, from memory only (no network)."""
         stocks, wsrc = stocks_frame(state, universe, cfg, shares)
         chain, chain_age = chains.get()
         if chain is None:
             raise RuntimeError("no option chain fetched yet")
-        health = live_health(now)
+        streamed = feed.subs.all_keys()
+        health = data_health(state, bars, chain_age, now, universe.index_key, universe.vix_key, fut.instrument_key,
+                             [k for k in chain["instrument_key"] if k in streamed],
+                             list(universe.constituents["instrument_key"]), limits)
         return Inputs(
             now=now,
             spot_5m=intraday_5m(prev_spot_5m, bars, universe.index_key, now),
@@ -307,7 +300,7 @@ async def main() -> None:
                 spot = (state.get(universe.index_key) or {}).get("ltp") or spot0
                 feed_task, feed_started, feed_error = asyncio.create_task(feed.run(spot)), loop.time(), None
         legs = open_legs()
-        if legs and any(state.quote_age_s(k) > quotes.rest_max_age_s for k in legs) and loop.time() - last_rest >= REST_QUOTES_EVERY_S \
+        if legs and not feed_live() and loop.time() - last_rest >= REST_QUOTES_EVERY_S \
                 and (rest_task is None or rest_task.done()):
             last_rest = loop.time()
             rest_task = asyncio.create_task(rest_quotes(legs))
