@@ -41,7 +41,7 @@ from desk.history import SnapshotLog
 from desk.ideas import IdeaBook
 from desk.watches import Watches
 
-ORDERS = ("task", "mandate", "pause", "resume", "reset", "challenge", "idea")
+ORDERS = ("task", "mandate", "pause", "resume", "reset", "challenge", "idea", "plan")
 
 
 def _now() -> datetime:
@@ -90,6 +90,7 @@ def _mesh_view(r: dict, left: float) -> None:
     st = d.get("strategist")
     if st:
         print(f"  strategist {st.get('c') or '-':<4} {st.get('t')} {'changed' if st.get('changed') else 'same':<7} | {st.get('view')}")
+    print(f"DESK_PLAN (the lead's working plan)  {_compact(p.get('DESK_PLAN'))}")
     b = p.get("BRIEF")
     print(f"BRIEF ({b['t']} {b['id']})  {b['text']}" if b else "BRIEF  none yet")
     print("DEVIL  " + (json.dumps(p["DEVIL"]) if p.get("DEVIL") else "none"))
@@ -117,15 +118,17 @@ def _compact(x) -> str:
 
 def _plan_and_candidates(r: dict) -> None:
     p = r["packet"]
-    if p.get("DAY_PLAN"):
-        print(f"DAY_PLAN  {_compact(p['DAY_PLAN'])}")
+    if p.get("DAY_CONTEXT"):
+        print(f"DAY_CONTEXT (guidance, not rules)  {_compact(p['DAY_CONTEXT'])}")
     else:
-        print("DAY_PLAN  none (no morning brief today)")
+        print("DAY_CONTEXT  none (no morning brief today)")
+    if p.get("MOVE"):
+        print(f"MOVE  {_compact(p['MOVE'])}")
     print(f"TRADER_STATE  {_compact(p.get('TRADER_STATE'))}")
     print("IDEAS (Python-built and priced; ENTER --idea takes an id whose enterable is true)")
     for i in p.get("IDEAS", []):
         print(f"  {i['id']} {i['thesis']} {i['family']} {i['direction']}  {i['status']} since {i.get('since')}  "
-              f"enterable={i.get('enterable')}  matrix={i.get('matrix')}  fits={i.get('fits')}  by {i.get('by')} "
+              f"enterable={i.get('enterable')}  matrix={i.get('matrix')}  by {i.get('by')} "
               f"thread {i.get('thread')}")
         print(f"     legs {_compact(i['legs'])}  why: {i['why']}")
         print(f"     trigger {_compact(i['trigger'])}  invalidation {_compact(i['invalidation'])}  "
@@ -175,7 +178,7 @@ def cmd_decide(args) -> int:
         return 1
     decision = {"action": args.action, "candidate_id": args.candidate, "idea_id": args.idea, "size_choice": args.size,
                 "thesis": args.thesis, "invalidation": args.invalidation,
-                "working_view": args.view, "watch": args.watch, "scenario_id": args.scenario,
+                "working_view": args.view, "watch": args.watch, "plan_item": args.plan_item,
                 "inval": inval or None}
     decision = {k: v for k, v in decision.items() if v is not None or k == "candidate_id"}
     try:
@@ -286,6 +289,9 @@ def cmd_order(args) -> int:
     if o == "idea" and args.agent != "strategist":
         print("--idea goes to the strategist")
         return 1
+    if o == "plan" and args.agent != "lead":
+        print("--plan goes to the lead, who keeps the desk plan")
+        return 1
     value = getattr(args, o)
     return _post_order(args.agent, o.upper() + (f": {value}" if isinstance(value, str) else ""))
 
@@ -325,7 +331,7 @@ def main(argv=None) -> int:
     d.add_argument("--invalidation", required=True)
     d.add_argument("--view", default=None, help="working view carried to later rounds")
     d.add_argument("--watch", default=None, help="what to check next round")
-    d.add_argument("--scenario", default=None, help="DAY_PLAN scenario id acted under")
+    d.add_argument("--plan-item", default=None, help="the DESK_PLAN or DAY_CONTEXT watch id acted on")
     d.add_argument("--inval", default=None,
                    help="mesh desk: up to 3 conditions Python watches, e.g. 'PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; VOL.VIX > 14.2'")
     d.set_defaults(fn=cmd_decide)
@@ -337,7 +343,7 @@ def main(argv=None) -> int:
     sh.set_defaults(fn=cmd_show)
     o = sub.add_parser("order")
     o.add_argument("agent")
-    for name in ("task", "mandate", "challenge", "idea"):
+    for name in ("task", "mandate", "challenge", "idea", "plan"):
         o.add_argument(f"--{name}", default=None)
     for name in ("pause", "resume", "reset"):
         o.add_argument(f"--{name}", action="store_true")

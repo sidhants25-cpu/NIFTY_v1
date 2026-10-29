@@ -232,7 +232,7 @@ class Office:
         packet = json.loads(user.split("\n\nYour previous reply")[0])
         if "desk lead (chief of staff)" in system:
             self.calls.append(("lead", packet))
-            return json.dumps({"desk_so_far": "Quiet.", "threads": [], "brief": "Nothing new.", "escalate": None,
+            return json.dumps({"desk_plan": {"story": "Quiet.", "items": []}, "threads": [], "brief": "Nothing new.", "escalate": None,
                                "chase": []})
         if "Role: strategist" in system:
             self.calls.append(("strategist", packet))
@@ -341,6 +341,17 @@ def test_the_lead_sees_ideas_and_who_backs_them(tmp_path):
                       "support": ["chain"], "challenge": ["breadth"], "unanswered": ["m3 breadth"]}]
 
 
+
+def test_the_lead_is_told_which_ideas_ended_since_it_last_ran(tmp_path):
+    c, o = office(tmp_path)
+    c._run_lead(MARKET, at("09:28"), ["after reviews"])
+    i = c.ideas.propose("strategist", IDEA, at("09:29"))
+    c.ideas.built(i.id, None, "today.POP_PCT 0.0 is under the floor 30.0", at("09:29"))
+    c._run_lead(MARKET, at("09:30"), ["after reviews"])
+    assert o.called("lead")[-1]["IDEAS_ENDED"] == [["i1", "REJECTED", "09:29", "today.POP_PCT 0.0 is under the floor 30.0"]]
+    c._run_lead(MARKET, at("09:36"), ["after reviews"])
+    assert "IDEAS_ENDED" not in o.called("lead")[-1]                 # told once
+
 # --- the shadow book and a real position's idea exits -----------------------------------------------
 
 def test_shadow_book_fills_like_the_broker_and_exits_on_the_ideas_conditions(tmp_path, costs):
@@ -434,7 +445,7 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
                               "trigger": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}]}}
             return json.dumps(reply)
         if "desk lead (chief of staff)" in system:
-            return json.dumps({"desk_so_far": "Up day.", "threads": [], "brief": "Desk leans up.", "escalate": None,
+            return json.dumps({"desk_plan": {"story": "Up day.", "items": []}, "threads": [], "brief": "Desk leans up.", "escalate": None,
                                "chase": []})
         return base(system, user, schema)
 
@@ -459,3 +470,28 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
     # The idea's invalidation is now the position's POSITION watch.
     [w] = [w for w in c.watches.all() if w.priority == "POSITION"]
     assert (w.feature, w.op, w.thr_ref, w.position) == ("PX.SPOT", "<", "PX.VWAP", outcome.entered.cand.candidate_id)
+
+
+def test_wall_anchors_are_fixed_at_their_strikes_from_the_first_build(tmp_path):
+    """run5: i2's target "spot > CALL_WALL_3" fired 3 minutes after arming when OI reshuffled the
+    walls, not on price; the shadow book recorded +152 for a spread worth +2,515 by the flat."""
+    from desk.ideas import freeze, frozen_conditions
+    book, _ = book_with_board(tmp_path)
+    tgt = [{"feature": "PX.SPOT", "op": ">", "threshold": "OC.CALL_WALLS.CALL_WALL_1"}]
+    i = book.propose("strategist", {**IDEA, "target": tgt}, at("10:00"))
+    values = flatten(MARKET)                                    # CALL_WALL_1 25700, PUT_WALL_1 25400
+    frozen = freeze(i.spec, values)
+    assert frozen == {"OC.PUT_WALLS.PUT_WALL_1": 25400.0, "OC.CALL_WALLS.CALL_WALL_1": 25700.0}
+    book.built(i.id, candidate_from_dict(CAND), None, at("10:00"), frozen=frozen)
+    book.evaluate(values, at("10:01"))
+    book.evaluate(values, at("10:02"))
+    assert book.get(i.id).status == "ARMED"
+    book.enter(i.id, CAND["candidate_id"], at("10:03"))
+    reshuffled = {**values, "OC.CALL_WALLS.CALL_WALL_1": 25500.0, "OC.PUT_WALLS.PUT_WALL_1": 25600.0}
+    for m in ("10:04", "10:05", "10:06"):
+        assert book.evaluate(reshuffled, at(m)) == []          # spot 25512 is under the frozen 25700
+    idea = book.get(i.id)
+    assert idea.target_now[0][3] == 25512.35 and not idea.target_hit
+    assert frozen_conditions(idea.spec["invalidation"], idea.frozen)[0]["threshold"] == "25400"
+    assert frozen_conditions(idea.spec["target"], idea.frozen)[0]["threshold"] == "25700"
+    assert any("walls fixed at" in m["say"] for m in book.board.messages(thread=idea.thread)) or idea.thread is None

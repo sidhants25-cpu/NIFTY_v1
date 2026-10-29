@@ -17,7 +17,7 @@ SECTIONS = {
     "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME", "HIST_VOL", "DATA"],
     "breadth": ["BR", "SPOT", "REGIME", "HIST_BR", "DATA"],
     "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE", "DATA"],
-    # Every domain's current features (anchors and conditions), not their history; plus DAY_PLAN,
+    # Every domain's current features (anchors and conditions), not their history; plus DAY_CONTEXT,
     # the head trader's notes and IDEAS, which the conductor adds (desk.agents.conductor).
     "strategist": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "PLAN_LEVELS", "DATA"],
 }

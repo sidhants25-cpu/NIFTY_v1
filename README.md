@@ -99,11 +99,13 @@ desk/watches.py             tripwires on live features, checked every minute (ag
 
 ## Morning brief and the trader's day context
 
-The brief is for the agents, not for people. `python -m scripts.morning_brief` (around 08:45 IST)
-looks back over the last 4 sessions (`--days N`) and writes:
+The brief is for the agents, not for people: it orients them at the open, since they carry
+nothing over from earlier sessions. It is guidance, never rules: nothing in it gates a trade.
+`python -m scripts.morning_brief` (around 08:45 IST) looks back over the last 4 sessions
+(`--days N`) and writes:
 
 - `data/briefs/<date>.json`: the full Python packet, compact JSON, for drill-down.
-- `data/briefs/<date>.plan.json`: the **day plan**, about 500 to 800 tokens. It holds lean, conviction, a terse thesis, levels as `[kind, value, note]`, 2 to 4 scenarios, risks and caveats. Each scenario has conditions on live round features (`[feature, op, value]`) and the strategy codes it favours or avoids. Opus cites levels and thresholds by packet feature id, and Python fills in the values. Any number in its text must appear in the packet. A rejected reply is retried twice.
+- `data/briefs/<date>.plan.json`: the **day context**. It holds lean, conviction, a terse thesis, a recap of the last sessions, positioning, levels as `[kind, value, why, source ref]` (Nifty prices within 10% of the last close), 2 to 4 things to watch (what to look for, why, the live features that would support it or count against it, the families that would express it: no thresholds), risks and caveats. Python adds `flows` (FII index-futures position, FII/DII cash), `scale` (`LIVE_SCALE`) and `recent` (the desk's last 3 DESK_LOGs). Opus cites levels by packet feature id, and Python fills in the values. Any number in its text must appear in the packet. A rejected reply is retried twice.
 
 Data in the packet:
 
@@ -112,17 +114,20 @@ Data in the packet:
 - **Options:** the nearest weekly chain (PCR, walls, max pain, local Black-76 ATM IV, straddle move, 25-delta skew), plus daily OI and ATM IV for ±10 strikes.
 - **Constituents:** free-float weighted breadth and point contributions.
 - **FII/DII:** from scanx.trade's API, covering cash and NSE participant-wise F&O OI (FII, DII, PRO and CLIENT long and short). NSE's CSV fills in a session scanx doesn't have yet.
-- **`DESK_YESTERDAY`:** the trader's last view, the scenarios that fired, and the trades from the previous session.
+- **`LIVE_SCALE`:** how large the day-cumulative live features (future price and OI % change, VIX % change) get by the close over the last 10 sessions; OI leaves out each monthly expiry day and the 2 sessions after (rollover). Intraday they start near zero.
+- **`DESK_HISTORY`:** the desk's DESK_LOG of its last 3 sessions: the day's ranges, levels crossed, trades, ideas and their shadow results, each agent's calls with spot at the time, the lead's last working plan and its lessons. Context, not rules.
 
 Opus is reached through `BRIEF_BACKEND` (`claude_code` by default, or `anthropic_api`), with `BRIEF_MODEL` and `BRIEF_EFFORT`. `--no-llm` writes the packet only. `--packet <file>` re-runs Opus on a saved packet.
 
 **During the session** `desk.agents.daycontext.DayContext` carries the context, so it doesn't depend on the model's memory, survives `/loop` compaction and stateless `claude -p`, and is restored after a restart from `data/desk/trader_state/<date>.json`:
 
-- The trader packet gets `DAY_PLAN`. Python evaluates each scenario every round, and its `st` field is ACTIVE when all conditions hold now, ARMED when they haven't held yet, or OFF when they held earlier today (with `since`).
-- The trader packet also gets `TRADER_STATE`. It holds the trader's current `view`, its last 4 round notes, and the entry thesis and invalidation of each open position.
-- The price and chain analysts get only the plan's levels (`PLAN_LEVELS`), not its lean, so their reads stay independent.
-- The head trader's decision can carry `working_view`, `watch` and `scenario_id` (via `scripts.trader decide --view/--watch/--scenario`). These are number-checked like the thesis.
-- At the close, Python adds an end-of-day summary that the next morning's brief reads.
+- The head trader, strategist and lead get `DAY_CONTEXT`: the day context, plus where spot is against each level (and when it crossed, confirmed over 3 minutes) and each live feature's `[open, low, high]` so far today. The specialists get it without the lean, thesis and things to watch, so their reads stay their own, plus the recent days' lessons; price and chain also get the levels as `PLAN_LEVELS` (idea anchors).
+- A level cross wakes price, chain and the strategist. It never gates an entry.
+- The desk lead keeps `DESK_PLAN`, the working plan everyone reads: the day so far and up to 5 things the desk watches, each OPEN, SUPPORTED, WEAKENING or DEAD with today's evidence, starting from the context's things to watch. The head trader changes it with `scripts.trader order lead --plan "..."`.
+- Each agent sees `MY_RECORD`: its calls today with spot (and VIX for vol) then and now, and judges its own record.
+- The trader packet also gets `TRADER_STATE` (its current `view`, its last 4 round notes, the entry thesis and invalidation of each open position) and `MOVE` (spot since the open and since its last request, in points and in a day's SD). When the desk is flat while spot moves half a day's SD from the last request (`mesh.move_sd`) or crosses a level, the head trader is asked (MOVE / LEVEL) and the devil argues for a trade.
+- The head trader's decision can carry `working_view`, `watch` and `plan_item` (via `scripts.trader decide --view/--watch/--plan-item`). These are number-checked like the thesis.
+- At the close, Python writes the DESK_LOG into the trader state and the lead adds up to 3 lessons; the next 3 mornings' briefs read it.
 
 ## Market data during the session
 
@@ -197,7 +202,8 @@ waiting on any model; the model calls then run whenever the previous ones have f
 - Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30
   minutes old, is re-priced from live quotes (refused if the net premium moved more than
   `risk.reprice_tolerance_pct`), and is refused if the scenario it fitted went OFF. HALF halves the
-  lots (a 1-lot candidate cannot be halved), and a structure that is already open is never offered again.
+  lots, never below 1 lot (so does half size for S7 and the regime's half-size cells, and the
+  halving after consecutive losses), and a structure that is already open is never offered again.
   Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
 
 ## Trade ideas

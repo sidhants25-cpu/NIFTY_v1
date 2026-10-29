@@ -51,7 +51,8 @@ def five_min(client: UpstoxClient, key: str, now: datetime, lookback_days: int =
 
 def collect(client: UpstoxClient, universe: Universe, shares: dict[str, float], now: datetime,
             days: int = 4, strikes_each_side: int = 10, events: list[dict] | None = None,
-            pause_s: float = 0.15) -> BriefInputs:
+            pause_s: float = 0.15, scale_days: int = 10) -> BriefInputs:
+    """`scale_days`: sessions whose expired futures are fetched too, for LIVE_SCALE."""
     gaps: list[str] = []
 
     def pace():
@@ -67,7 +68,7 @@ def collect(client: UpstoxClient, universe: Universe, shares: dict[str, float], 
         fut_exp[r.trading_symbol] = r.expiry_date
         pace()
 
-    sessions = list(spot_daily["date"].iloc[-(days + 1):])
+    sessions = list(spot_daily["date"].iloc[-(max(days, scale_days) + 1):])
     recent = expired_in_window(client, universe.index_key, sessions[0], now.date())
     for exp, sym, df in expired_futures(client, universe.index_key, [e for e, k in recent.items() if k == "MONTHLY"]):
         futures[sym] = df

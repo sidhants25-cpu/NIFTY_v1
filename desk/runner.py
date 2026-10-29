@@ -1,6 +1,6 @@
 """The desk loop logic, independent of where data comes from.
 
-prepare():       snapshot -> regime -> history sections, plan scenarios and levels (every minute)
+prepare():       snapshot -> regime -> history sections, the day context's levels (every minute)
 track_ideas():   the trade ideas (desk.ideas) every minute: build and re-price them, check their
                  conditions, take an entered idea's target, and follow the shadow book (desk.shadow)
 request():       one head-trader request: the ideas it may enter (only when an entry is possible),
@@ -30,7 +30,7 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
-from desk.ideas import DEBIT_SPREADS, IdeaBook, profit_level
+from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, profit_level
 from desk.ideas import build as build_idea
 from desk.ideas import settings as idea_settings
 from desk.paper import PaperBroker, Position, exit_signal, valid_quote
@@ -135,7 +135,8 @@ class Desk:
     # --- entries -------------------------------------------------------------------
 
     def prepare(self, x: Inputs) -> Built:
-        """Snapshot, regime, the live desk's extra sections, and the plan's scenarios and levels."""
+        """Snapshot, regime, the live desk's extra sections, and the day context's levels (where spot
+        is against them, and each live feature's range so far today)."""
         built = build(x, self.regime_cfg)
         self.last_trend, self.is_expiry_day = built.regime.trend, built.is_expiry_day
         self.basis, self.rate = built.forward - built.spot, built.risk_free_rate
@@ -147,7 +148,7 @@ class Desk:
         # The packet is complete: flatten it once for every reader this minute.
         built.flat = flatten(built.market)
         if self.day:
-            self.day.update_scenarios(built.market, x.now, values=built.flat)
+            self.day.update(built.market, x.now, values=built.flat)
         with self.lock:
             self._latest_snapshot = (x, built)
         return built
@@ -216,9 +217,11 @@ class Desk:
             _, half = allowed_strategies(built.regime, self.regime_cfg)
             ctx = self.context(built, x, lot_size, half)
             for idea in self.ideas.live():
-                cand, issue = build_idea(idea.spec, built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
-                                         streamable, self.idea_cfg["min_pop_pct"])
-                self.ideas.built(idea.id, cand, issue, now)
+                # Wall anchors are fixed at their strikes from the first build (desk.ideas.freeze).
+                frozen = idea.frozen or freeze(idea.spec, built.flat)
+                cand, issue = build_idea(idea.spec, built.chain, {**built.flat, **frozen}, ctx, self.costs,
+                                         f"{x.expiry:%Y-%m-%d}", streamable, self.idea_cfg["min_pop_pct"])
+                self.ideas.built(idea.id, cand, issue, now, frozen=frozen)
         events = self.ideas.evaluate(built.flat, now)
         for idea, ev in events:
             if ev == "ARMED" and self.shadow:
@@ -239,8 +242,8 @@ class Desk:
         cand = idea.candidate()
         own = cand.strategy in DEBIT_SPREADS
         level = profit_level(cand)[1] if own and not idea.spec["target"] else None
-        t = self.shadow.open("IDEA", idea.id, cand, now, inval=idea.spec["invalidation"], target=idea.spec["target"],
-                             own_target=own, target_pnl=level)
+        t = self.shadow.open("IDEA", idea.id, cand, now, inval=frozen_conditions(idea.spec["invalidation"], idea.frozen),
+                             target=frozen_conditions(idea.spec["target"], idea.frozen), own_target=own, target_pnl=level)
         if t:
             self.ideas.update(idea.id, shadow=t.summary())
 
@@ -312,20 +315,20 @@ class Desk:
         agents = conductor.decide(trigger, built.market, info, self.open_ids(), now, book=self.book(now), entries=block)
         out = CycleOutcome(built, cands, agents, entries=block, offered=offered)
         exec_now = clock() if clock else now + timedelta(seconds=time.monotonic() - started)
-        self.execute(out, offered, exec_now, built, conductor.coverage(exec_now), conductor.fits_off(agents.decision))
+        self.execute(out, offered, exec_now, built, conductor.coverage(exec_now))
         if out.entered:
             idea = self.ideas.get(out.entered.idea) if self.ideas and out.entered.idea else None
             conductor.position_watches(agents.decision, out.entered.cand.candidate_id, built.market, exec_now,
-                                       extra=idea.spec["invalidation"] if idea else ())
+                                       extra=frozen_conditions(idea.spec["invalidation"], idea.frozen) if idea else ())
         if self.ideas:
             self.ideas.after_decision(exec_now, out.entered.idea if out.entered else None)
         return out
 
     def execute(self, out: CycleOutcome, offered: dict[str, Candidate], now: datetime, built: Built,
-                coverage: int | None = None, fits_off: str | None = None) -> None:
+                coverage: int | None = None) -> None:
         """Carry out the head trader's decision. An ENTER needs `coverage` (fresh specialist
-        reads) of at least MIN_COVERAGE, a scenario it was offered under still on, and a net
-        premium that has not moved more than the re-price tolerance since it was offered."""
+        reads) of at least MIN_COVERAGE and a net premium that has not moved more than the
+        re-price tolerance since it was offered. The day context never blocks an entry."""
         d = out.agents.decision
         with self.lock:
             # Idea mutations use their own shared database lock. Hold it through the fill
@@ -345,12 +348,8 @@ class Desk:
                                          [(l["instrument_key"], l["strike"], l["side"], l["action"]) for l in idea.cand["legs"]] !=
                                          [(l.instrument_key, l.strike, l.side, l.action) for l in cand.legs]):
                         out.blocked = "idea is no longer armed with the offered candidate"
-                    elif d.size_choice == Size.HALF and cand.lots < 2:
-                        out.blocked = f"HALF of {cand.lots} lot rounds to zero lots"
                     elif coverage is not None and coverage < MIN_COVERAGE:
                         out.blocked = f"only {coverage} of 4 specialists have a fresh read (need {MIN_COVERAGE})"
-                    elif fits_off:
-                        out.blocked = f"scenario {fits_off} it was offered under is no longer active"
                     elif latest and (health_issue := self._snapshot_issue(*latest, now)):
                         out.blocked = health_issue
                     elif latest and latest[1].regime.event_risk and cand.strategy in set(self.regime_cfg.get("short_premium", ("S1", "S2", "S4"))):
@@ -442,11 +441,12 @@ class Desk:
         elif d.action == Action.ENTER:
             cand = offered[d.idea_id]
             offered_lots = cand.lots
-            if d.size_choice == Size.HALF:
+            # Halving never goes below 1 lot.
+            if d.size_choice == Size.HALF and cand.lots > 1:
                 cand = cand.resized(cand.lots // 2, self.costs)
             # Select the final quantity first: fixed per-order fees cannot be scaled.
             lots = min(cand.lots, self.gate.max_lots)
-            if self.state.consecutive_losses >= self.gate.halve_after:
+            if self.state.consecutive_losses >= self.gate.halve_after and lots > 1:
                 lots //= 2
             if lots < 1:
                 out.blocked = "size rounds to zero lots"

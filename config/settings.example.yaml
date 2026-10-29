@@ -40,6 +40,12 @@ mesh:                          # the agent mesh (desk.agents.conductor): who is 
   opus_gap_min: 5                # and at most this often, except for position events
   refresh_older_min: 10          # before a request, specialists older than this review again
   fresh_min: 30                  # an ENTER needs 3 of 4 specialist reads younger than this
+  reply_gap_min: 3               # agent-to-agent questions, challenges and stance changes wait until the
+                                 # agent's last call is this old, then are answered in one call
+  lead_every_min: 5              # the lead summarises at most this often (at once for a watch; before a request)
+  chase_after_min: 5             # the lead chases only questions unanswered this long
+  move_sd: 0.5                   # desk flat while spot moves this many of a day's SDs from the last request:
+                                 # ask the head trader (MOVE) with the devil arguing for a trade
 
 ideas:                         # trade ideas (desk.ideas, docs/TRADE_IDEAS_DESIGN.md)
   max_live: 3                    # ideas proposed, tracked or armed at once; a new one over this must replace one

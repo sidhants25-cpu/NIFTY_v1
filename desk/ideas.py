@@ -82,6 +82,29 @@ def anchor_value(fid: str, values: dict) -> float | None:
     return _num(values.get(fid))
 
 
+def wall_refs(spec: dict) -> list[str]:
+    """The OI-wall anchors an idea cites (legs and conditions). They are ranks (CALL_WALL_3: the
+    third-largest call OI strike now), so they move when OI reshuffles: run5's i2 target
+    "spot > CALL_WALL_3" fired 3 minutes after arming on a reshuffle, not on price."""
+    out = [l["at"] for l in spec["legs"]]
+    out += [c[k] for part in ("trigger", "invalidation", "target") for c in spec[part] for k in ("feature", "threshold")]
+    return list(dict.fromkeys(f for f in out if isinstance(f, str) and f.startswith(ANCHOR_GROUPS)))
+
+
+def freeze(spec: dict, values: dict) -> dict[str, float]:
+    """Each wall anchor of the idea at its strike now, kept for the idea's life from its first build."""
+    return {f: v for f in wall_refs(spec) if (v := _num(values.get(f))) is not None}
+
+
+def frozen_conditions(conds: list[dict], frozen: dict[str, float]) -> list[dict]:
+    """Conditions with each frozen wall anchor replaced by its strike (for the shadow book and
+    position watches, which read conditions without the idea)."""
+    def fix(v):
+        return f"{frozen[v]:g}" if isinstance(v, str) and v in frozen else v
+    return [{**c, "threshold": fix(c["threshold"])} if not (isinstance(c["feature"], str) and c["feature"] in frozen)
+            else c for c in conds]
+
+
 def direction_for(family: str) -> tuple[str, ...]:
     return {"S1": ("NEUTRAL",), "S2": ("NEUTRAL",), "S5": ("LONG_VOL",)}.get(family, ("BULL", "BEAR"))
 
@@ -295,6 +318,11 @@ class Idea:
     position: str | None = None           # candidate id once entered
     pnl: float | None = None              # realised net P&L of that position, once closed
     shadow: dict | None = None            # its shadow trade (desk.shadow): id, opened, mtm / pnl, reason
+    frozen: dict[str, float] = field(default_factory=dict)  # wall anchors at their strike from the first build
+
+    def values(self, values: dict) -> dict:
+        """The minute's values with this idea's wall anchors at their frozen strikes."""
+        return {**values, **self.frozen} if self.frozen else values
 
     def candidate(self) -> Candidate | None:
         return candidate_from_dict(self.cand) if self.cand else None
@@ -410,11 +438,16 @@ class IdeaBook:
 
     # --- every minute ----------------------------------------------------------------------
 
-    def built(self, iid: str, cand: Candidate | None, issue: str | None, now: datetime) -> Idea:
-        """Record a build: the first decides TRACKED or REJECTED; later ones refresh the candidate."""
+    def built(self, iid: str, cand: Candidate | None, issue: str | None, now: datetime,
+              frozen: dict[str, float] | None = None) -> Idea:
+        """Record a build: the first decides TRACKED or REJECTED (and, built, keeps `frozen`: its
+        wall anchors at the strikes it was built on); later ones refresh the candidate."""
         with self._lock:
             idea = self.get(iid)
             if idea.status == "PROPOSED":
+                if cand is not None and frozen:
+                    idea.frozen = dict(frozen)
+                    self._note(idea, "walls fixed at " + ", ".join(f"{k} {v:g}" for k, v in frozen.items()), now)
                 if cand is None:
                     idea.reject = issue
                     # A revision that fails again does not wake its author a second time.
@@ -438,10 +471,10 @@ class IdeaBook:
         events: list[tuple[Idea, str]] = []
         with self._lock:
             for idea in self.all("TRACKED", "ARMED", "ENTERED"):
-                s, h = idea.spec, idea.hold
-                trig, idea.trig = conditions(s["trigger"], values)
-                inval, idea.inval_now = conditions(s["invalidation"], values)
-                target, idea.target_now = conditions(s["target"], values)
+                s, h, v = idea.spec, idea.hold, idea.values(values)
+                trig, idea.trig = conditions(s["trigger"], v)
+                inval, idea.inval_now = conditions(s["invalidation"], v)
+                target, idea.target_now = conditions(s["target"], v)
                 if idea.status == "ENTERED":
                     if s["target"] and target is not None:
                         h["target"] = h["target"] + 1 if target else 0

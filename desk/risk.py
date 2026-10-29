@@ -127,8 +127,8 @@ class RiskGate:
             reasons.append("stale quotes on a leg")
 
         lots = min(cand.lots, self.max_lots)
-        if st.consecutive_losses >= self.halve_after:
-            lots //= 2
+        if st.consecutive_losses >= self.halve_after and lots > 1:
+            lots //= 2      # never below 1 lot
         if lots < 1:
             reasons.append("size rounds to zero lots")
         # Worst case scales with lots; candidate.max_loss is for cand.lots.

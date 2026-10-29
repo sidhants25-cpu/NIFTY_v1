@@ -7,7 +7,7 @@ import pytest
 from desk.agents.validator import AgentOutputError
 from desk.brief import flows
 from desk.brief.collect import BriefInputs
-from desk.brief.features import all_months, brief_date, build_packet
+from desk.brief.features import all_months, brief_date, build_packet, live_scale
 from desk.brief.writer import resolve, validate_plan, write_plan
 from desk.regime import load_regime_config
 
@@ -126,32 +126,55 @@ def inputs():
         stocks_daily=stocks, shares={"AAA": 10.0, "BBB": 20.0, "CCC": 30.0}, flows_raw=_raw())
 
 
+def test_live_scale_leaves_out_the_rollover_days():
+    d = list(pd.bdate_range("2026-10-21", "2026-10-30").date)    # Oct expires on the 27th
+    oct_, nov = d[:5], d
+    frames = {"OCT": _daily(oct_, [100.0 + i for i in range(5)]).assign(oi=[1000.0, 1010.0, 1030.0, 1020.0, 500.0]),
+              "NOV": _daily(nov, [101.0 + i for i in range(8)]).assign(
+                  oi=[100.0, 102.0, 104.0, 106.0, 700.0, 980.0, 990.0, 1000.0])}
+    x = BriefInputs(now=datetime(2026, 10, 30, 19, 0), lot_size=65, spot_daily=_daily(d, [22000.0] * 8),
+                    vix_daily=_daily(d, [15.0, 15.3, 15.0, 14.7, 15.0, 15.0, 15.0, 15.6]),
+                    spot_5m=pd.DataFrame(), futures=frames, fut_expiries={"OCT": d[4], "NOV": date(2026, 11, 24)},
+                    chain=pd.DataFrame(), expiry=date(2026, 11, 3), option_daily=pd.DataFrame(), stocks_daily={},
+                    shares={}, flows_raw={})
+    sc = live_scale(x, d[1:])
+    oi = sc["PX.FUT_OI_CHG_PCT"]
+    assert oi["DAY_SO_FAR"] and oi["EXCLUDED_ROLLOVER"] == ["2026-10-27", "2026-10-28", "2026-10-29"]
+    assert set(oi["BY_DAY"]) == {"2026-10-22", "2026-10-23", "2026-10-26", "2026-10-30"}
+    assert sc["VOL.VIX_CHG_PCT"]["MAX_ABS"] == pytest.approx(4.0)
+
+
 def test_build_packet_survives_missing_option_data(inputs):
     p = build_packet(inputs, load_regime_config(), days=4)
     assert p["META"]["SESSIONS"][-1] == "2026-10-28" and len(p["META"]["SESSIONS"]) == 4
     assert p["CALENDAR"]["BRIEF_FOR"] == "2026-10-29"
     assert set(p["STOCKS"]["DAYS"]) == set(p["META"]["SESSIONS"])
     assert any("OPTIONS_SNAPSHOT" in g for g in p["DATA_GAPS"])
+    assert p["LIVE_SCALE"]["PX.FUT_PRICE_CHG_PCT"]["SESSIONS"] >= 9 and p["DESK_HISTORY"] is None
     assert any("one session behind" in g for g in p["DATA_GAPS"])
     assert p["FLOWS_FNO"]["INDEX_FUTURES"]["FII"]["2026-10-27"]["NET"] == -221057
 
 
 def _plan(**over):
     b = {"lean": "MIXED", "conviction": "LOW", "thesis": "Pinned; FII cash buying 871.83 vs futures short build-up.",
+         "recap": ["Three gap-down opens, each bought."], "positioning": "FII cash buyers, index futures short.",
          "levels": [{"ref": "SPOT.LAST.LOW", "kind": "S", "note": "prior low, bought"},
                     {"ref": "SPOT.LAST.HIGH", "kind": "R", "note": "prior high"}],
-         "scenarios": [{"id": "DOWN", "when": [{"feature": "PX.SPOT", "op": "<", "ref": "SPOT.LAST.LOW"}],
-                        "favour": ["S3"], "avoid": ["S1", "S4"], "note": "break of prior low"},
-                       {"id": "RANGE", "when": [{"feature": "PX.SPOT", "op": ">", "ref": "SPOT.LAST.LOW"},
-                                                {"feature": "PX.SPOT", "op": "<", "ref": "SPOT.LAST.HIGH"}],
-                        "favour": ["S1"], "avoid": ["S5"], "note": "inside prior range"}],
+         "watch": [{"id": "DOWN", "look_for": "a break of the prior low", "why": "gap-downs keep coming",
+                    "support": ["PX.SPOT"], "against": ["BR_SUMMARY.PCT_ADVANCING"], "suits": ["S3"]},
+                   {"id": "RANGE", "look_for": "the prior range holds", "why": "dips were bought",
+                    "support": ["OC.PCR_OI"], "against": ["PX.ADX_15M"], "suits": ["S1"]}],
          "risks": ["gap risk"], "caveats": ["F&O OI one session old"]}
     b.update(over)
     return b
 
 
-PACKET = {"SPOT": {"LAST": {"LOW": 22497.7, "HIGH": 22778.05, "DATE": "2026-10-28"}},
-          "FLOWS_CASH": {"DAYS": {"2026-10-28": {"FII_NET": 871.83}}},
+PACKET = {"SPOT": {"LAST": {"LOW": 22497.7, "HIGH": 22778.05, "CLOSE": 22698.85, "DATE": "2026-10-28"}},
+          "FLOWS_CASH": {"DAYS": {"2026-10-28": {"FII_NET": 871.83, "DII_NET": 120.5}}},
+          "FLOWS_FNO": {"INDEX_FUTURES": {"FII": {"2026-10-28": {"NET": -235042, "NET_CHG": -13985, "LONG_PCT": 11.68}}}},
+          "FUT": {"DAYS": {"2026-10-28": {"OI_CHG_PCT": 3.07}}},
+          "LIVE_SCALE": {"PX.FUT_OI_CHG_PCT": {"DAY_SO_FAR": True, "MEDIAN_ABS": 1.1}},
+          "DESK_HISTORY": [{"date": "2026-10-27", "lessons": ["sat out a trend"]}],
           "CALENDAR": {"BRIEF_FOR": "2026-10-29"}, "META": {"LAST_SESSION": "2026-10-28"}}
 
 
@@ -162,19 +185,39 @@ def test_validate_plan_accepts_refs_and_packet_numbers():
 def test_validate_plan_rejects_invented_numbers_bad_refs_and_features():
     with pytest.raises(AgentOutputError, match="numbers not present"):
         validate_plan(_plan(thesis="Target 23,500."), PACKET)
+    with pytest.raises(AgentOutputError, match="numbers not present"):
+        validate_plan(_plan(recap=["Fell 412 points."]), PACKET)
     with pytest.raises(AgentOutputError, match="not numeric"):
         validate_plan(_plan(levels=[{"ref": "SPOT.LAST.DATE", "kind": "P", "note": "x"}] * 2), PACKET)
     bad = _plan()
-    bad["scenarios"][0]["when"][0]["feature"] = "PX.MADE_UP"
+    bad["watch"][0]["support"] = ["PX.MADE_UP"]
     with pytest.raises(AgentOutputError, match="unknown live features"):
         validate_plan(bad, PACKET)
 
 
-def test_resolve_fills_values_with_short_keys():
+def test_a_level_must_be_a_price_near_spot_not_an_oi_change():
+    # run5: the plan's breakout needed PX.FUT_OI_CHG_PCT > 3.07, the previous day's full-day change.
+    oi = {"ref": "FUT.DAYS.2026-10-28.OI_CHG_PCT", "kind": "R", "note": "OI build"}
+    with pytest.raises(AgentOutputError, match="Nifty prices near the last close"):
+        validate_plan(_plan(levels=[oi, _plan()["levels"][0]]), PACKET)
+
+
+def test_the_context_has_no_thresholds_only_things_to_watch():
+    with pytest.raises(AgentOutputError, match="schema"):
+        validate_plan(_plan(watch=[{"id": "UP", "when": [{"feature": "PX.FUT_OI_CHG_PCT", "op": ">", "ref": "x"}]}] * 2),
+                      PACKET)
+
+
+def test_resolve_fills_values_and_copies_pythons_sections():
     plan = resolve(validate_plan(_plan(), PACKET), PACKET)
-    assert plan["lv"][0] == ["S", 22497.7, "prior low, bought"]
-    assert plan["sc"][0]["if"] == [["PX.SPOT", "<", 22497.7]]
-    assert plan["for"] == "2026-10-29" and plan["lean"] == "MIXED"
+    assert plan["lv"][0] == ["S", 22497.7, "prior low, bought", "SPOT.LAST.LOW"]     # the source shows
+    assert plan["watch"][0] == {"id": "DOWN", "look": "a break of the prior low", "why": "gap-downs keep coming",
+                                "support": ["PX.SPOT"], "against": ["BR_SUMMARY.PCT_ADVANCING"], "suits": ["S3"]}
+    assert plan["flows"] == {"FII_IDX_FUT_ASOF": "2026-10-28", "FII_IDX_FUT_NET": -235042, "FII_IDX_FUT_NET_CHG": -13985,
+                             "FII_IDX_FUT_LONG_PCT": 11.68, "CASH_ASOF": "2026-10-28", "FII_CASH_NET": 871.83,
+                             "DII_CASH_NET": 120.5}
+    assert plan["scale"] == PACKET["LIVE_SCALE"] and plan["recent"] == PACKET["DESK_HISTORY"]
+    assert plan["for"] == "2026-10-29" and plan["lean"] == "MIXED" and "sc" not in plan
 
 
 def test_write_plan_retries_with_the_rejection_reason():
@@ -191,3 +234,16 @@ def test_write_plan_retries_with_the_rejection_reason():
     assert "24,000" in prompts[1] and "rejected" in prompts[1]
 
 
+
+
+def test_the_last_attempt_keeps_what_can_stand():
+    raw = _plan(thesis="Pinned at max pain; " + "range holds " * 40, recap=["Fell 412 points from the high."],
+                levels=[*_plan()["levels"], {"ref": "OPTIONS_SNAPSHOT.NOPE", "kind": "R", "note": "bad ref"}])
+    with pytest.raises(AgentOutputError):
+        validate_plan(raw, PACKET)
+    dropped = []
+    plan = validate_plan(raw, PACKET, dropped)
+    assert len(plan.thesis) <= 300 and plan.recap == ["Fell ? points from the high."] and len(plan.levels) == 2
+    assert any("OPTIONS_SNAPSHOT.NOPE" in d for d in dropped) and any("412" in d for d in dropped)
+    with pytest.raises(AgentOutputError, match="fewer than 2 usable levels"):
+        validate_plan(_plan(levels=[_plan()["levels"][0], {"ref": "X.Y", "kind": "S", "note": "n"}]), PACKET, [])

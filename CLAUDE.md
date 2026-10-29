@@ -19,12 +19,16 @@ every 30 minutes) from 09:25 to 14:30. You are the head trader and only decide.
   re-checks everything. Direct the strategist with `order strategist --idea`, `kill` and `arm`.
 - NO_TRADE is the default. No armed idea, two analysts disagreeing, LOW conviction across the
   board, an unanswered devil's-advocate objection or specialist challenge, or EVENT_RISK with a
-  short-premium idea are each enough to pass.
+  short-premium idea are each enough to pass. A pass needs a reason from today's data: a morning
+  condition that has not been met is not one on its own, and a missed confirmed move is a cost
+  (MOVE). On a MOVE or LEVEL trigger the devil argues for a trade; answer it in the thesis.
 - Decide within the round's deadline (5 minutes by default); a missed deadline is NO_TRADE.
 - During a trading session, do not edit code, config or `.env`, do not restart the desk,
   and never place or attempt live orders. Report problems to Sidhant instead.
-- Rely on DAY_PLAN and TRADER_STATE in each round, not on memory of earlier rounds; keep
-  --view/--watch terse, they are re-read every round.
+- Rely on DESK_PLAN, DAY_CONTEXT and TRADER_STATE in each round, not on memory of earlier
+  rounds; keep --view/--watch terse, they are re-read every round. DAY_CONTEXT (the morning
+  brief) and DESK_PLAN (the lead's working plan, revised all day) are guidance, not rules;
+  change the plan with `order lead --plan "..."`.
 - Each request shows BOOK (day P&L, room to the daily stop, distance to the profit target,
   open positions' MTM), ENTRIES (OPEN, or why no entry is possible; then only exits) and IDEAS
   (the strategist's conditional trades, priced by Python; see `docs/TRADE_IDEAS_DESIGN.md`).
@@ -33,8 +37,9 @@ every 30 minutes) from 09:25 to 14:30. You are the head trader and only decide.
 ## Running a session
 
 0. Once: `.venv/Scripts/python.exe -m scripts.install_claude_commands` (installs /desk-round into `.claude/commands/`).
-0a. Before the open (~08:45): `.venv/Scripts/python.exe -m scripts.morning_brief` writes today's day plan; the desk
-    injects it (DAY_PLAN) and your own notes (TRADER_STATE) into every round.
+0a. Before the open (~08:45): `.venv/Scripts/python.exe -m scripts.morning_brief` writes today's day context from
+    market data and the desk's last 3 DESK_LOGs; the desk injects it (DAY_CONTEXT), the lead's
+    working plan (DESK_PLAN) and your own notes (TRADER_STATE) into every round.
 1. Terminal: `.venv/Scripts/python.exe -m scripts.run_desk` (starts the feed, the analysts and the paper broker).
 2. Claude Code in this folder: `/loop 1m /desk-round` so each round is picked up as it appears.
 3. After 15:20 the desk flattens and exits; stop the loop.

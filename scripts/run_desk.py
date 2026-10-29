@@ -329,7 +329,16 @@ async def main() -> None:
     summary = desk.ideas_day(store / "desk" / "ideas", now_ist())
     for line in summary:
         log.info("ideas: %s", line)
-    day.close_day(desk.status(now_ist())["closed"], ideas=summary)
+    # The DESK_LOG the next mornings read: Python's facts, then the lead's lessons from them.
+    closed = desk.status(now_ist())["closed"]
+    day.close_day(closed, ideas=summary, calls=desk.mesh.calls(), plan=board.desk_plan())
+    latest = desk._latest_snapshot
+    lessons = await asyncio.to_thread(conductor.lessons, latest[1].market if latest else {}, now_ist(),
+                                      day.state["eod"])
+    if lessons:
+        day.close_day(closed, ideas=summary, calls=desk.mesh.calls(), plan=board.desk_plan(), lessons=lessons)
+        for line in lessons:
+            log.info("lesson: %s", line)
     pnl = sum(p.pnl for p in desk.broker.closed)
     log.info("session done: %d trades, realised P&L %.0f", len(desk.broker.closed), pnl)
 

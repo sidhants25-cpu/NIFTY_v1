@@ -57,7 +57,15 @@ class ChatCompletionsTransport:
                                   headers={"Authorization": f"Bearer {api_key}",
                                            "x-opencode-session": uuid.uuid4().hex})
 
-    def __call__(self, system: str, user: str, schema: dict) -> str:
+    def with_timeout(self, seconds: float) -> "Transport":
+        """The same model and connection with its own per-call timeout (the strategist's replies
+        are the desk's longest and need more time than a specialist's)."""
+        def call(system: str, user: str, schema: dict) -> str:
+            return self(system, user, schema, timeout=seconds)
+        call.usage = self.usage
+        return call
+
+    def __call__(self, system: str, user: str, schema: dict, timeout: float | None = None) -> str:
         body: dict = {
             "model": self.model,
             "messages": [
@@ -69,14 +77,14 @@ class ChatCompletionsTransport:
             body["reasoning_effort"] = self.reasoning_effort
         if self._json_mode:
             body["response_format"] = {"type": "json_object"}
-        resp = self._http.post("/chat/completions", json=body)
+        resp = self._http.post("/chat/completions", json=body, **({"timeout": timeout} if timeout else {}))
         if resp.status_code == 400 and self._json_mode and "response_format" in resp.text:
             self._json_mode = False
-            return self(system, user, schema)
+            return self(system, user, schema, timeout)
         if resp.status_code == 400 and self.reasoning_effort and "reasoning_effort" in resp.text:
             log.warning("gateway rejected reasoning_effort=%s; continuing without it", self.reasoning_effort)
             self.reasoning_effort = None
-            return self(system, user, schema)
+            return self(system, user, schema, timeout)
         resp.raise_for_status()
         data = resp.json()
         self._local.usage = data.get("usage")

@@ -154,15 +154,44 @@ class ThreadUpdate(Strict):
     state: str = Field(max_length=160, description="one line: where the thread stands; both positions if unresolved")
 
 
+class PlanStatus(str, Enum):
+    OPEN = "OPEN"              # not yet shown either way today
+    SUPPORTED = "SUPPORTED"    # today's data backs it
+    WEAKENING = "WEAKENING"
+    DEAD = "DEAD"
+
+
+class PlanItem(Strict):
+    id: str = Field(max_length=12, description="a DAY_CONTEXT watch id, or a new short upper-case id")
+    status: PlanStatus
+    note: str = Field(max_length=160, description="what today's data says about it, citing features or message ids")
+
+
+class DeskPlan(Strict):
+    """The desk's working plan, kept by the lead through the day. Seeded from DAY_CONTEXT.watch;
+    a guide for the desk, not a rule: nothing is enforced."""
+    story: str = Field(max_length=400, description="the day so far on the market and the desk")
+    items: list[PlanItem] = Field(default_factory=list, max_length=5,
+                                  description="the things the desk is watching, with their status today")
+
+
 class LeadReport(Strict):
-    """The desk lead (chief of staff). It summarises and chases; it does not trade or judge the plan."""
-    desk_so_far: str = Field(max_length=600, description="one paragraph: the day on the desk so far (replaces the last)")
+    """The desk lead (chief of staff). It keeps the desk's working plan, settles threads, briefs
+    and chases; it does not trade."""
+    desk_plan: DeskPlan = Field(description="the working plan (replaces the last)")
     threads: list[ThreadUpdate] = Field(default_factory=list, max_length=6)
-    brief: str = Field(max_length=800, description="for the head trader: what the desk agrees on, open splits with "
-                                                   "both sides and message ids, unanswered questions, stale views")
+    brief: str = Field(max_length=600, description="for the head trader, this request only: open splits with both "
+                                                   "sides and message ids, unanswered questions, stale views (the "
+                                                   "story is in desk_plan)")
     escalate: str | None = Field(default=None, max_length=200,
                                  description="why the head trader must look now; null if nothing needs it")
     chase: list[Note] = Field(default_factory=list, max_length=2, description="ASKs chasing unanswered questions")
+
+
+class LeadLessons(Strict):
+    """The lead's lessons at the close, for the next mornings: context, never rules."""
+    lessons: list[str] = Field(max_length=3, description="each under 160 characters: what today taught the desk, "
+                                                         "citing what happened")
 
 
 class InvalCondition(Strict):
@@ -264,7 +293,8 @@ class TraderDecision(Strict):
     working_view: str | None = Field(default=None, max_length=300,
                                      description="your current read of the day, replaces the previous one")
     watch: str | None = Field(default=None, max_length=200, description="what to check next round")
-    scenario_id: str | None = Field(default=None, description="DAY_PLAN scenario id you are trading under, if any")
+    plan_item: str | None = Field(default=None, max_length=12,
+                                  description="the DESK_PLAN or DAY_CONTEXT watch id you act on, if any")
     # Mesh desk: the invalidation as up to 3 conditions Python checks every minute (desk.watches).
     inval: list[InvalCondition] = Field(default_factory=list, max_length=3,
                                         description="on ENTER: conditions that, when they hold, put an exit review to you")

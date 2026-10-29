@@ -26,7 +26,7 @@ def mesh_request(desk_dir, rid="r1"):
               "BRIEF": {"t": "09:56", "id": "m12", "text": "Desk leans up."}, "DEVIL": None, "WATCHES": [],
               "REGIME": MARKET["REGIME"], "OPEN_POSITIONS": [],
               "IDEAS": [{"id": IID, "thesis": "FADE_DOWN", "family": "S4", "direction": "BULL", "status": "ARMED",
-                         "since": "09:58", "enterable": True, "matrix": "IN", "fits": "FITS UP", "by": "strategist",
+                         "since": "09:58", "enterable": True, "matrix": "IN", "by": "strategist",
                          "thread": "m9", "legs": ["SELL PE @OC.PUT_WALLS.PUT_WALL_1 -1"],
                          "trigger": [["PX.SPOT", ">", "PX.VWAP", 25512.35, True]],
                          "invalidation": [["PX.SPOT", "<", "OC.PUT_WALLS.PUT_WALL_1", 25512.35, False]],
@@ -58,7 +58,7 @@ def test_pending_shows_the_desk_view(desk_dir, capsys):
     assert tr.main(["pending"]) == 0
     out = capsys.readouterr().out
     assert "TRIGGER  HEARTBEAT" in out and "coverage 3 of 4" in out and "Desk leans up." in out
-    assert "fits=FITS UP" in out and "i1 FADE_DOWN S4 BULL  ARMED" in out and "enterable=True" in out
+    assert "matrix=IN" in out and "i1 FADE_DOWN S4 BULL  ARMED" in out and "enterable=True" in out
     assert "unanswered ['m11 breadth']" in out and "no candidate: not built yet" in out
 
 
