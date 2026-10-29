@@ -125,7 +125,6 @@ class Conductor:
         # Bookkeeping that must survive a restart lives on the board (kv); the rest is per process.
         self.labels: dict[str, Any] = {}
         self._label_pend: dict[str, tuple[Any, int]] = {}      # label -> (new value, minutes held)
-        self.pending: list[str] = []                 # head-trader reasons held back by the gap
         self.position_reasons: list[str] = []
         self.challenge: tuple[str, datetime] | None = None
         self.offered: list[dict] = []                # the last request's candidates, with fits
@@ -135,6 +134,16 @@ class Conductor:
     def _last_opus(self) -> datetime | None:
         t = self.board.get("last_opus")
         return datetime.fromisoformat(t) if t else None
+
+    @property
+    def pending(self) -> list[str]:
+        """Head-trader reasons held back by the gap, on the board so a restart does not lose
+        an escalation that was waiting for its request."""
+        return self.board.get("pending", [])
+
+    @pending.setter
+    def pending(self, reasons: list[str]) -> None:
+        self.board.put("pending", list(reasons))
 
     def _since(self) -> list[str]:
         return self.board.get("since", [])

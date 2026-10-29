@@ -255,3 +255,10 @@ def test_an_agent_that_abstained_is_asked_again(tmp_path):
     d.abstain.discard("chain")
     assert any(r.startswith("ASK") for r in minute(c, snaps, day, "10:02").woken.get("chain", []))
     assert "chain" not in minute(c, snaps, day, "10:03").woken                    # answered: not again
+
+
+def test_a_held_back_escalation_survives_a_restart(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    c.pending = ["ESCALATE: split on the active scenario"]
+    again = Conductor(c.board, c.mesh, c.watches, d.analyst, d.trader, day, MeshConfig())
+    assert again.pending == ["ESCALATE: split on the active scenario"]
