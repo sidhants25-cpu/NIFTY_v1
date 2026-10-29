@@ -238,9 +238,15 @@ class Board:
             self._db.execute("INSERT INTO reject VALUES (?,?,?,?)",
                              (self.day, t.isoformat(timespec="seconds"), agent, error[:500]))
 
-    def rejects(self) -> list[dict]:
+    def rejects(self, agent: str | None = None, since: str | None = None) -> list[dict]:
+        """The day's reject log; `agent`'s entries only, and only those from `since` (ISO time) on."""
+        q, args = "SELECT t, agent, error FROM reject WHERE day=?", [self.day]
+        if agent:
+            q, args = q + " AND agent=?", [*args, agent]
+        if since:
+            q, args = q + " AND t>=?", [*args, since]
         with self._lock:
-            return [dict(r) for r in self._db.execute("SELECT t, agent, error FROM reject WHERE day=?", (self.day,))]
+            return [dict(r) for r in self._db.execute(q, args)]
 
 
 def _row(r: sqlite3.Row) -> dict:

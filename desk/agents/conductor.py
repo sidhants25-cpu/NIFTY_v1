@@ -1068,8 +1068,11 @@ class Conductor:
     def _strategist_ideas(self) -> dict:
         ideas = self.ideas.all()
         live = [i for i in ideas if i.status in LIVE]
+        revised = {i.spec.get("revises") for i in ideas} - {None}
         done = [{"id": i.id, "status": i.status, "thesis": i.spec["thesis"], "family": i.spec["family"],
-                 "note": i.reject or (i.history[-1][2] if i.history else None)}
+                 "note": i.reject or (i.history[-1][2] if i.history else None),
+                 # A rejected idea may be revised once: say whether this one still can.
+                 **({"revisable": not (i.spec.get("revises") or i.id in revised)} if i.status == "REJECTED" else {})}
                 for i in ideas if i.status not in LIVE and i.status != "ENTERED"][-5:]
         out = {"LIVE": [self._idea_row(i) for i in ideas if i.status in (*LIVE, "ENTERED")], "DONE": done,
                "SLOTS": max(self.ideas.max_live - len(live), 0)}
@@ -1122,14 +1125,20 @@ class Conductor:
         dropped: list[str] = []
 
         def check(reply: StrategistReply) -> None:
-            """A kill of an idea that is not its own is dropped. An idea over the caps bounces once:
-            the idea is the strategist's product and the fix (replaces) is its to make."""
+            """A kill of an idea that is not its own is dropped. A `revises` or `replaces` that does
+            not apply is dropped and the idea goes in as a new one (run5/run6: "a rejected idea may
+            be revised once" cost a whole second call twice). An idea over the live cap bounces
+            once: the idea is the strategist's product and the fix (replaces) is its to make."""
             bad = [k for k in reply.kill if k not in mine]
             if bad:
                 reply.kill = [k for k in reply.kill if k in mine]
                 dropped.append(f"kill {bad}: not live ideas of yours")
             if reply.idea:
                 err = self.ideas.check_new(reply.idea.model_dump(mode="json"), STRATEGIST, reply.kill)
+                if err and err.startswith(("revises ", "replaces ")):
+                    setattr(reply.idea, err.split()[0], None)
+                    dropped.append(f"idea {err}; taken as a new idea")
+                    err = self.ideas.check_new(reply.idea.model_dump(mode="json"), STRATEGIST, reply.kill)
                 if err:
                     raise AgentOutputError(f"idea: {err}")
         try:

@@ -93,6 +93,11 @@ class Mesh:
         record = self.record(role, nb)
         if record:
             out["MY_RECORD"] = record
+        # What Python dropped from its last reply (or its ideas, watches, posts) and since,
+        # so a slip that cost no second call is still told to it once.
+        dropped = [[r["t"][11:16], r["error"]] for r in self.board.rejects(role, nb.get("at"))][-3:]
+        if dropped:
+            out["DROPPED"] = dropped
         plan = self.board.desk_plan()
         if plan:
             out["DESK_PLAN"] = plan

@@ -259,7 +259,7 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
         update["inval"] = keep(obj.inval, lambda c: _check_inval(c, keys, values, allowed), "inval")
     if getattr(obj, "idea", None):
         # The strategist's product: a bad idea bounces (the error says what to fix), even here.
-        update["idea"] = _check_idea(obj.idea, keys, values, allowed)
+        update["idea"] = _check_idea(obj.idea, keys, values, allowed, dropped if lenient else None)
     for ref_field in ("support_strike_ref", "resistance_strike_ref", "strongest_objection_ref"):
         ref = dumped.get(ref_field)
         if ref and resolve(ref, keys) is None and ref not in (candidate_ids or set()):
@@ -445,11 +445,25 @@ def _anchor(fid: str, keys: set[str], values: dict[str, Any]) -> str:
     return full
 
 
-def _check_idea(idea, keys: set[str], values: dict[str, Any], allowed: set[float]):
+def _check_idea(idea, keys: set[str], values: dict[str, Any], allowed: set[float], dropped: list[str] | None = None):
+    """With `dropped` (lenient), a faulty condition is dropped rather than bouncing the idea, as
+    long as its part keeps one: a trigger left empty would arm at once and an idea needs an
+    invalidation. run6 09:23: one invalidation comparing PX.FUT_OI_CHG_PCT with
+    PX.FUT_PRICE_CHG_PCT cost a whole second strategist call."""
     legs = [l.model_copy(update={"at": _anchor(l.at, keys, values)}) for l in idea.legs]
     update = {"legs": legs, "refs": _resolve_all(idea.refs, keys, "ref")}
     for part in ("trigger", "invalidation", "target"):
-        update[part] = [_check_condition(c, keys, values, allowed, part) for c in getattr(idea, part)]
+        conds, kept, errs = getattr(idea, part), [], []
+        for c in conds:
+            try:
+                kept.append(_check_condition(c, keys, values, allowed, part))
+            except AgentOutputError as exc:
+                errs.append(exc)
+        if errs and (dropped is None or (part != "target" and not kept)):
+            raise errs[0]
+        if errs:
+            dropped.extend(f"idea {part}: {e}" for e in errs)
+        update[part] = kept
     checked = idea.model_copy(update=update)
     err = spec_error(checked.model_dump(mode="json"))
     if err:

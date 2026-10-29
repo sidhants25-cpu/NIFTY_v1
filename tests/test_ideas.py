@@ -243,6 +243,34 @@ def test_a_rejected_idea_may_be_revised_once_and_caps_hold(tmp_path):
     assert book.get("i3").status == "DEAD" and book.get("i3").history[-1][2] == f"replaced by {new.id}"
 
 
+def test_slips_in_the_strategists_idea_cost_no_second_call(tmp_path):
+    """run5/run6: a second revision and one bad condition each rejected a whole reply. Now the
+    slip is dropped and said; only what cannot be fixed bounces."""
+    c, o = office(tmp_path)
+    bad = {"feature": "OC.PCR_OI", "op": ">", "threshold": "VOL.VIX"}             # not the same scale
+    o.replies = [{"idea": IDEA}]
+    c._run_strategist(MARKET, at("10:00"), ["TASK m1 from opus"])
+    c.ideas.built("i1", None, "today.POP_PCT 21.4 is under the floor 30.0", at("10:01"))
+    o.replies = [{"idea": {**IDEA, "revises": "i1", "invalidation": [*IDEA["invalidation"], bad], "target": [bad]}}]
+    c._run_strategist(MARKET, at("10:02"), ["IDEA_REJECTED i1"])
+    assert len(o.called("strategist")) == 2                                         # no retry
+    i2 = c.ideas.get("i2")
+    assert i2.spec["revises"] == "i1" and len(i2.spec["invalidation"]) == 1 and i2.spec["target"] == []
+    c.ideas.built("i2", None, "still thin", at("10:03"))
+    o.replies = [{"idea": {**IDEA, "revises": "i1"}}]                               # i1 was revised already
+    c._run_strategist(MARKET, at("10:04"), ["IDEA_REJECTED i2"])
+    assert len(o.called("strategist")) == 3 and c.ideas.get("i3").spec["revises"] is None
+    done = {r["id"]: r for r in o.called("strategist")[-1]["IDEAS"]["DONE"]}
+    assert done["i1"]["revisable"] is False and done["i2"]["revisable"] is False
+    told = " ".join(e for _, e in o.called("strategist")[-1]["DESK"]["DROPPED"])     # told once, next call
+    assert "taken as a new idea" not in told and "idea invalidation" in told and "idea target" in told
+    assert "taken as a new idea" in c.board.rejects("strategist")[-1]["error"]
+    # A trigger left with nothing would arm at once: that still bounces, and the retry fixes it.
+    o.replies = [{"idea": {**IDEA, "trigger": [bad]}}, {"idea": IDEA}]
+    c._run_strategist(MARKET, at("10:06"), ["HEARTBEAT"])
+    assert len(o.called("strategist")) == 5 and c.ideas.get("i4").spec["trigger"] == IDEA["trigger"]
+
+
 def test_head_trader_arm_lasts_one_decision_and_the_window_closes(tmp_path):
     book, _ = book_with_board(tmp_path)
     book.propose("strategist", {**IDEA, "trigger": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_HIGH"}]}, at("10:00"))

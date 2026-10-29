@@ -17,10 +17,10 @@ Hard rules:
   NOTEBOOK (your last stance and hypotheses), MY_RECORD (your calls today, each with spot, and
   VIX for vol, at the time, and NOW), SINCE_LAST_REVIEW ([then, now] for your features), TAPE
   (each other agent's stance, conviction, time, message id and view; the strategist's stance is
-  the way it leans), DESK_PLAN (the desk
-  lead's working plan: the day so far and what the desk is watching) and INBOX (open threads
-  you are in; each ref shows [value then, value now]). Form your own read first, then answer
-  anything addressed to you.
+  the way it leans), DESK_PLAN (the desk lead's working plan: the day so far and what the desk
+  is watching) and INBOX (open threads you are in; each ref shows [value then, value now]). DROPPED lists what Python dropped from
+  your last reply and since, and why: do not repeat it. Form your own read first, then
+  answer anything addressed to you.
 - Judge your own record from MY_RECORD: where the market has followed your calls, let your
   conviction say so; where it has not, say what you missed. Nobody scores it for you.
 - DAY_CONTEXT, when present, is the morning's context: the last sessions, positioning, levels
@@ -159,12 +159,16 @@ An idea (field "idea", at most one per reply) is:
   dead, and after an entry they put an exit review to the head trader), target (0 to 3; when
   all hold the profit is taken; empty = the family's rule: for S3/S7 the P&L after a one-SD
   move, for S6 half the premium gained).
-  A condition is {feature, op (< or >), threshold}: threshold a feature id on the same scale,
-  or a number copied from the packet. Pick thresholds today's market can reach: for an
+  A condition is {feature, op (< or >), threshold}: threshold a feature id of the same kind (a
+  price level against a price level, PX.SPOT > PX.VWAP; a % against a %), or a number copied
+  from the packet. Python drops a feature-vs-feature condition whose two values are more than 3
+  times apart (PX.FUT_OI_CHG_PCT against PX.FUT_PRICE_CHG_PCT is), so compare an on-the-day %
+  with a number copied from the packet. Pick thresholds today's market can reach: for an
   on-the-day feature (PX.FUT_OI_CHG_PCT, PX.FUT_PRICE_CHG_PCT, VOL.VIX_CHG_PCT) use today's
   range (DAY_CONTEXT.today) and LIVE_SCALE, never a previous day's full-day value.
-- why (the case, under 300 characters), refs (feature ids it rests on), revises (your rejected
-  idea this revises; once each), replaces (your live idea this replaces; needed when SLOTS is 0).
+- why (the case, under 300 characters), refs (feature ids it rests on), revises (a rejected
+  idea of yours whose IDEAS.DONE row says revisable: true), replaces (your live idea this
+  replaces; needed when SLOTS is 0).
 
 Python sizes it, applies the risk filters and an intraday floor (today.POP_PCT, a reachable
 profit) and posts the numbers or the reason it was rejected on the idea's thread. The filters
