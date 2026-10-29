@@ -18,8 +18,10 @@ Every minute, after the snapshot, `observe` (Python only, never waits on a model
      or died, on a head-trader order or a question or challenge addressed to it, and (in
      `work`) after specialist reads that changed a stance; never after the entry cutoff
 Then `work` (the model calls; the desk runs it whenever the previous one has finished):
-     queued specialists run in parallel; then the desk lead summarises, settles threads,
-     briefs the head trader (with an IDEAS line) and may escalate. The strategist runs in its
+     queued specialists run in parallel; then the desk lead, in its own lane, summarises,
+     settles threads, briefs the head trader (with an IDEAS line) and may escalate: `work`
+     returns without waiting for it, and its escalation counts in the `work` after it finishes
+     (at once in `tick`). The strategist runs in its
      own lane: `work` starts its call in the background and never waits for it (its calls are
      the desk's longest, 1-3 minutes); reasons that arrive while it is busy wait for its next
      call, and its finished call makes the lead due so the next brief picks up a new idea.
@@ -42,7 +44,7 @@ the day) keeps the Python side running but wakes nobody.
 
 `decide` then refreshes any specialist whose read is older than 10 minutes, has the devil
 attack the idea the head trader is most likely to take (one it challenged, else the latest
-armed, else the tracked one closest to arming), assembles the head trader's desk view with
+armed, else the tracked one closest to arming) while the lead writes its brief, assembles the head trader's desk view with
 the IDEAS table and asks. Building and pricing ideas and execution (re-price, coverage, risk
 gate) stay in desk.runner.
 """
@@ -90,6 +92,18 @@ LEVEL_WAKES = ("price", "chain")
 def day_sd(spot: float, atm_iv: float) -> float:
     """One day's standard deviation of spot in points, from the weekly ATM IV (percent)."""
     return spot * atm_iv / 100 / math.sqrt(252)
+
+
+def _no_devil(trigger: "Trigger", case: str | None) -> str:
+    """What the head trader's DEVIL says when the devil did not run, so an empty field is not
+    read as an argument to answer (or supplied)."""
+    if trigger.kind != "DECISION":
+        return "NOT RUN: the devil runs on decision requests, not the opening"
+    if case:
+        return "NOT RUN: no live idea trades the move's direction; the strategist was woken to propose one"
+    return "NOT RUN: no live idea to attack"
+
+
 LEAD_TAPE = ("PX.SPOT", "PX.VWAP", "PX.OR_HIGH", "PX.OR_LOW", "PX.ADX_15M", "PX.FUT_BUILDUP", "OC.PCR_OI",
              "OC.MAX_PAIN", "OC.CALL_WALLS", "OC.PUT_WALLS", "OC.ATM_IV", "VOL.VIX", "VOL.VRP",
              "BR.PCT_ADVANCING", "BR.PCT_ABOVE_VWAP")
@@ -179,6 +193,12 @@ class Conductor:
         self._mgr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="manager")
         self._mgr_job: Future | None = None
         self._mgr_wake: list[str] = []
+        # The desk lead's lane: its call (the working plan, threads and brief, often a minute of
+        # reasoning) runs beside the specialists, so the next minute's reviews never wait on it
+        # (29 Oct 13:41: 79 s with no specialist able to wake). Its reply reaches the next `work`.
+        self._lead_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lead")
+        self._lead_job: Future | None = None
+        self._lead_done: dict | str | None = None
         # Wakes queued by `observe` for the next `work`, with the label changes behind them.
         self._wakes: dict[str, list[str]] = {}
         self._strat_wake: list[str] = []
@@ -239,9 +259,9 @@ class Conductor:
     # --- every minute ------------------------------------------------------------------------
 
     def tick(self, market: dict, now: datetime, open_ids: set[str] = frozenset(), quiet: bool = False) -> TickResult:
-        """One minute of the desk in one call: observe, then work."""
+        """One minute of the desk in one call: observe, then work (the lead waited for, in lockstep)."""
         fired = self.observe(market, now, open_ids, quiet).fired
-        out = self.work(market, now)
+        out = self.work(market, now, wait_lead=True)
         self.wait_strategist()
         self.wait_risk()
         self.wait_manager()
@@ -280,6 +300,37 @@ class Conductor:
             self._strat_wake = [r for r in self._strat_wake if r not in reasons]
             self._strat_done = rep
         self.board.put("lead_due", True)
+        return rep
+
+    # --- the desk lead's lane ------------------------------------------------------------------
+
+    @property
+    def lead_busy(self) -> bool:
+        job = self._lead_job
+        return job is not None and not job.done()
+
+    def wait_lead(self, timeout: float | None = None) -> None:
+        job = self._lead_job
+        if job is not None:
+            job.result(timeout)
+
+    def _take_lead(self) -> dict | str | None:
+        with self._lock:
+            done, self._lead_done = self._lead_done, None
+        return done
+
+    def _submit_lead(self, market: dict, now: datetime, reasons: list[str]) -> Future:
+        self._lead_job = job = self._lead_pool.submit(self._lead_lane, market, now, reasons)
+        return job
+
+    def _lead_lane(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
+        try:
+            rep = self._run_lead(market, now, reasons)
+        except Exception as exc:              # never lose the lane to one bad call
+            log.exception("desk lead call failed")
+            rep = f"ABSTAIN: {exc}"
+        with self._lock:
+            self._lead_done = rep
         return rep
 
     # --- the risk officer's lane ----------------------------------------------------------------
@@ -567,9 +618,10 @@ class Conductor:
             out.append(f"IDEA_{idea.status} {idea.id}: {idea.reject or idea.history[-1][2]}")
         return out
 
-    def work(self, market: dict, now: datetime) -> TickResult:
-        """Run the queued wakes (specialists, then the strategist, then the lead) and say whether
-        to ask the head trader."""
+    def work(self, market: dict, now: datetime, wait_lead: bool = False) -> TickResult:
+        """Run the queued wakes (specialists; the strategist and the lead in their lanes) and say
+        whether to ask the head trader. The lead's reply (its escalation) counts in the `work`
+        after it finishes; `wait_lead` waits for it here instead (a minute in one call)."""
         out = TickResult()
         with self._lock:
             wakes, self._wakes = self._wakes, {}
@@ -618,7 +670,14 @@ class Conductor:
             out.woken[MANAGER] = mgr_wake
             self._kv_merge("tried", {MANAGER: now.isoformat(timespec="seconds")})
             self._mgr_job = self._mgr_pool.submit(self._manager_lane, market, now, mgr_wake)
-        out.lead = self._run_lead(market, now, lead_wake) if run_lead else None
+        if run_lead and self.lead_busy:
+            with self._lock:                      # its next call picks these up
+                self._lead_wake += [r for r in lead_wake if r not in self._lead_wake]
+        elif run_lead:
+            self._submit_lead(market, now, lead_wake)
+        if wait_lead:
+            self.wait_lead()
+        out.lead = self._take_lead()
         out.trigger = self._trigger(now, changes, out.lead)
         return out
 
@@ -846,8 +905,7 @@ class Conductor:
             "DAY_CONTEXT": self.day.context() if self.day else None,
         })
         ideas = self._lead_ideas()
-        if ideas:
-            packet["IDEAS"] = ideas
+        packet["IDEAS"] = ideas or "none: no live ideas"
         ended = self._ideas_ended(self.board.get("last_lead"))
         if ended:
             # run5 09:30: the lead's brief still described i1 and i2 as live after both had ended.
@@ -997,19 +1055,28 @@ class Conductor:
                 r["enterable"] = r["enterable"] if r["enterable"] is not True else "no entry at the opening"
             return rows
         rows = idea_rows()
-        devil = None
+        devil, case = None, None
         if trigger.kind == "DECISION":
-            if self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
-                         older_than=timedelta(minutes=self.cfg.refresh_older_min)) or self.board.get("lead_due"):
-                self._run_lead(market, now, ["REFRESH: the head trader is about to decide"])
+            refreshed = self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market,
+                                  now, older_than=timedelta(minutes=self.cfg.refresh_older_min))
+            self.wait_lead()                          # a brief already being written
+            lead = None
+            if refreshed or self.board.get("lead_due"):
+                lead = self._submit_lead(market, now, ["REFRESH: the head trader is about to decide"])
             case = next((r for r in trigger.reasons if r.startswith(("MOVE:", "LEVEL:"))), None)
+            # The devil reads the specialists and the ideas, not the lead's new brief: it runs while
+            # the lead writes, so the request waits for the slower of the two, not both.
             devil = self._devil(market, rows, now, case=case)
+            if lead is not None:
+                lead.result()
+            self._take_lead()                         # this request carries its brief
             if devil is not None:
                 rows = idea_rows()                    # with the devil's verdict on the idea it attacked
         self.offered = rows
         cand_ids = {r["id"] for r in rows if r["enterable"] is True}
 
-        packet = self._desk_view(trigger, market, rows, open_ids, now, devil, book, entries)
+        packet = self._desk_view(trigger, market, rows, open_ids, now,
+                                 devil if devil is not None else _no_devil(trigger, case), book, entries)
         overridden = None
         try:
             decision = _ask(self.trader, HEAD_TRADER, packet, TraderDecision, cand_ids | set(open_ids))

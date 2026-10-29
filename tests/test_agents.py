@@ -281,11 +281,23 @@ def test_opencode_prefix_stripped_and_effort_fallback():
     assert bodies[0]["model"] == "deepseek-v4.1-flash" and "reasoning_effort" not in bodies[-1]
 
 
-def test_opencode_transport_sends_session_header_and_checks_effort():
+def test_opencode_transport_sends_one_session_per_seat_and_checks_effort():
+    import httpx
     from desk.agents.llm import ChatCompletionsTransport
 
-    t = ChatCompletionsTransport("https://opencode.ai/zen/go/v1", "k", "deepseek-v4.1-flash", "high")
-    assert len(t._http.headers["x-opencode-session"]) == 32
+    sessions = []
+
+    def handler(request):
+        sessions.append(request.headers["x-opencode-session"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    t = ChatCompletionsTransport("https://opencode.ai/inference/go/openai/v1", "k", "deepseek-v4.1-flash", "high")
+    t._http = httpx.Client(base_url="https://opencode.ai/inference/go/openai/v1", transport=httpx.MockTransport(handler))
+    t("price seat", "u1", {})
+    t.with_timeout(5)("price seat", "u2", {})
+    t("chain seat", "u1", {})
+    assert sessions[0] == sessions[1] != sessions[2]
+    assert ChatCompletionsTransport("https://x/v1", "k", "m").session("price seat") != sessions[0]   # a new run
     with pytest.raises(ValueError):
         ChatCompletionsTransport("https://x/v1", "k", "m", "extreme")
 

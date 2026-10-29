@@ -88,8 +88,11 @@ def _log_usage(transport: Transport, schema: type[BaseModel], system: str, promp
         log.info("llm %s chars=%d", schema.__name__, len(system) + len(prompt))
         return
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", u.get("prompt_cache_hit_tokens"))
-    log.info("llm %s chars=%d prompt=%s cached=%s completion=%s", schema.__name__, len(system) + len(prompt),
-             u.get("prompt_tokens"), cached, u.get("completion_tokens"))
+    reasoning = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    # OpenCode Go reports what the call took from the plan's allowance, in dollars.
+    allowance = (u.get("opencode") or {}).get("allowance")
+    log.info("llm %s chars=%d prompt=%s cached=%s completion=%s reasoning=%s allowance=%s", schema.__name__,
+             len(system) + len(prompt), u.get("prompt_tokens"), cached, u.get("completion_tokens"), reasoning, allowance)
 
 
 def guard(decision: TraderDecision, idea_ids: set[str], open_ids: set[str],
