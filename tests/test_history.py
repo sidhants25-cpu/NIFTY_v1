@@ -58,12 +58,13 @@ def test_history_sections_wall_oi_from_bars():
         ms = int((T0 + timedelta(minutes=i)).replace(tzinfo=IST).timestamp() * 1000)
         bars.apply({"instrument_key": "C23100", "recv_ts": ms, "oi": 1000.0 + 10 * i})
         bars.apply({"instrument_key": "FUT", "recv_ts": ms, "oi": 2000.0 + 20 * i, "ltp": 1.0})
-    chain = pd.DataFrame({"strike": [23100.0, 22500.0], "side": ["CE", "PE"], "instrument_key": ["C23100", None]})
+    chain = pd.DataFrame({"strike": [23100.0, 22500.0], "side": ["CE", "PE"], "instrument_key": ["C23100", None],
+                          "prev_oi": [900.0, 500.0]})
     spot = pd.DataFrame({"close": [100.0, 101.0, 100.5, 101.5, 101.0]})
     h = history_sections(log, market(39, wall=23100.0), chain, bars, "FUT", spot, now)
     w = h["HIST_OC"]["WALL_OI"]
     assert w["CALL_WALL_1"]["OI"] == 1390.0 and w["CALL_WALL_1"]["OI_CHG_15M"] == 150.0
-    assert w["CALL_WALL_1"]["OI_CHG_30M"] == 300.0 and w["CALL_WALL_1"]["OI_CHG_SINCE_OPEN"] == 390.0
+    assert w["CALL_WALL_1"]["OI_CHG_30M"] == 300.0 and w["CALL_WALL_1"]["OI_CHG_DAY"] == 490.0  # against the previous session
     assert w["PUT_WALL_1"]["OI"] is None                       # no instrument on the feed: unknown, not zero
     assert h["HIST_OC"]["WALL_MOVES"] == [["09:50", "CALL_WALL_1", 23000.0, 23100.0]]
     assert h["HIST_PX"]["FUT_OI_CHG_15M_PCT"] == pytest.approx((2780 / 2480 - 1) * 100)
@@ -72,3 +73,11 @@ def test_history_sections_wall_oi_from_bars():
 
 def test_intraday_rv_needs_a_few_bars():
     assert intraday_rv_pct(pd.DataFrame({"close": [1.0, 2.0]})) is None
+
+
+def test_a_swap_of_wall_rank_is_not_a_move(tmp_path):
+    log = SnapshotLog(tmp_path / "s.jsonl")
+    walls = ["OC.CALL_WALLS.CALL_WALL_1", "OC.CALL_WALLS.CALL_WALL_2"]
+    for i, (a, b) in enumerate([(23000.0, 22800.0), (22800.0, 23000.0), (22800.0, 23200.0)]):
+        log.append(T0 + timedelta(minutes=i), {}, {walls[0]: a, walls[1]: b})
+    assert log.moves(walls) == [["09:32", "CALL_WALL_2", 23000.0, 23200.0]]

@@ -103,15 +103,24 @@ class SnapshotLog:
         return {k: [a["v"].get(k), b["v"].get(k)] for k in sorted(keys) if a["v"].get(k) != b["v"].get(k)}
 
     def moves(self, fids: list[str], keep: int = WALL_MOVES_KEPT) -> list[list]:
-        """[[HH:MM, tail, from, to], ...] each time one of fids changed value, newest last."""
+        """[[HH:MM, tail, from, to], ...] each time a strike left one of fids' groups (e.g. the
+        three call walls) and another took its place, newest last. A swap of rank is no move."""
         out = []
         prev: dict[str, Any] = {}
+        groups: dict[str, list[str]] = {}
+        for fid in fids:
+            groups.setdefault(fid.rsplit(".", 1)[0], []).append(fid)
         for r in self.items:
             for fid in fids:
                 v = r["v"].get(fid)
                 if fid in prev and v != prev[fid] and v is not None and prev[fid] is not None:
-                    out.append([r["t"].strftime("%H:%M"), fid.split(".")[-1], prev[fid], v])
-                prev[fid] = v
+                    peers = groups[fid.rsplit(".", 1)[0]]
+                    then = {prev.get(f) for f in peers}
+                    now = {r["v"].get(f) for f in peers}
+                    if prev[fid] not in now and v not in then:
+                        out.append([r["t"].strftime("%H:%M"), fid.split(".")[-1], prev[fid], v])
+            for fid in fids:
+                prev[fid] = r["v"].get(fid)
         return out[-keep:]
 
 
@@ -124,9 +133,11 @@ def _chg_pct(new: float | None, old: float | None) -> float | None:
 
 
 def _wall_oi(market: dict, chain: pd.DataFrame, bars: BarBuilder, now: datetime) -> dict[str, dict]:
-    """OI change at each current wall strike: last 15 and 30 minutes and since the open."""
+    """OI change at each current wall strike: last 15 and 30 minutes, and on the day (against the
+    previous session's OI from the chain, so it holds however late the desk started)."""
     keys = {(float(r.strike), r.side): r.instrument_key for r in chain.itertuples()
             if isinstance(r.instrument_key, str)}
+    prev = ({(float(r.strike), r.side): r.prev_oi for r in chain.itertuples()} if "prev_oi" in chain else {})
     out = {}
     for group, side in (("CALL_WALLS", "CE"), ("PUT_WALLS", "PE")):
         for name, strike in (market.get("OC", {}).get(group) or {}).items():
@@ -136,9 +147,13 @@ def _wall_oi(market: dict, chain: pd.DataFrame, bars: BarBuilder, now: datetime)
                 "STRIKE": strike, "OI": now_oi,
                 "OI_CHG_15M": None if now_oi is None else _diff(now_oi, bars.oi_at(key, now - timedelta(minutes=15))),
                 "OI_CHG_30M": None if now_oi is None else _diff(now_oi, bars.oi_at(key, now - timedelta(minutes=30))),
-                "OI_CHG_SINCE_OPEN": None if now_oi is None else _diff(now_oi, bars.first_oi(key, now.date())),
+                "OI_CHG_DAY": None if now_oi is None else _diff(now_oi, _num(prev.get((float(strike), side)))),
             }
     return out
+
+
+def _num(x: Any) -> float | None:
+    return None if x is None or pd.isna(x) else float(x)
 
 
 def _diff(a: float | None, b: float | None) -> float | None:

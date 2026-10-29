@@ -125,6 +125,10 @@ class Watches:
         base = _side(v, thr) if op == "crosses" else v if op == "moves_by" else None
         expires = (now + timedelta(minutes=lifetime_min)).isoformat(timespec="seconds") if lifetime_min else None
         with self._lock:
+            same = next((x for x in self.all() if x.status in ("LIVE", "PROPOSED") and x.position == position
+                         and (x.feature, x.op, x.threshold, x.thr_ref) == (feature, op, threshold, thr_ref)), None)
+            if same:
+                raise ValueError(f"same as {same.owner}'s {same.id}")
             if priority == "NORMAL" and status == "LIVE" and len(self.all("LIVE", owner)) >= MAX_LIVE_PER_AGENT:
                 raise ValueError(f"{owner} already has {MAX_LIVE_PER_AGENT} live watches")
             w = Watch(f"w{len(self.all()) + 1}", owner, feature, op, threshold, thr_ref, expires=expires, rearm=rearm,

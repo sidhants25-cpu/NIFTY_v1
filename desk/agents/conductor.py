@@ -331,11 +331,13 @@ class Conductor:
             return {}
         tried = self.board.get("tried", {})
         self.board.put("tried", {**tried, **{r: now.isoformat(timespec="seconds") for r in roles}})
-        self.board.put("read_upto", {**self.board.get("read_upto", {}), **{r: self.board.last_n() for r in roles}})
+        read_upto = self.board.get("read_upto", {})
+        self.board.put("read_upto", {**read_upto, **{r: self.board.last_n() for r in roles}})
         packets = {}
         for r in roles:
             p = round_floats(section_packet(market, r))
-            p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market)))
+            p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market),
+                                                    seen=read_upto.get(r, 0)))
             packets[r] = p
 
         def run(role: str):
@@ -483,8 +485,9 @@ class Conductor:
         cand_ids = {r["candidate_id"] for r in rows}
         devil = None
         if trigger.kind == "DECISION":
-            self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
-                      older_than=timedelta(minutes=self.cfg.refresh_older_min))
+            if self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
+                         older_than=timedelta(minutes=self.cfg.refresh_older_min)):
+                self._run_lead(market, now, ["REFRESH: the head trader is about to decide"])
             devil = self._devil(market, rows, now)
 
         packet = self._desk_view(trigger, market, rows, open_ids, now, devil, book, entries)
@@ -514,6 +517,8 @@ class Conductor:
         with self._lock:
             if self.challenge and any(r.startswith("CHALLENGE") for r in trigger.reasons):
                 self.challenge = None
+            self.pending = [r for r in self.pending if r not in trigger.reasons
+                            and not r.startswith(("FIRST", "HEARTBEAT"))]
         views: dict[str, dict | str] = {s: nb for s, nb in self.board.notebooks().items() if s in SPECIALISTS}
         if devil is not None:
             views["devil"] = devil
@@ -573,10 +578,8 @@ class Conductor:
             "CANDIDATES": rows,
             # Every feature of the minute, for citing and for invalidation conditions (scripts.trader
             # show feature gives its history).
-            "MARKET": {k: v for k, v in market.items() if not k.startswith("HIST_") and k not in ("REGIME", "DATA")},
+            "MARKET": {k: v for k, v in market.items() if not k.startswith("HIST_") and k not in ("REGIME", "DATA", "VENDOR")},
             "OPEN_POSITIONS": sorted(open_ids),
-            "TIME": _hhmm(now),
-            **({"DATA": market["DATA"]} if "DATA" in market else {}),
         }
         if self.day:
             packet.update(self.day.round_context(set(open_ids)))

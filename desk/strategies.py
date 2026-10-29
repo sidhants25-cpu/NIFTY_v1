@@ -5,15 +5,11 @@ Chain input: one expiry, columns strike, side (CE/PE), instrument_key, bid, ask,
 ltp, oi, delta, iv (IV in percent), with iv and greeks solved locally by
 `desk.features.options.with_local_greeks`, never taken from Upstox.
 
-Expected value note: under the market's own implied distribution every option
-is fairly priced, so EV there is just minus costs. We therefore evaluate payoff
-under a *forecast* distribution (lognormal, zero drift, sigma = forecast_vol,
-normally a realised-vol estimate). Premium sellers then show positive EV only
-when implied vol exceeds forecast vol, and buyers only when it is below. POP is
-reported under the implied distribution so it matches what the market prices.
-
-EV carries no directional view, so for debit/credit spreads (S3/S4/S7) it measures
-the vol cost of expressing the view; their edge must come from the trend signal.
+POP is reported under the market's implied distribution (lognormal, zero drift,
+sigma = ATM IV), so it matches what the market prices. No expected-value filter:
+with no directional view in the model every debit spread would show a loss, so the
+filters are risk-based (liquidity, max loss, reward:risk, credit) and the edge has
+to come from the desk's read.
 
 Max loss is the structure's worst case at expiry, and sizing uses it. Intraday
 stops usually exit earlier, but gaps and fast markets can blow through stops.
@@ -73,7 +69,6 @@ class Candidate:
     max_loss: float = 0.0                # rupees for `lots`, positive number
     breakevens: list[float] = field(default_factory=list)
     pop_pct: float = 0.0
-    ev_after_costs: float = 0.0          # rupees for `lots`
     costs: float = 0.0                   # round trip, rupees for `lots`
     net_delta: float = 0.0               # per lot, in index points
     reward_risk: float = 0.0
@@ -89,20 +84,18 @@ class Candidate:
         return d
 
     def resized(self, lots: int, costs: dict) -> "Candidate":
-        """The same structure at `lots`: max loss/profit, EV and costs recomputed for the new
+        """The same structure at `lots`: max loss/profit and costs recomputed for the new
         quantity (charges include a flat fee per order, so they do not scale with lots)."""
         if lots == self.lots:
             return self
         old_qty, qty = max(self.lots, 1) * self.lot_size, lots * self.lot_size
         new_costs = round_trip_costs(self.legs, qty, costs)
         unit_loss = (self.max_loss - self.costs) / old_qty
-        unit_ev = (self.ev_after_costs + self.costs) / old_qty
         max_loss = round(unit_loss * qty + new_costs, 2)
         max_profit = None
         if self.max_profit is not None:
             max_profit = round((self.max_profit + self.costs) / old_qty * qty - new_costs, 2)
         return replace(self, lots=lots, costs=round(new_costs, 2), max_loss=max_loss, max_profit=max_profit,
-                       ev_after_costs=round(unit_ev * qty - new_costs, 2),
                        reward_risk=self.reward_risk if max_profit is None else round(max_profit / max_loss, 3))
 
 
@@ -183,12 +176,13 @@ def round_trip_costs(legs: list[Leg], qty: int, c: dict) -> float:
 
 # --- evaluation ----------------------------------------------------------------
 
+MAX_SCORED_RR = 3.0   # unbounded payoffs (long options) score as if capped here
+
 @dataclass
 class Context:
     spot: float                 # forward/futures price is better for index options; caller decides
     t_years: float              # time to expiry
     atm_iv: float               # decimal
-    forecast_vol: float         # decimal, e.g. blended realised vol
     lot_size: int
     max_loss_per_trade: float   # rupees
     max_lots: int
@@ -236,9 +230,7 @@ def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
     net = pnl - cand.costs / qty
     cand.breakevens = breakevens(grid, net)
     implied_w = _lognormal_weights(grid, ctx.spot, ctx.atm_iv, ctx.t_years)
-    forecast_w = _lognormal_weights(grid, ctx.spot, ctx.forecast_vol, ctx.t_years)
     cand.pop_pct = round(float(implied_w[net > 0].sum() * 100), 1)
-    cand.ev_after_costs = round(float((net * forecast_w).sum()) * qty, 2)
 
     worst_spread = max(l.spread_pct for l in legs)
     tight = all(l.spread_pct <= ctx.max_spread_pct or l.spread_abs <= ctx.max_spread_ticks * ctx.tick_size + 1e-9
@@ -250,11 +242,10 @@ def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
         cand.rejected.append("1 lot exceeds max loss per trade")
     if cand.max_profit is not None and cand.max_profit <= 0:
         cand.rejected.append("no profit after costs")
-    if cand.ev_after_costs <= 0:  # playbook rule: only positive expected value net of charges
-        cand.rejected.append("expected value not positive after costs")
 
-    # EV per rupee risked, penalised for wide spreads and extra legs.
-    cand.score = round(cand.ev_after_costs / cand.max_loss - 0.01 * min(worst_spread, 10) - 0.005 * len(legs), 4)
+    # Probability-weighted payoff per rupee risked, penalised for wide spreads and extra legs.
+    rr = min(cand.reward_risk, MAX_SCORED_RR) if cand.max_loss > 0 else 0.0
+    cand.score = round(cand.pop_pct / 100 * rr - 0.01 * min(worst_spread, 10) - 0.005 * len(legs), 4)
     return cand
 
 

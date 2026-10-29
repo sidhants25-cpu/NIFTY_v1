@@ -56,10 +56,12 @@ def test_crosses_and_moves_by(tmp_path):
 def test_caps_positions_expiry_and_restart(tmp_path):
     w = ws(tmp_path)
     values = {"PX.SPOT": 25500.0, "PX.VWAP": 25480.0}
-    for _ in range(MAX_LIVE_PER_AGENT):
-        w.add("price", "PX.SPOT", "<", values, T0, thr_ref="PX.VWAP")
+    for i in range(MAX_LIVE_PER_AGENT):
+        w.add("price", "PX.SPOT", "<", values, T0, threshold=25400.0 + i)
     with pytest.raises(ValueError, match="live watches"):
         w.add("price", "PX.SPOT", "<", values, T0, thr_ref="PX.VWAP")
+    with pytest.raises(ValueError, match="same as price's w1"):          # one tripwire per condition
+        w.add("vol", "PX.SPOT", "<", values, T0, threshold=25400.0)
     w.add("price", "PX.SPOT", "<", values, T0, threshold=25400.0, priority="POSITION", position="S3:x",
           lifetime_min=None)
     w.add("chain", "PX.SPOT", ">", values, T0, thr_ref="PX.VWAP", status="PROPOSED")

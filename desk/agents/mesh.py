@@ -41,9 +41,13 @@ def _round(v: Any) -> Any:
     return round(v, 2) if isinstance(v, float) else v
 
 
-def _first_sentence(text: str, limit: int = 160) -> str:
+def _first_sentence(text: str, limit: int = 200) -> str:
     s = text.strip().split(". ")[0].rstrip(".")
-    return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
+    if len(s) <= limit:
+        return s
+    cut = s[:limit]
+    end = max(cut.rfind(", "), cut.rfind("; "), cut.rfind(" - "))
+    return (cut[:end] if end >= limit // 2 else cut[:cut.rfind(" ")]).rstrip(" ,;") + " ..."
 
 
 class Mesh:
@@ -57,8 +61,9 @@ class Mesh:
     # --- what an agent sees ----------------------------------------------------------
 
     def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "HEARTBEAT",
-             values: dict | None = None) -> dict:
-        """`values`: the market already flattened (Built.flat), if the caller has it."""
+             values: dict | None = None, seen: int = 0) -> dict:
+        """`values`: the market already flattened (Built.flat), if the caller has it. `seen`: the
+        last board message number this agent was shown (its inbox skips threads it has read)."""
         nb = self.board.notebook(role)
         now_values = values if values is not None else flatten(market)
         out: dict[str, Any] = {"WAKE": wake}
@@ -77,12 +82,19 @@ class Mesh:
         if summary:
             out["DESK_SO_FAR"] = summary
         inbox = []
-        for th in self.board.inbox(role):
+        for th in self.board.inbox(role, seen=seen):
             for m in th.get("msgs", []):
                 m["t"] = m["t"][11:16]
-                m["refs"] = {f: [_round(v), _round(_scalar(now_values.get(f)))] for f, v in m["refs"].items()}
+                refs = {}
+                for f, v in m["refs"].items():
+                    then, now = _round(v), _round(_scalar(now_values.get(f)))
+                    if then is not None or now is not None:
+                        refs[f] = then if then == now else [then, now]
+                m["refs"] = refs
                 for k in ("snap", "thread"):
                     m.pop(k, None)
+                for k in [k for k, v in m.items() if v in (None, {}, [])]:
+                    m.pop(k)
             inbox.append(th)
         if inbox:
             out["INBOX"] = inbox
