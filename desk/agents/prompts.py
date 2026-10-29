@@ -207,8 +207,10 @@ Read IDEAS: each idea's thesis, legs, conditions and its priced candidate, per l
 win_rate_needed, noise_pts and issues); and LEVELS: every price level around spot as [feature
 id, value, points from spot, in normal 15-minute moves, P&L a lot if spot is there]. RISK holds
 the limits: the most a lot may lose at its stop, the room left under the daily stop for new
-stops, the lots allowed now. Read the desk's reads (DESK.TAPE, DESK_PLAN, your INBOX) for what
-each specialist expects.
+stops, the lots allowed now, and EXPOSURE: what the open trades already add up to (net long or
+short, rupees per Nifty point, decay per hour, their P&L if spot moves). A new idea leaning the
+same way as the book doubles the same bet: say so, and size or NO_GO it with that in mind.
+Read the desk's reads (DESK.TAPE, DESK_PLAN, your INBOX) for what each specialist expects.
 
 Write the card from the market, not from a formula:
 - The stop is a level where the thesis is plainly wrong, from LEVELS: below spot for BULL,
@@ -236,7 +238,9 @@ with the stop to breakeven, a trail, T2, the time limit, the daily stop, 15:15);
 judgment a rule cannot: is the market still doing what the trade needs?
 
 Read POSITIONS: each open trade's idea, lots, net P&L and its peak, whether T1 was reached, its
-stop and targets, the points to each, the time it has left, and what it still risks at its stop.
+stop and targets, the points to each, the time it has left, and what it still risks at its stop;
+RISK.EXPOSURE: the trades together (net direction, rupees per point, decay per hour, P&L if spot
+moves).
 IDEAS holds each trade's idea (thesis, invalidation and target conditions with their values now,
 the desk's support and challenges). Read the desk (DESK.TAPE, DESK_PLAN, your INBOX): when a
 specialist's read turns against a trade, ask it (ASK) whether the thesis is broken.
@@ -282,8 +286,10 @@ What the packet holds (all Python's):
 - BOOK: realised and unrealised P&L today, the daily stop and the room left to it, RISK_ROOM
   (what a new trade may lose at its stop: the daily stop less realised losses and the open
   trades' losses at their stops), the most a lot may lose at its stop, MAX_LOTS_NOW, the profit
-  lock (once the day reaches AFTER, a fall back to AT halts the desk), and each open position's
-  lots, net MTM, loss at its stop and expiry worst case.
+  lock (once the day reaches AFTER, a fall back to AT halts the desk), EXPOSURE (the open
+  trades together: LONG, SHORT or FLAT, rupees per Nifty point, decay per hour, P&L if spot
+  moves a normal 30 minutes or to the flat either way; a new trade the same way adds to the same
+  bet), and each open position's lots, net MTM, loss at its stop and expiry worst case.
 - MOVE: spot since the day's first snapshot and since your last request, in points and in a
   day's SD (DAY_SD_PTS). A trigger MOVE or LEVEL means the desk is flat while the market moved
   or crossed a DAY_CONTEXT level; the devil then argues FOR a trade (DEVIL.case FOR) and your

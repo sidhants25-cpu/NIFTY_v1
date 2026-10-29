@@ -567,3 +567,27 @@ def test_approved_recs_only_ever_reduce_risk(inputs):
     assert desk.apply_rec({**rec, "action": "BOOK", "lots": 1}, t, spot) == "booked 1 lots" and pos.lots == 2
     assert desk.apply_rec({**rec, "action": "EXIT"}, t, spot) == "closed" and not desk.broker.open
     assert desk.apply_rec({**rec, "action": "EXIT"}, t, spot) == "not open any more"
+
+
+def test_the_book_view_adds_up_the_open_trades(inputs):
+    inputs.events = []
+    trader, seen = recording(sized("TWO"))
+    desk, book = make_desk(inputs, trader)
+    flat = desk.exposure(desk.context(desk.prepare(inputs), inputs, 65))
+    assert flat == {"OPEN": 0, "DIRECTION": "FLAT"}
+    out = ask(desk, inputs, set(book))                               # a bull call spread, 2 lots
+    built = desk.prepare(inputs)
+    desk.track_ideas(built, inputs, 65, set(book))
+    e = built.market["RISK"]["EXPOSURE"]
+    assert e["OPEN"] == 1 and e["DIRECTION"] == "LONG" and e["PNL_PER_PT"] > 0 and e["BY_DIRECTION"] == {"BULL": 1}
+    p = e["PNL_IF"]
+    assert p["DOWN_TO_FLAT"] < p["DOWN_30M"] < p["NOW"] < p["UP_30M"] < p["UP_TO_FLAT"]
+    assert e["DECAY_PER_HOUR"] < 0                                     # a long spread near the money pays decay
+    assert e["MOVE_TO_FLAT_PTS"] > e["MOVE_30M_PTS"] > 0
+    # The view is the trades as held: one lot of the same trade moves half as much.
+    out.entered.lots = 1
+    one = desk.exposure(desk.context(built, inputs, 65))
+    assert one["PNL_PER_PT"] == pytest.approx(e["PNL_PER_PT"] / 2, abs=0.01)
+    out.entered.lots = 2
+    ask(desk, inputs, set(book))
+    assert seen[-1]["BOOK"]["EXPOSURE"]["DIRECTION"] == "LONG"

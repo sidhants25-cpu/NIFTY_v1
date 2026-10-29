@@ -122,4 +122,7 @@ target only further in the trade's favour, a booking is part of the lots.
    (its invalidation and target where they are spot levels, else levels from the normal move).
 2. Risk Officer.
 3. Trade Manager, with the head trader's approve / reject.
-4. Book view: the direction and exposure of all open trades together.
+4. Book view (built): the direction and exposure of all open trades together (EXPOSURE in
+   RISK and BOOK: net long or short, rupees per Nifty point, decay per hour, the trades' P&L if
+   spot moves a normal 30 minutes or to the flat either way). No new limit: the desk weighs a
+   new trade leaning the same way as the book; the total loss at all stops is the daily stop's.

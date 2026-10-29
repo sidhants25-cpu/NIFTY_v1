@@ -30,7 +30,7 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
-from desk.card import NOISE_MIN, SESSION_MIN_PER_YEAR, TradeCard, card_from_dict, manage, move_pts, price
+from desk.card import NOISE_MIN, SESSION_MIN_PER_YEAR, TradeCard, card_from_dict, manage, move_pts, pnl_at, price
 from desk.card import levels as card_levels
 from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, level_values, own_target, profit_level
 from desk.ideas import build as build_idea
@@ -113,6 +113,7 @@ class Desk:
         self.lock = threading.RLock()
         self._latest_snapshot = None
         self.execution_health = execution_health
+        self.last_exposure: dict = {"OPEN": 0, "DIRECTION": "FLAT"}     # the book view (`exposure`), each minute
 
     # --- persistence ---------------------------------------------------------------
 
@@ -232,7 +233,9 @@ class Desk:
             # The strategist's MENU: the standard shapes priced now, as its ideas would be.
             built.market["MENU"] = idea_menu(built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
                                              streamable, self.gate.per_lot_at_stop)
-        built.market["RISK"] = {**self.risk_section(), "NOISE_15M": round(move_pts(ctx, NOISE_MIN), 2)}
+        self.last_exposure = self.exposure(ctx)
+        built.market["RISK"] = {**self.risk_section(), "NOISE_15M": round(move_pts(ctx, NOISE_MIN), 2),
+                                "EXPOSURE": self.last_exposure}
         built.market["POSITIONS"] = self.positions_section(built.spot, now)
         events = self.ideas.evaluate(built.flat, now)
         for idea, ev in events:
@@ -277,6 +280,34 @@ class Desk:
                     "EXPIRY_WORST_CASE_MAX": g.expiry_cap,
                     "CAPITAL_ROOM": round(g.capital_cap - sum(o.capital for o in st.open), 2),
                     "OPEN": len(st.open), "OPEN_MAX": g.max_open}
+
+    def exposure(self, ctx: Context) -> dict:
+        """The book view: what all open trades add up to. Rupees per Nifty point (net delta), time
+        decay per hour, the trades' P&L if spot moves a normal 30 minutes or to the flat either way,
+        and how many trades lean each way. Python's numbers; no limit is set on them here (the
+        stops' total is the daily stop's), they are for the desk to weigh a new trade against."""
+        with self.lock:
+            pos = list(self.broker.open)
+        if not pos:
+            return {"OPEN": 0, "DIRECTION": "FLAT"}
+        spot = ctx.spot
+
+        def book(at: float, minutes: float = 0.0) -> float:
+            return sum(pnl_at(p.cand, at, ctx, self.costs, minutes) * p.lots for p in pos)
+        flat_min = max((ctx.session_left or 0) * SESSION_MIN_PER_YEAR, 1.0)
+        m30, mflat = move_pts(ctx, 30), move_pts(ctx, flat_min)
+        delta = (book(spot + 1) - book(spot - 1)) / 2
+        lean: dict[str, int] = {}
+        for p in pos:
+            lean[p.cand.direction] = lean.get(p.cand.direction, 0) + 1
+        return {"OPEN": len(pos), "PNL_PER_PT": round(delta, 2),
+                "DIRECTION": "LONG" if delta > 5 else "SHORT" if delta < -5 else "FLAT",
+                "DECAY_PER_HOUR": round(book(spot, 60) - book(spot), 2), "BY_DIRECTION": lean,
+                "MOVE_30M_PTS": round(m30, 2), "MOVE_TO_FLAT_PTS": round(mflat, 2),
+                "PNL_IF": {"DOWN_TO_FLAT": round(book(spot - mflat, flat_min), 2),
+                           "DOWN_30M": round(book(spot - m30, 30), 2), "NOW": round(book(spot), 2),
+                           "UP_30M": round(book(spot + m30, 30), 2),
+                           "UP_TO_FLAT": round(book(spot + mflat, flat_min), 2)}}
 
     def positions_section(self, spot: float | None, now: datetime) -> dict:
         """POSITIONS in the minute's packet: each open trade with its card's live state (Python's
@@ -661,6 +692,7 @@ class Desk:
                 "RISK_ROOM": round(g.daily_limit + min(st.realized_today, 0) - sum(o.at_stop for o in st.open), 2),
                 "LOSS_PER_LOT_AT_STOP_MAX": g.per_lot_at_stop, "MAX_LOTS_NOW": g.lots_allowed(st, 3),
                 "PROFIT_LOCK": {"AFTER": g.lock_after, "AT": g.lock_at, "DAY_PEAK": round(st.day_peak, 2)},
+                "EXPOSURE": self.last_exposure,
                 "CONSECUTIVE_LOSSES": st.consecutive_losses, "HALTED": st.halted_reason,
                 "QUOTES": self.quote_source() if self.quote_source else "FEED",
                 "OPEN": {r["candidate_id"]: {"LOTS": r["lots"], "OPENED": r["opened"][11:16], "NET_MTM": r["net_mtm"],

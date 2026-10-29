@@ -109,7 +109,7 @@ profit lock, and two agents (Risk Officer, Trade Manager).
 | RK1c | Exits by the card every 10 s: thesis stop, backstop (1.5x the planned loss), T1 books half and moves the stop to breakeven, trail (40% giveback), T2, time limit; partial booking in the paper broker and the shadow book | built |
 | RK2 | Risk Officer agent: writes each idea's card from its priced LEVELS (GO / NO_GO, stop, T1, T2, time limit, lots), in its own lane; entry needs its GO; asked before a request if an armed idea has no card | built |
 | RK3 | Trade Manager agent: wakes on position events from POSITIONS (entered, T1, giveback, near the stop, time running out, trend change, 30 min to the flat, 15-min heartbeat, questions); recommends TIGHTEN / BOOK / EXIT / RAISE_TARGET, each put to the head trader at once; the head trader approves (`approve`, `--approve`); Python applies only risk-reducing changes | built |
-| RK4 | Book view: direction and exposure of all open trades | next |
+| RK4 | Book view (RISK.EXPOSURE, BOOK.EXPOSURE): the open trades together: LONG / SHORT / FLAT, rupees per Nifty point, decay per hour, P&L if spot moves a normal 30 minutes or to the flat either way; seen by the risk officer, the trade manager and the head trader; no new limit (the stops' total is capped by the daily stop) | built |
 
 ## Proposed: model calls, caching and speed
 
