@@ -18,6 +18,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | Market-data layer for the agent mesh: 1-minute bars from ticks, per-minute snapshot log, history sections, data ages, tick-log replay | done, unit-tested and smoke-run with a fake feed; not yet run live |
 | Desk board for the agent mesh: messages, threads, notebooks in SQLite; each analyst's DESK section; short-form feature ids resolved | done, unit-tested and smoke-run with stand-in models |
 | Mesh desk (the only mode): event-driven wakes, watches, desk lead, the head trader's desk view and orders, invalidation watches; re-price and 3-of-4 coverage on every entry, trend exits on the per-minute regime | done, unit-tested and smoke-run with stand-in models; not yet run live |
+| Trade ideas ([design](docs/TRADE_IDEAS_DESIGN.md)): the strategist proposes conditional ideas anchored to feature ids, Python builds, prices and watches them every minute, the head trader enters armed ideas; idea exits; shadow book of every armed idea against the grid | done, unit-tested with stand-in models; not yet run live |
 
 ## Setup
 
@@ -71,13 +72,16 @@ desk/features/              indicators, options analytics (local Black-76 IV + g
 desk/regime.py              rule-based regime labels with evidence (config/regime.yaml)
 desk/costs.py               Dhan charges per order (brokerage, STT, exchange, SEBI, stamp, GST) from config/costs.yaml
 desk/strategies.py          candidate trades: payoff, POP, breakevens and sizing, all net of charges
+desk/ideas.py               trade ideas: legs anchored to feature ids built into priced candidates, conditions and
+                            lifecycle (PROPOSED, TRACKED, ARMED, ENTERED, CLOSED; REJECTED, DEAD), caps
+desk/shadow.py              the shadow book: virtual trades of every armed idea and the grid's top candidate
 desk/risk.py                hard risk gate and kill switches
 desk/paper.py               paper fills (cross the spread + slippage) and playbook exit rules
 desk/persist.py             data/desk/state.json: today's P&L, loss streak, halts and positions survive a restart
 desk/agents/                analyst + head-trader prompts, schemas, validator, LLM transports, journal;
                             roles.py lists every seat, the sections it reads and what it owns
 desk/snapshot.py            builds the regime snapshot and the agents' market packet from fetched data
-desk/runner.py              Desk: prepare() every minute, request() per head-trader request, manage_exits()
+desk/runner.py              Desk: prepare() and track_ideas() every minute, request() per head-trader request, manage_exits()
 config/events.yaml          scheduled intraday events (RBI policy etc.) -> EVENT_RISK
 config/sectors.yaml         constituent groups for breadth (BR.BANKS vs BR.REST)
 desk/brief/                 morning brief: collect (Upstox + FII/DII), features (packet), writer (Opus day plan)
@@ -162,22 +166,25 @@ waiting on any model; the model calls then run whenever the previous ones have f
 - Specialists (price, chain, vol+event merged, breadth) wake only for a reason: their 09:20
   opening read, a 15-minute heartbeat until 10:15 and 30 after, a watch of theirs firing, a
   question, challenge or task addressed to them, or a scenario or regime change in their domain.
-  Woken specialists run in parallel; then the desk lead (DeepSeek) rewrites the desk summary,
-  settles or marks threads unresolved, briefs the head trader and may escalate.
+  Woken specialists run in parallel; then the strategist if it has a reason (see **Trade
+  ideas**); then the desk lead (DeepSeek) rewrites the desk summary, settles or marks threads
+  unresolved, briefs the head trader and may escalate.
 - Watches (`desk/watches.py`): a specialist proposes up to 2 per reply (feature, op, another
   feature as threshold; no numbers), at most 3 live each; they must hold 2 snapshots to fire.
   Watches proposed before 09:25 go live once the head trader approves them.
 - The head trader is asked at 09:25 (day view, mandates, watch approvals; no trade), at 09:30,
-  on a scenario or trend/vol regime change, a lead escalation, a position's invalidation, and at
-  least every 30 minutes; at most every 5 minutes except for positions. Before each request,
-  reads older than 10 minutes are refreshed and the devil attacks the candidate most likely to be
-  taken (one that fits the ACTIVE scenario, or one the head trader challenged).
+  when an idea arms, on a scenario or trend/vol regime change, a lead escalation, a position's
+  invalidation, and at least every 30 minutes; at most every 5 minutes except for positions.
+  Before each request, reads older than 10 minutes are refreshed and the devil attacks the idea
+  most likely to be taken (one the head trader challenged, else the latest armed one, else the
+  tracked one closest to arming).
 - `scripts.trader pending` shows the desk view: trigger, data health, what changed since the last
   request, the book (day P&L, room to the daily stop, distance to the profit target, each open
   position's MTM and worst case), one line per specialist (changed or not), coverage, the lead's
-  brief, the devil, watches, and candidates with the scenario they fit. Candidates are offered
-  only while an entry is possible: not when halted, at the profit target, at the open-structure
-  limit, or when a decision taking the full deadline would land after the entry cutoff.
+  brief, the devil, watches, and the IDEAS table with the scenario each fits. An idea can be
+  entered only when it is armed and an entry is possible: not when halted, at the profit target,
+  at the open-structure limit, or when a decision taking the full deadline would land after the
+  entry cutoff.
   With nothing open and no entry possible for the rest of the day, the agents stand down. `show`, `order`, `approve`/`drop` and
   `decide --inval` are listed in `scripts/trader.py`.
 - Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30
@@ -185,6 +192,32 @@ waiting on any model; the model calls then run whenever the previous ones have f
   `risk.reprice_tolerance_pct`), and is refused if the scenario it fitted went OFF. HALF halves the
   lots (a 1-lot candidate cannot be halved), and a structure that is already open is never offered again.
   Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
+
+## Trade ideas
+
+What the head trader can enter comes from the desk's own reasoning, not a delta grid
+([docs/TRADE_IDEAS_DESIGN.md](docs/TRADE_IDEAS_DESIGN.md)):
+
+- The **strategist** (DeepSeek, in the head trader's office with the desk lead) proposes at most
+  one idea per call: a thesis, a family (S1–S5, S7), legs anchored to price-level feature ids
+  (`OC.CALL_WALLS.CALL_WALL_1`, `OC.ATM_STRIKE`, `PX.OR_HIGH`, `PLAN_LEVELS.LEVELS[0]`, …) plus a
+  few listed strikes up or down, and trigger, invalidation and target conditions. It wakes at
+  09:20, on a stance or scenario change, when its idea is rejected or dies, and on an order
+  (`order strategist --idea "..."`). At most 3 ideas are live and 8 proposed a day (`ideas` in the settings).
+- **Python** builds each idea the next minute (listed strikes with two-sided quotes on the feed,
+  the family's strike order, price, size, the grid's structure filters and an intraday floor),
+  re-prices it every minute, and arms it once its trigger has held for 2 snapshots; its
+  invalidation kills it the same way. A rejection is posted on the idea's thread with the
+  numbers, and the strategist may revise once. Specialists SUPPORT or CHALLENGE ideas on their
+  threads; the lead's brief has an IDEAS line.
+- An **armed idea** goes to the front of the head trader's queue (with any unanswered challenge
+  from the specialist who owns its trigger). ENTER takes its id (`decide --idea i3`). Once
+  entered, its invalidation puts exit reviews to the head trader and its target takes the
+  profit; an S3/S7 idea without a target uses its one-SD profit level instead of the
+  out-of-reach 65% of the expiry maximum. `kill i3` and `arm i3` act on ideas between requests.
+- The **shadow book** trades every armed idea virtually (entered or not) and the grid's top
+  candidate at every request, and `data/desk/ideas/<date>.json` keeps the day's ideas and
+  results; the summary reaches the next morning's brief. `scripts.trader show ideas` lists them.
 
 ## Constituent data and breadth
 

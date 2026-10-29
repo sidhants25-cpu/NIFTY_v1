@@ -127,32 +127,44 @@ class DayContext:
             return None
         return {"LEVELS": [[k, v] for k, v, _ in self.plan["lv"]]}
 
-    def record(self, decision: dict, now: datetime, entered: str | None = None) -> None:
-        """Store the round's decision notes; on an executed entry keep its thesis for later rounds."""
+    def record(self, decision: dict, now: datetime, entered: str | None = None, idea: dict | None = None) -> None:
+        """Store the round's decision notes; on an executed entry keep its thesis for later rounds
+        (and the idea it came from: its case and invalidation)."""
         t = now.strftime("%H:%M")
         sc = decision.get("scenario_id")
         if sc and sc not in self.scenario_ids:
             log.info("trader cited unknown scenario %r; dropped", sc)
             sc = None
-        note = {"t": t, "act": decision["action"], "cand": decision.get("candidate_id"),
+        note = {"t": t, "act": decision["action"], "idea": decision.get("idea_id"), "cand": decision.get("candidate_id"),
                 "sc": sc, "view": decision.get("working_view"), "watch": decision.get("watch")}
         self.state["notes"].append({k: v for k, v in note.items() if v is not None})
         if decision.get("working_view"):
             self.state["view"] = {"t": t, "text": decision["working_view"]}
         if entered:
-            self.state["pos"][entered] = {"t": t, "thesis": decision.get("thesis"),
-                                          "inval": decision.get("invalidation")}
+            pos = {"t": t, "thesis": decision.get("thesis"), "inval": decision.get("invalidation")}
+            if idea:
+                pos.update({"idea": decision.get("idea_id"), "why": idea.get("why"),
+                            "idea_inval": [[c["feature"], c["op"], c["threshold"]] for c in idea.get("invalidation", [])],
+                            "idea_target": [[c["feature"], c["op"], c["threshold"]] for c in idea.get("target", [])]})
+            self.state["pos"][entered] = pos
         self.save()
 
-    def close_day(self, closed: list[dict]) -> None:
-        """End-of-session summary (Python only), read by the next morning's brief."""
+    def close_day(self, closed: list[dict], ideas: list[str] | None = None) -> None:
+        """End-of-session summary (Python only), read by the next morning's brief. `ideas`: the
+        day's trade ideas and shadow book in a few lines (desk.runner.Desk.ideas_day)."""
         self.state["eod"] = {
             "trades": closed,
             "net_pnl": round(sum(c.get("net_pnl", 0.0) for c in closed), 2),
             "scenarios_fired": {k: v["first"] for k, v in self.state["sc"].items() if v.get("first")},
             "last_view": self.state["view"],
+            **({"ideas": ideas} if ideas else {}),
         }
         self.save()
+
+    def trader_notes(self) -> dict:
+        """The head trader's latest view and what it said to watch, for the strategist."""
+        watch = next((n["watch"] for n in reversed(self.state["notes"]) if n.get("watch")), None)
+        return {"view": (self.state["view"] or {}).get("text"), "watch": watch}
 
     def save(self) -> None:
         atomic_write(self.path, json.dumps(self.state, separators=(",", ":"), default=str))

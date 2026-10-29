@@ -1,8 +1,11 @@
 """The desk loop logic, independent of where data comes from.
 
 prepare():       snapshot -> regime -> history sections, plan scenarios and levels (every minute)
-request():       one head-trader request: candidates (only when an entry is possible), the
-                 conductor's decision, re-price/coverage checks, risk gate, paper fill
+track_ideas():   the trade ideas (desk.ideas) every minute: build and re-price them, check their
+                 conditions, take an entered idea's target, and follow the shadow book (desk.shadow)
+request():       one head-trader request: the ideas it may enter (only when an entry is possible),
+                 the grid's top candidate into the shadow book, the conductor's decision,
+                 re-price/coverage checks, risk gate, paper fill
 manage_exits():  mark-to-market, playbook exits, kill switches, forced flat
 """
 from __future__ import annotations
@@ -13,7 +16,7 @@ import math
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -26,11 +29,16 @@ from desk.agents.mesh import Mesh
 from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
+from desk.files import atomic_write
+from desk.ideas import DEBIT_SPREADS, IdeaBook, profit_level
+from desk.ideas import build as build_idea
+from desk.ideas import settings as idea_settings
 from desk.paper import PaperBroker, Position, exit_signal
 from desk.regime import Trend, allowed_strategies
 from desk.risk import Decision, OpenRisk, RiskGate, RiskState
+from desk.shadow import ShadowBook
 from desk.snapshot import EXPIRY_TIME, Built, Inputs, build
-from desk.strategies import Candidate, Context, generate, tradeable
+from desk.strategies import Candidate, Context, candidate_from_dict, generate, tradeable
 
 if TYPE_CHECKING:
     from desk.agents.conductor import Conductor, Trigger
@@ -56,7 +64,8 @@ class CycleOutcome:
     entered: Position | None = None
     exited: Position | None = None
     blocked: str | None = None       # why an ENTER was refused before the risk gate
-    entries: str | None = None       # why no candidates were offered (no entry possible)
+    entries: str | None = None       # why no idea could be entered (no entry possible)
+    offered: dict[str, Candidate] | None = None   # idea id -> the candidate the head trader could enter
 
 
 class Desk:
@@ -64,7 +73,8 @@ class Desk:
                  quote: Quote, tick_age: Callable[[str], float], delta: Callable[[str], float | None] | None = None,
                  journal_dir: str | None = None, max_candidates: int = 8, state_path: str | None = None,
                  day: DayContext | None = None, extra_sections: Callable[[Built, Inputs], dict] | None = None,
-                 mesh: Mesh | None = None, decide_within_s: float = 300.0):
+                 mesh: Mesh | None = None, decide_within_s: float = 300.0, ideas: IdeaBook | None = None,
+                 shadow: ShadowBook | None = None):
         self.cfg, self.regime_cfg, self.costs = cfg, regime_cfg, costs
         self.analyst, self.trader = analyst, trader
         # `delta` is the vendor's (Upstox feed) delta, logged for comparison only; exits use local deltas.
@@ -75,6 +85,9 @@ class Desk:
         self.extra_sections = extra_sections
         # Live desk: the board, notebooks and each analyst's DESK section (desk.agents.mesh).
         self.mesh = mesh
+        # The strategist's trade ideas (what the head trader may enter) and the shadow book.
+        self.ideas, self.shadow = ideas, shadow
+        self.idea_cfg = idea_settings(cfg)
         self.gate = RiskGate(cfg["risk"])
         self.state = RiskState()
         self.broker = PaperBroker(costs, quote)
@@ -148,11 +161,9 @@ class Desk:
         with self.lock:
             return self.gate.done_for_the_day(self.state, now, self.is_expiry_day)
 
-    def offer(self, built: Built, x: Inputs, lot_size: int, streamable: set[str]) -> tuple[list[Candidate], list[Candidate]]:
-        """All candidates built this round, and the tradeable ones offered to the head trader."""
-        allowed, half = allowed_strategies(built.regime, self.regime_cfg)
-        # Intraday: every position is closed at the force-flat time, so candidates also say what
-        # they do by then (desk.strategies.intraday).
+    def context(self, built: Built, x: Inputs, lot_size: int, half: bool = False) -> Context:
+        """The pricing context of the minute. Intraday: every position is closed at the force-flat
+        time, so candidates also say what they do by then (desk.strategies.intraday)."""
         now = x.now.replace(tzinfo=None)
         flat = datetime.combine(now.date(), self.gate.force_flat)
         intraday = {}
@@ -160,10 +171,15 @@ class Desk:
             intraday = {"forward": built.forward, "rate": built.risk_free_rate, "flat_at": f"{flat:%H:%M}",
                         "t_at_flat": op.year_fraction(flat, datetime.combine(x.expiry.date(), EXPIRY_TIME)),
                         "session_left": (flat - now).total_seconds() / 60 / SESSION_MIN_PER_YEAR}
-        ctx = Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv,
-                      lot_size=lot_size,
-                      max_loss_per_trade=self.gate.trade_limit, max_lots=self.gate.max_lots, half_size=half,
-                      **intraday)
+        return Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv, lot_size=lot_size,
+                       max_loss_per_trade=self.gate.trade_limit, max_lots=self.gate.max_lots, half_size=half,
+                       **intraday)
+
+    def offer(self, built: Built, x: Inputs, lot_size: int, streamable: set[str]) -> tuple[list[Candidate], list[Candidate]]:
+        """The grid: every candidate built this round, and the tradeable ones (the shadow book's
+        baseline; the head trader is offered ideas, not the grid)."""
+        allowed, half = allowed_strategies(built.regime, self.regime_cfg)
+        ctx = self.context(built, x, lot_size, half)
         direction = {"UP": "BULL", "STRONG_UP": "BULL", "DOWN": "BEAR", "STRONG_DOWN": "BEAR"}.get(
             built.regime.trend.value)
         cands = generate(allowed, built.chain, f"{x.expiry:%Y-%m-%d}", ctx, self.costs, direction,
@@ -177,32 +193,135 @@ class Desk:
                 c.rejected.append("already open")
         return cands, tradeable(cands)[: self.max_candidates]
 
+    # --- trade ideas ------------------------------------------------------------------
+
+    def track_ideas(self, built: Built, x: Inputs, lot_size: int, streamable: set[str] | None = None) -> list:
+        """Every minute, Python only: build the proposed ideas and re-price the live ones, check
+        every idea's conditions, open a shadow trade for each idea that armed, close a position
+        whose idea's target held, and follow the shadow book. Past the entry cutoff every live
+        idea dies. Returns the ideas' events [(idea, ARMED | LAPSED | DEAD | TARGET)]."""
+        if not self.ideas:
+            return []
+        now = x.now
+        if now.time() > self.gate.cutoff(built.is_expiry_day):
+            self.ideas.close_window(now)
+        else:
+            _, half = allowed_strategies(built.regime, self.regime_cfg)
+            ctx = self.context(built, x, lot_size, half)
+            for idea in self.ideas.live():
+                cand, issue = build_idea(idea.spec, built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
+                                         streamable, self.idea_cfg["min_pop_pct"])
+                self.ideas.built(idea.id, cand, issue, now)
+        events = self.ideas.evaluate(built.flat, now)
+        for idea, ev in events:
+            if ev == "ARMED" and self.shadow:
+                self._shadow_idea(idea, now)
+            elif ev == "TARGET":
+                self._idea_target(idea, now)
+        if self.shadow:
+            flat = self.gate.must_be_flat(now)
+            moved = {t.id for t in self.shadow.update(now, built.flat,
+                                                      lambda p: self.exit_reason(p, now, built.spot, flat), flat)}
+            for t in self.shadow.all():
+                if t.src == "IDEA" and (not t.closed or t.id in moved):
+                    self.ideas.update(t.ref, shadow=t.summary())
+        return events
+
+    def _shadow_idea(self, idea, now: datetime) -> None:
+        """An idea armed: its virtual entry, with the exits a real position from it would have."""
+        cand = idea.candidate()
+        own = cand.strategy in DEBIT_SPREADS
+        level = profit_level(cand)[1] if own and not idea.spec["target"] else None
+        t = self.shadow.open("IDEA", idea.id, cand, now, inval=idea.spec["invalidation"], target=idea.spec["target"],
+                             own_target=own, target_pnl=level)
+        if t:
+            self.ideas.update(idea.id, shadow=t.summary())
+
+    def _shadow_grid(self, cand: Candidate, now: datetime) -> None:
+        """The grid's top candidate at a request: the baseline the ideas have to beat."""
+        own = cand.strategy in DEBIT_SPREADS
+        self.shadow.open("GRID", cand.candidate_id, cand, now, own_target=own,
+                         target_pnl=profit_level(cand)[1] if own else None)
+
+    def _idea_target(self, idea, now: datetime) -> None:
+        """An entered idea's target held: close its position (a profit rule, automatic like the
+        family targets). Without a full quote it is tried again next minute."""
+        with self.lock:
+            pos = next((p for p in self.broker.open if p.cand.candidate_id == idea.position), None)
+            if pos is not None and pos.quoted(self.quote):
+                self._close(pos, now, f"target: idea {idea.id} conditions hold")
+                self._save(now)
+                return
+        if pos is not None:
+            self.ideas.update(idea.id, target_hit=False)
+
+    def idea_offers(self, built: Built, block: str | None) -> tuple[dict[str, Candidate], dict[str, dict]]:
+        """The ideas the head trader may enter now (id -> candidate), and for every live idea
+        whether it can be entered (True, or why not) and whether the regime's matrix allows
+        its family."""
+        allowed, _ = allowed_strategies(built.regime, self.regime_cfg)
+        short = set(self.regime_cfg.get("short_premium", ("S1", "S2", "S4")))
+        open_ids = self.open_ids()
+        offered, info = {}, {}
+        for idea in self.ideas.live():
+            fam = idea.spec["family"]
+            if block:
+                why = f"no entry now: {block}"
+            elif idea.status == "PROPOSED":
+                why = "proposed: Python builds it at the next minute"
+            elif not idea.cand:
+                why = f"does not build now: {idea.issue}"
+            elif idea.status != "ARMED":
+                why = "tracked: its trigger has not held"
+            elif built.regime.event_risk and fam in short:
+                why = "EVENT_RISK: no short-premium entry (playbook)"
+            elif idea.cand["candidate_id"] in open_ids:
+                why = "this structure is already open"
+            else:
+                why = None
+                offered[idea.id] = candidate_from_dict(idea.cand)
+            info[idea.id] = {"enterable": True if why is None else why, "matrix": "IN" if fam in allowed else "OUT"}
+        return offered, info
+
+    # --- head-trader requests ------------------------------------------------------------
+
     def request(self, conductor: Conductor, trigger: Trigger, built: Built, x: Inputs, lot_size: int,
                 streamable: set[str], clock: Callable[[], datetime] | None = None) -> CycleOutcome:
-        """One head-trader request. Candidates are offered only when an entry is possible; the
-        head trader always gets the book. `clock` gives the moment of execution (the head
-        trader may take minutes); by default the request time plus the time it took."""
+        """One head-trader request. Ideas can be entered only when an entry is possible; the head
+        trader always gets the book. While entries are open the grid's top candidate goes into
+        the shadow book. `clock` gives the moment of execution (the head trader may take
+        minutes); by default the request time plus the time it took."""
         started = time.monotonic()
         now = x.now
         block = self.entry_block(now)
-        cands, ok = ([], []) if block or trigger.kind == "OPENING" else self.offer(built, x, lot_size, streamable)
-        agents = conductor.decide(trigger, built.market, [c.table_row() for c in ok], self.open_ids(), now,
-                                  book=self.book(now), entries=block)
-        out = CycleOutcome(built, cands, agents, entries=block)
+        if trigger.kind == "OPENING":
+            block = block or "no entry before the opening range is complete"
+        cands: list[Candidate] = []
+        if not block:
+            cands, ok = self.offer(built, x, lot_size, streamable)
+            if ok and self.shadow:
+                self._shadow_grid(ok[0], now)
+        offered, info = self.idea_offers(built, block) if self.ideas else ({}, {})
+        agents = conductor.decide(trigger, built.market, info, self.open_ids(), now, book=self.book(now), entries=block)
+        out = CycleOutcome(built, cands, agents, entries=block, offered=offered)
         exec_now = clock() if clock else now + timedelta(seconds=time.monotonic() - started)
-        self.execute(out, ok, exec_now, built, conductor.coverage(exec_now), conductor.fits_off(agents.decision))
+        self.execute(out, offered, exec_now, built, conductor.coverage(exec_now), conductor.fits_off(agents.decision))
         if out.entered:
-            conductor.position_watches(agents.decision, out.entered.cand.candidate_id, built.market, exec_now)
+            idea = self.ideas.get(out.entered.idea) if self.ideas and out.entered.idea else None
+            conductor.position_watches(agents.decision, out.entered.cand.candidate_id, built.market, exec_now,
+                                       extra=idea.spec["invalidation"] if idea else ())
+        if self.ideas:
+            self.ideas.after_decision(exec_now, out.entered.idea if out.entered else None)
         return out
 
-    def execute(self, out: CycleOutcome, ok: list[Candidate], now: datetime, built: Built,
+    def execute(self, out: CycleOutcome, offered: dict[str, Candidate], now: datetime, built: Built,
                 coverage: int | None = None, fits_off: str | None = None) -> None:
         """Carry out the head trader's decision. An ENTER needs `coverage` (fresh specialist
         reads) of at least MIN_COVERAGE, a scenario it was offered under still on, and a net
         premium that has not moved more than the re-price tolerance since it was offered."""
         d = out.agents.decision
         if d.action == Action.ENTER:
-            cand = next(c for c in ok if c.candidate_id == d.candidate_id)
+            cand = offered[d.idea_id]
             if d.size_choice == Size.HALF and cand.lots < 2:
                 out.blocked = f"HALF of {cand.lots} lot rounds to zero lots"
             elif coverage is not None and coverage < MIN_COVERAGE:
@@ -212,13 +331,15 @@ class Desk:
             else:
                 out.blocked = self._reprice(cand)
             if out.blocked:
-                log.info("ENTER %s refused: %s", d.candidate_id, out.blocked)
+                log.info("ENTER %s refused: %s", d.idea_id, out.blocked)
         with self.lock:
             if not out.blocked:
-                self._execute(out, ok, now, built)
+                self._execute(out, offered, now, built)
         if self.day:
+            idea = self.ideas.get(out.entered.idea) if self.ideas and out.entered and out.entered.idea else None
             self.day.record(d.model_dump(mode="json"), now,
-                            entered=out.entered.cand.candidate_id if out.entered else None)
+                            entered=out.entered.cand.candidate_id if out.entered else None,
+                            idea=idea.spec if idea else None)
 
     def _reprice(self, cand: Candidate) -> str | None:
         """Rebuild the net premium from live quotes; a reason to refuse, or None."""
@@ -233,11 +354,23 @@ class Desk:
             return f"re-price: net premium {cand.net_premium:.2f} is now {net:.2f}"
         return None
 
+    def _from_idea(self, pos: Position, iid: str, offered: Candidate, offered_lots: int, now: datetime) -> None:
+        """The position takes its idea's profit rule: S3/S7 drop "65% of the expiry max profit"
+        (out of reach intraday) for the idea's target conditions, or without any, its one-SD
+        profit level scaled to the lots held."""
+        idea = self.ideas.enter(iid, pos.cand.candidate_id, now)
+        pos.idea = iid
+        if pos.cand.strategy in DEBIT_SPREADS:
+            pos.own_target = True
+            level = profit_level(offered)[1]
+            if not idea.spec["target"] and level is not None:
+                pos.target_pnl = round(level / offered_lots * pos.lots, 2)
+
     def observe_regime(self, trend: Trend) -> None:
         """The per-minute regime, so trend exits do not wait for a head-trader request."""
         self.trends.append(trend)
 
-    def _execute(self, out: CycleOutcome, ok: list[Candidate], now: datetime, built: Built) -> None:
+    def _execute(self, out: CycleOutcome, offered: dict[str, Candidate], now: datetime, built: Built) -> None:
         d = out.agents.decision
         if d.action == Action.EXIT_REQUEST:
             pos = next((p for p in self.broker.open if p.cand.candidate_id == d.candidate_id), None)
@@ -246,7 +379,8 @@ class Desk:
             else:
                 out.exited = self._close(pos, now, "head trader exit request")
         elif d.action == Action.ENTER:
-            cand = next(c for c in ok if c.candidate_id == d.candidate_id)
+            cand = offered[d.idea_id]
+            offered_lots = cand.lots
             if d.size_choice == Size.HALF:
                 cand = cand.resized(cand.lots // 2, self.costs)
             ages = [self.tick_age(l.instrument_key) for l in cand.legs]
@@ -255,9 +389,12 @@ class Desk:
                                        margin_required=cand.max_loss, margin_in_use=margin_in_use)
             if out.gate.ok:
                 cand = cand.resized(out.gate.lots, self.costs)
-                out.entered = self.broker.enter(cand, cand.lots, now)
+                out.entered = pos = self.broker.enter(cand, cand.lots, now)
                 self.state.open.append(OpenRisk(cand.candidate_id, cand.max_loss))
-                log.info("ENTER %s x%d (worst case %.0f)", cand.candidate_id, cand.lots, cand.max_loss)
+                log.info("ENTER %s x%d from idea %s (worst case %.0f)", cand.candidate_id, cand.lots, d.idea_id,
+                         cand.max_loss)
+                if self.ideas:
+                    self._from_idea(pos, d.idea_id, offered[d.idea_id], offered_lots, now)
             else:
                 log.info("risk gate blocked %s: %s", cand.candidate_id, out.gate.reasons)
         if out.entered or out.exited:
@@ -338,9 +475,7 @@ class Desk:
                     log.warning("%s: a leg has no two-sided quote; exit checks skipped", pos.cand.candidate_id)
                     continue
                 log.warning("%s: closing on forced flat without a full quote", pos.cand.candidate_id)
-            short_delta = self._short_delta(pos, now, spot) if pos.cand.strategy == "S1" else None
-            reason = exit_signal(pos, self.quote, now, force_flat=flat, short_strike_delta=short_delta,
-                                 trend_invalidated=self._trend_invalidated(pos), spot=spot)
+            reason = self.exit_reason(pos, now, spot, flat)
             if halted and flat:
                 reason = f"kill switch: {halted}"
             if reason:
@@ -348,6 +483,12 @@ class Desk:
         if closed or halted != was_halted:
             self._save(now)
         return closed
+
+    def exit_reason(self, pos: Position, now: datetime, spot: float | None, flat: bool) -> str | None:
+        """The playbook's exit rules for one position (real or shadow), or None to hold."""
+        short_delta = self._short_delta(pos, now, spot) if pos.cand.strategy == "S1" else None
+        return exit_signal(pos, self.quote, now, force_flat=flat, short_strike_delta=short_delta,
+                           trend_invalidated=self._trend_invalidated(pos), spot=spot)
 
     def _short_delta(self, pos: Position, now: datetime, spot: float | None) -> float | None:
         """Largest |delta| of the short legs, solved locally from the live quote."""
@@ -379,6 +520,8 @@ class Desk:
     def _close(self, pos: Position, now: datetime, reason: str) -> Position:
         self.broker.exit(pos, now, reason)
         self.state.record_close(pos.cand.candidate_id, pos.pnl)
+        if pos.idea and self.ideas:
+            self.ideas.closed(pos.idea, pos.pnl, reason, now)
         log.info("EXIT %s (%s) net %.0f = gross %.0f - charges %.0f", pos.cand.candidate_id, reason, pos.pnl,
                  pos.gross_pnl, pos.entry_costs + pos.exit_costs)
         if self.journal_dir:
@@ -388,7 +531,7 @@ class Desk:
     def _journal_trade(self, pos: Position) -> None:
         path = Path(self.journal_dir) / f"trades-{pos.closed_at:%Y-%m-%d}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"candidate_id": pos.cand.candidate_id, "strategy": pos.cand.strategy, "lots": pos.lots,
+        entry = {"candidate_id": pos.cand.candidate_id, "idea": pos.idea, "strategy": pos.cand.strategy, "lots": pos.lots,
                  "qty": pos.qty, "opened": pos.opened_at.isoformat(), "closed": pos.closed_at.isoformat(),
                  "reason": pos.exit_reason, "entry": pos.entry, "exit": pos.exit,
                  "gross_pnl": round(pos.gross_pnl, 2),
@@ -396,3 +539,23 @@ class Desk:
                  "net_pnl": round(pos.pnl, 2)}
         with open(path, "a") as fh:
             fh.write(json.dumps(entry) + "\n")
+
+    # --- the day's ideas --------------------------------------------------------------------
+
+    def ideas_day(self, out_dir: str | Path, now: datetime) -> list[str]:
+        """data/desk/ideas/<date>.json: every idea with its history, the shadow book, and the
+        summary lines (also returned, for the end-of-day record the morning brief reads)."""
+        if not self.ideas:
+            return []
+        ideas = self.ideas.all()
+        names = {i.id: {"thesis": i.spec["thesis"]} for i in ideas}
+        summary = self.shadow.summary(names) if self.shadow else []
+        entered = [i for i in ideas if i.pnl is not None]
+        if entered:
+            summary.append("entered: " + ", ".join(f"{i.id} net {i.pnl:+.0f}" for i in entered))
+        data = {"date": now.date().isoformat(), "ideas": [asdict(i) for i in ideas],
+                "shadow": [asdict(t) for t in self.shadow.all()] if self.shadow else [], "summary": summary}
+        path = Path(out_dir) / f"{now:%Y-%m-%d}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps(data, indent=1, default=str))
+        return summary

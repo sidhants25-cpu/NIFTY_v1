@@ -15,7 +15,7 @@ from pathlib import Path
 from desk.files import atomic_write
 from desk.paper import Position
 from desk.risk import OpenRisk, RiskState
-from desk.strategies import Candidate, Leg
+from desk.strategies import candidate_from_dict
 
 log = logging.getLogger(__name__)
 
@@ -30,13 +30,12 @@ def _position_to_dict(p: Position) -> dict:
 
 
 def _position_from_dict(d: dict, costs: dict) -> Position:
-    cd = dict(d["cand"])
-    cand = Candidate(**{**cd, "legs": [Leg(**l) for l in cd["legs"]]})
-    p = Position(cand=cand, lots=d["lots"], opened_at=datetime.fromisoformat(d["opened_at"]),
+    p = Position(cand=candidate_from_dict(d["cand"]), lots=d["lots"], opened_at=datetime.fromisoformat(d["opened_at"]),
                  entry=d["entry"], entry_costs=d["entry_costs"], costs=costs, charges=d["charges"])
     p.closed_at = datetime.fromisoformat(d["closed_at"]) if d["closed_at"] else None
     p.exit, p.exit_costs, p.exit_reason = d["exit"], d["exit_costs"], d["exit_reason"]
     p.gross_pnl, p.pnl = d["gross_pnl"], d["pnl"]
+    p.idea, p.own_target, p.target_pnl = d.get("idea"), d.get("own_target", False), d.get("target_pnl")
     return p
 
 

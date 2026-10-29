@@ -4,8 +4,10 @@ from __future__ import annotations
 
 # The four specialists the conductor wakes; an ENTER needs fresh reads from three of them.
 SPECIALISTS = ("price", "chain", "vol", "breadth")
+# The head trader's office: the desk lead (chief of staff) and the strategist, who proposes trade ideas.
+STRATEGIST = "strategist"
 # Everyone who can be addressed on the board.
-AGENTS = (*SPECIALISTS, "devil", "lead", "opus")
+AGENTS = (*SPECIALISTS, STRATEGIST, "devil", "lead", "opus")
 
 # Which packet sections each analyst sees. HIST_* (the day's series, desk.history) and DATA
 # (input ages, desk.marketdata) come from the live desk; missing sections are left out.
@@ -15,6 +17,9 @@ SECTIONS = {
     "vol": ["VOL", "OC_EXPECTED", "EV", "REGIME", "HIST_VOL", "DATA"],
     "breadth": ["BR", "SPOT", "REGIME", "HIST_BR", "DATA"],
     "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE", "DATA"],
+    # Every domain's current features (anchors and conditions), not their history; plus DAY_PLAN,
+    # the head trader's notes and IDEAS, which the conductor adds (desk.agents.conductor).
+    "strategist": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "PLAN_LEVELS", "DATA"],
 }
 
 # The view field that is each specialist's stance in its notebook and on the tape.

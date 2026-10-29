@@ -10,7 +10,8 @@ from desk.agents.validator import AgentOutputError, validate
 from desk.board import Board, ThreadLimit
 from desk.history import SnapshotLog
 from desk.watches import Watches
-from tests.test_agents import CANDS, ENTER, MARKET, NOW, ROLE_MARKERS, VIEWS, fake_trader
+from desk.ideas import IdeaBook
+from tests.test_agents import ENTER, MARKET, NOW, ROLE_MARKERS, VIEWS, armed, fake_trader, offers
 
 
 def board(tmp_path, day=NOW.date()):
@@ -126,8 +127,12 @@ def analyst_with(extra: dict, seen: dict):
 def request(b, mesh, analyst, market, t, tmp_path):
     """One head-trader request: stale specialists refresh, the devil attacks, the head trader decides."""
     b.put("opening_opus", t.isoformat())
-    c = Conductor(b, mesh, Watches(tmp_path / "desk.db", t.date()), analyst, fake_trader(ENTER), None, MeshConfig())
-    return c.decide(Trigger("DECISION", ["TEST"]), market, CANDS, set(), t)
+    book = IdeaBook(tmp_path / "desk.db", t.date())         # no board: the idea has no thread here
+    if not book.all():
+        armed(book, t)
+    c = Conductor(b, mesh, Watches(tmp_path / "desk.db", t.date()), analyst, fake_trader(ENTER), None, MeshConfig(),
+                  ideas=book)
+    return c.decide(Trigger("DECISION", ["TEST"]), market, offers(book), set(), t)
 
 
 def test_requests_keep_reviews_notebooks_and_messages(tmp_path):

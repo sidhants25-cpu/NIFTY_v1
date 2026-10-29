@@ -44,6 +44,11 @@ class Position:
     gross_pnl: float = 0.0
     pnl: float = 0.0                           # net of every charge
     last_mtm: float = 0.0                      # latest net MTM from a full set of two-sided quotes
+    # Entered from a trade idea (desk.ideas): its id, and whether it brings its own profit rule in
+    # place of the family's (S3/S7: the idea's target conditions, or `target_pnl`, its one-SD level).
+    idea: str | None = None
+    own_target: bool = False
+    target_pnl: float | None = None
 
     @property
     def qty(self) -> int:
@@ -143,7 +148,12 @@ def exit_signal(pos: Position, quote: Quote, now: datetime, force_flat: bool,
                 return "stop: spot touched short strike"
     else:
         debit = pos.entry_net * pos.qty
-        if "target_of_max" in rules and pos.cand.max_profit:
+        if pos.own_target:
+            # The idea's profit rule replaces the family's: a rupee level here, or its target
+            # conditions (checked on the per-minute snapshot by the desk) when target_pnl is None.
+            if pos.target_pnl is not None and pnl >= pos.target_pnl:
+                return "target: idea profit level"
+        elif "target_of_max" in rules and pos.cand.max_profit:
             max_profit_now = pos.cand.max_profit / pos.cand.lots * pos.lots
             if pnl >= rules["target_of_max"] * max_profit_now:
                 return "target"

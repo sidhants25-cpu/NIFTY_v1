@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict
 from datetime import datetime
 
 import pytest
@@ -9,6 +10,8 @@ from desk.agents.mesh import Mesh
 from desk.agents.schemas import PriceView, TraderDecision
 from desk.agents.validator import AgentOutputError, flatten, foreign_numbers, packet_numbers, validate
 from desk.board import Board
+from desk.ideas import IdeaBook
+from desk.strategies import Candidate, Leg, candidate_from_dict
 from desk.watches import Watches
 
 MARKET = {
@@ -23,10 +26,41 @@ MARKET = {
     "EV": {"HOURS_TO_EXPIRY": 30.0, "EVENTS": []},
     "REGIME": {"TREND": "UP", "VOL": "RICH", "POSITIONING": "PUT_SUPPORTED", "EVENT_RISK": False},
 }
-CANDS = [{"candidate_id": "S4:2026-11-03:S25350PE/B25250PE", "strategy": "S4", "lots": 1,
-          "max_loss": 6310.27, "max_profit": 1189.73, "pop_pct": 78.5, "rejected": []}]
-CID = CANDS[0]["candidate_id"]
+CID = "S4:2026-11-03:S25350PE/B25250PE"
+# A built candidate as desk.ideas stores it, priced by Python.
+CAND = asdict(Candidate(
+    CID, "S4", "Credit spread", "BULL", "2026-11-03",
+    [Leg("K25350PE", 25350.0, "PE", "SELL", 60.1, -0.3, 13.0, 1e6, 0.5, 0.3),
+     Leg("K25250PE", 25250.0, "PE", "BUY", 41.2, -0.2, 13.2, 1e6, 0.5, 0.2)],
+    lots=1, lot_size=75, net_premium=-18.9, max_profit=1189.73, max_loss=6310.27, pop_pct=78.5, costs=230.5,
+    reward_risk=0.19, today={"FLAT_AT": "15:15", "PNL_PER_PT": 7.5, "SD_PTS": 120.0, "PNL_SPOT_UNCHANGED": 310.2,
+                             "PNL_UP_1SD": 690.1, "PNL_DOWN_1SD": -880.4, "POP_PCT": 61.5, "TARGET": 637.9,
+                             "TARGET_MOVE_PTS": 40.0, "STOP": -2126.2, "STOP_MOVE_PTS": -150.0}))
+# The strategist's idea behind it: sell the put wall while spot holds above VWAP.
+IDEA = {"thesis": "FADE_DOWN", "family": "S4", "direction": "BULL",
+        "legs": [{"action": "SELL", "side": "PE", "at": "OC.PUT_WALLS.PUT_WALL_1", "steps": -1},
+                 {"action": "BUY", "side": "PE", "at": "OC.PUT_WALLS.PUT_WALL_1", "steps": -3}],
+        "trigger": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}],
+        "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}],
+        "target": [], "why": "Put writers defend PUT_WALL_1 while spot holds VWAP.", "refs": ["OC.PCR_OI"],
+        "revises": None, "replaces": None}
+IID = "i1"
 NOW = datetime(2026, 10, 28, 11, 0)
+
+
+def armed(book: IdeaBook, now: datetime, spec: dict = IDEA, cand: dict = CAND, market: dict = MARKET):
+    """An idea the strategist proposed, built by Python and armed by its trigger (two snapshots)."""
+    idea = book.propose("strategist", spec, now)
+    book.built(idea.id, candidate_from_dict(cand), None, now)
+    for _ in range(book.arm_min):
+        book.evaluate(flatten(market), now)
+    return book.get(idea.id)
+
+
+def offers(book: IdeaBook) -> dict:
+    """What desk.runner.Desk.idea_offers would say: armed ideas can be entered."""
+    return {i.id: {"enterable": True if i.status == "ARMED" else "tracked: its trigger has not held", "matrix": "IN"}
+            for i in book.live()}
 
 
 def test_numbers_must_come_from_packet():
@@ -73,7 +107,7 @@ VIEWS = {
             "evidence": ["VOL.VRP"], "rationale": "IV rich."},
     "breadth": {"confirms_trend": "YES", "leaders": ["HDFCBANK"], "conviction": "MED",
                 "evidence": ["BR.PCT_ADVANCING"], "rationale": "Heavyweights lead."},
-    "devil": {"target_candidate_id": CID, "strongest_objection_ref": "TOP_CANDIDATE.max_loss",
+    "devil": {"target_candidate_id": IID, "strongest_objection_ref": "TOP_CANDIDATE.cand.max_loss",
               "conviction": "LOW", "evidence": ["OC.PUT_WALLS"], "rationale": "Loss is large vs credit."},
 }
 
@@ -96,19 +130,22 @@ def fake_trader(reply):
     return lambda system, user, schema: json.dumps(reply)
 
 
-ENTER = {"action": "ENTER", "candidate_id": CID, "size_choice": "FULL",
+ENTER = {"action": "ENTER", "idea_id": IID, "size_choice": "FULL",
          "thesis": "Trend UP with puts defended at PUT_WALL_1; IV rich favours selling.",
          "invalidation": "Spot closes below PUT_WALL_1."}
 
 
-def ask_desk(tmp_path, analyst, trader, cands=CANDS, journal_dir=None):
-    """One head-trader request on a fresh desk: every specialist refreshes, the devil attacks
-    the top candidate, then the head trader decides."""
+def ask_desk(tmp_path, analyst, trader, with_idea=True, journal_dir=None):
+    """One head-trader request on a fresh desk with one armed idea: every specialist refreshes,
+    the devil attacks the idea, then the head trader decides."""
     b = Board(tmp_path / "desk.db", NOW.date())
     b.put("opening_opus", NOW.isoformat())
+    book = IdeaBook(tmp_path / "desk.db", NOW.date(), board=b)
+    if with_idea:
+        armed(book, NOW)
     c = Conductor(b, Mesh(b), Watches(tmp_path / "desk.db", NOW.date()), analyst, trader, None, MeshConfig(),
-                  journal_dir=journal_dir)
-    return c.decide(Trigger("DECISION", ["TEST"]), MARKET, cands, set(), NOW)
+                  journal_dir=journal_dir, ideas=book)
+    return c.decide(Trigger("DECISION", ["TEST"]), MARKET, offers(book), set(), NOW)
 
 
 def test_request_enters_valid_candidate(tmp_path):
@@ -116,7 +153,9 @@ def test_request_enters_valid_candidate(tmp_path):
     assert r.decision.action.value == "ENTER" and r.overridden is None
     assert set(r.views) == {"price", "chain", "vol", "breadth", "devil"}
     line = json.loads((tmp_path / "journal" / "2026-10-28.jsonl").read_text().splitlines()[0])
-    assert line["decision"]["candidate_id"] == CID and "trader" in line["hashes"]
+    assert line["decision"]["idea_id"] == IID and "trader" in line["hashes"]
+    row = line["trader_packet"]["IDEAS"][0]
+    assert row["enterable"] is True and row["cand"]["candidate_id"] == CID and row["devil"]["c"] == "LOW"
 
 
 def test_analyst_inventing_numbers_abstains(tmp_path):
@@ -124,15 +163,15 @@ def test_analyst_inventing_numbers_abstains(tmp_path):
     assert "price" not in r.views and "chain" in r.views
 
 
-def test_trader_cannot_pick_unknown_candidate_or_invent_numbers(tmp_path):
-    r = ask_desk(tmp_path / "a", fake_analyst(), fake_trader({**ENTER, "candidate_id": "S1:made-up"}))
+def test_trader_cannot_pick_unknown_idea_or_invent_numbers(tmp_path):
+    r = ask_desk(tmp_path / "a", fake_analyst(), fake_trader({**ENTER, "idea_id": "i9"}))
     assert r.decision.action.value == "NO_TRADE" and "invalid" in r.overridden
     r = ask_desk(tmp_path / "b", fake_analyst(), fake_trader({**ENTER, "thesis": "Expect 0.7% rally."}))
     assert r.decision.action.value == "NO_TRADE"
 
 
-def test_no_candidates_means_no_devil_and_no_entry(tmp_path):
-    r = ask_desk(tmp_path, fake_analyst(), fake_trader(ENTER), cands=[])
+def test_no_ideas_means_no_devil_and_no_entry(tmp_path):
+    r = ask_desk(tmp_path, fake_analyst(), fake_trader(ENTER), with_idea=False)
     assert "devil" not in r.views and r.decision.action.value == "NO_TRADE"
 
 

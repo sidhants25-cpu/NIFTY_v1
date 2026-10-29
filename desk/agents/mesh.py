@@ -129,12 +129,14 @@ class Mesh:
 
     # --- what the desk keeps -----------------------------------------------------------
 
-    def record_view(self, role: str, view: dict, packet: dict, now: datetime) -> str:
-        """The review as a CLAIM, the notebook updated, then the agent's own posts."""
+    def record_view(self, role: str, view: dict, packet: dict, now: datetime, re: str | None = None,
+                    stance: str | None = None) -> str:
+        """The review as a CLAIM (in the thread of `re`, e.g. the devil's attack on an idea), the
+        notebook updated, then the agent's own posts."""
         values = flatten(packet)
         snap = self.snap()
-        stance = view.get(STANCE[role]) if role in STANCE else "OBJECTS"
-        mid = self.board.post(role, "CLAIM", view["rationale"], now, snap=snap, c=view["conviction"],
+        stance = stance or (view.get(STANCE[role]) if role in STANCE else "OBJECTS")
+        mid = self.board.post(role, "CLAIM", view["rationale"], now, snap=snap, c=view["conviction"], re=re,
                               refs={f: _scalar(values.get(f)) for f in view["evidence"]})
         nb = self.board.notebook(role)
         nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"),

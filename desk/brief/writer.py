@@ -93,7 +93,8 @@ Python computed every number in the packet: the last sessions of Nifty spot, Ind
 futures (front-month price vs all-month OI build-up, basis), the weekly option chain (PCR,
 OI walls, max pain, ATM IV, straddle move), the 50 constituents (weighted breadth, point
 contributions), FII/DII cash, NSE participant-wise F&O open interest (positions, not
-turnover), and DESK_YESTERDAY (what the desk did and thought in the previous session).
+turnover), and DESK_YESTERDAY (what the desk did and thought in the previous session; EOD.ideas
+says how its trade ideas and the mechanical grid did in the shadow book).
 
 Rules:
 - Never calculate, estimate, round or invent a number. Levels and scenario thresholds are

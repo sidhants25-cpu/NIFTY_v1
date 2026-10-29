@@ -14,18 +14,20 @@ every 30 minutes) from 09:25 to 14:30. You are the head trader and only decide.
 
 - Never calculate, estimate or invent numbers. Copy any number you cite from the packet.
   `scripts.trader decide` rejects text containing numbers that are not in the packet.
-- Choose only a `candidate_id` from the CANDIDATES table, or an open position for an exit.
-  You cannot change strikes, lots, stops or targets; the risk gate re-checks everything.
-- NO_TRADE is the default. Two analysts disagreeing, LOW conviction across the board, an
-  unanswered devil's-advocate objection, or EVENT_RISK with a short-premium candidate are
-  each enough to pass.
+- Enter only an idea from the IDEAS table whose `enterable` is true (`--idea i3`), or name an
+  open position for an exit. You cannot change strikes, lots, stops or targets; the risk gate
+  re-checks everything. Direct the strategist with `order strategist --idea`, `kill` and `arm`.
+- NO_TRADE is the default. No armed idea, two analysts disagreeing, LOW conviction across the
+  board, an unanswered devil's-advocate objection or specialist challenge, or EVENT_RISK with a
+  short-premium idea are each enough to pass.
 - Decide within the round's deadline (5 minutes by default); a missed deadline is NO_TRADE.
 - During a trading session, do not edit code, config or `.env`, do not restart the desk,
   and never place or attempt live orders. Report problems to Sidhant instead.
 - Rely on DAY_PLAN and TRADER_STATE in each round, not on memory of earlier rounds; keep
   --view/--watch terse, they are re-read every round.
 - Each request shows BOOK (day P&L, room to the daily stop, distance to the profit target,
-  open positions' MTM) and ENTRIES (OPEN, or why no entry is possible; then only exits).
+  open positions' MTM), ENTRIES (OPEN, or why no entry is possible; then only exits) and IDEAS
+  (the strategist's conditional trades, priced by Python; see `docs/TRADE_IDEAS_DESIGN.md`).
   Full status: `.venv/Scripts/python.exe -m scripts.trader status`.
 
 ## Running a session

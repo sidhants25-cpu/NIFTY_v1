@@ -9,20 +9,33 @@ from desk.agents.conductor import Conductor, MeshConfig, Trigger
 from desk.agents.mesh import Mesh
 from desk.board import Board
 from desk.config import load_settings
+from desk.ideas import IdeaBook
 from desk.regime import load_regime_config
 from desk.runner import Desk
+from desk.shadow import ShadowBook
 from desk.strategies import load_costs
 from desk.watches import Watches
 from tests.test_agents import ROLE_MARKERS, fake_analyst
 from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 
 
+# The strategist's idea the runner tests trade: a bull call spread from the ATM strike, three
+# strikes wide, armed at once (no trigger). On the synthetic chain it builds to an S3 that passes
+# the filters (its expiry target is out of reach today, so its profit level is PNL_UP_1SD).
+S3_IDEA = {"thesis": "BREAKOUT_UP", "family": "S3", "direction": "BULL",
+           "legs": [{"action": "BUY", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 0},
+                    {"action": "SELL", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 3}],
+           "trigger": [], "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}],
+           "target": [], "why": "Trend up with fresh longs.", "refs": ["PX.FUT_BUILDUP"],
+           "revises": None, "replaces": None}
+
+
 def picking_trader(action="ENTER"):
     def t(system, user, schema):
         packet = json.loads(user.split("\n\nYour previous reply")[0])
-        cands = packet["CANDIDATES"]
-        if action == "ENTER" and cands:
-            return json.dumps({"action": "ENTER", "candidate_id": cands[0]["candidate_id"], "size_choice": "FULL",
+        ideas = [i for i in packet["IDEAS"] if i.get("enterable") is True]
+        if action == "ENTER" and ideas:
+            return json.dumps({"action": "ENTER", "idea_id": ideas[0]["id"], "size_choice": "FULL",
                                "thesis": "Analysts aligned with the regime.", "invalidation": "Regime flips."})
         return json.dumps({"action": "NO_TRADE", "candidate_id": None, "size_choice": "NONE",
                            "thesis": "Nothing compelling.", "invalidation": "n/a"})
@@ -48,8 +61,8 @@ def reading_analyst():
         role = next(r for r, m in ROLE_MARKERS.items() if f"Role: {m}" in system)
         base = {"conviction": "LOW", "evidence": ["REGIME.TREND"], "rationale": "Mixed picture."}
         if role == "devil":
-            return json.dumps({**base, "target_candidate_id": packet["TOP_CANDIDATE"]["candidate_id"],
-                               "strongest_objection_ref": "TOP_CANDIDATE.max_loss"})
+            return json.dumps({**base, "target_candidate_id": packet["TOP_CANDIDATE"]["id"],
+                               "strongest_objection_ref": "TOP_CANDIDATE.cand.max_loss"})
         return json.dumps({**base, **ROLE_FIELDS[role]})
     return t
 
@@ -62,16 +75,23 @@ def make_desk(inp, trader, analyst=None):
     return desk, book
 
 
-def ask(desk, inp, streamable, kind="DECISION", lot_size=65):
-    """One head-trader request on the desk's own transports (a fresh board on the first call)."""
+def ask(desk, inp, streamable, kind="DECISION", lot_size=65, idea=S3_IDEA):
+    """One head-trader request on the desk's own transports. The first call sets up a fresh board,
+    idea book and shadow book, with `idea` proposed by the strategist; every call runs the minute's
+    idea tracking (build, re-price, arm) before the request, as scripts.run_desk does."""
     if not hasattr(desk, "conductor"):
         d = Path(tempfile.mkdtemp())
         b = Board(d / "desk.db", inp.now.date())
         b.put("opening_opus", inp.now.isoformat())
         desk.mesh = Mesh(b)
+        desk.ideas = IdeaBook(d / "desk.db", inp.now.date(), board=b)
+        desk.shadow = ShadowBook(d / "desk.db", inp.now.date(), desk.costs, lambda k: desk.quote(k))
         desk.conductor = Conductor(b, desk.mesh, Watches(d / "desk.db", inp.now.date()), desk.analyst, desk.trader,
-                                   desk.day, MeshConfig())
+                                   desk.day, MeshConfig(), ideas=desk.ideas)
+        if idea:
+            desk.ideas.propose("strategist", idea, inp.now)
     built = desk.prepare(inp)
+    desk.track_ideas(built, inp, lot_size, streamable)
     return desk.request(desk.conductor, Trigger(kind, ["TEST"]), built, inp, lot_size, streamable)
 
 
@@ -82,9 +102,17 @@ def test_cycle_enters_through_risk_gate_and_exits_at_close(inputs):
     assert out.agents.decision.action.value == "ENTER", out.agents.overridden
     assert out.gate.ok and out.entered is not None
     assert out.entered.lots >= 1 and desk.state.open[0].max_loss <= 10000
+    # Entered from idea i1: the expiry target (out of reach today) gives way to the one-SD level.
+    pos = out.entered
+    idea = desk.ideas.get("i1")
+    assert pos.idea == "i1" and pos.own_target and idea.status == "ENTERED" and idea.position == pos.cand.candidate_id
+    assert pos.target_pnl == pytest.approx(idea.cand["today"]["PNL_UP_1SD"] / idea.cand["lots"] * pos.lots, abs=0.01)
+    # The idea armed, so the shadow book holds it too, beside the grid's top candidate.
+    assert {t.src for t in desk.shadow.all()} == {"IDEA", "GRID"}
     closed = desk.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
     assert closed and closed[0].exit_reason == "time: forced flat"
     assert not desk.broker.open and not desk.state.open
+    assert desk.ideas.get("i1").status == "CLOSED" and desk.ideas.get("i1").pnl == pytest.approx(closed[0].pnl, abs=0.01)
 
 
 def test_legs_off_feed_are_not_offered(inputs):
@@ -92,6 +120,7 @@ def test_legs_off_feed_are_not_offered(inputs):
     desk, book = make_desk(inputs, picking_trader())
     out = ask(desk, inputs, set())
     assert all("leg not on live feed" in c.rejected for c in out.candidates)
+    assert desk.ideas.get("i1").status == "REJECTED" and "not on the live feed" in desk.ideas.get("i1").reject
     assert out.entered is None and out.agents.decision.action.value == "NO_TRADE"
 
 
@@ -130,6 +159,7 @@ def test_restart_resumes_pnl_stop_and_open_positions(inputs, tmp_path):
     assert fresh.state.realized_today == -228.0 and fresh.state.consecutive_losses == 1
     assert [p.cand.candidate_id for p in fresh.broker.open] == [out.entered.cand.candidate_id]
     assert fresh.state.open[0].max_loss == desk.state.open[0].max_loss
+    assert (fresh.broker.open[0].idea, fresh.broker.open[0].target_pnl) == ("i1", out.entered.target_pnl)
     assert fresh.broker.open[0].mtm(fresh.quote) == pytest.approx(desk.broker.open[0].mtm(desk.quote))
     # The resumed position still exits and books into the resumed P&L.
     closed = fresh.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
@@ -250,9 +280,11 @@ def test_an_open_structure_is_not_offered_again(inputs):
     desk, book = make_desk(inputs, picking_trader())
     first = ask(desk, inputs, set(book))
     assert first.entered
+    desk.ideas.propose("strategist", {**S3_IDEA, "why": "Same spread again."}, inputs.now)   # the same structure
     second = ask(desk, inputs, set(book))
     held = first.entered.cand.candidate_id
-    assert any(c.candidate_id == held and "already open" in c.rejected for c in second.candidates)
+    assert desk.ideas.get("i2").cand["candidate_id"] == held and desk.ideas.get("i2").status == "ARMED"
+    assert desk.conductor.offered[0]["enterable"] == "this structure is already open" and second.entered is None
     assert [p.cand.candidate_id for p in desk.broker.open].count(held) == 1
     assert [o.candidate_id for o in desk.state.open].count(held) == 1
 
@@ -265,14 +297,13 @@ def test_half_size_rescales_the_trade_it_enters(inputs):
         return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
 
     desk, book = make_desk(inputs, half)
-    desk.gate.trade_limit = 20000                           # room for a multi-lot candidate
     out = ask(desk, inputs, set(book))
-    offered = next(c for c in out.candidates if c.candidate_id == out.entered.cand.candidate_id)
+    offered = out.offered["i1"]
     assert offered.lots == 3 and out.entered.lots == 1
     one = out.entered.cand
     assert one.lots == 1 and one.max_profit < offered.max_profit / 2 and one.max_loss < offered.max_loss / 2
-    # The S3 target (a share of max profit) is now reachable: it is computed for the 1 lot held.
-    assert one.max_profit / one.lots * out.entered.lots == pytest.approx(one.max_profit)
+    # The idea's one-SD profit level is scaled to the 1 lot held.
+    assert out.entered.target_pnl == pytest.approx(offered.today["PNL_UP_1SD"] / 3, abs=0.01)
     assert desk.state.open[0].max_loss == one.max_loss
 
 
@@ -284,7 +315,9 @@ def test_half_of_one_lot_is_refused(inputs):
         return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
 
     desk, book = make_desk(inputs, half)
+    desk.gate.trade_limit = 3500                            # room for one lot only
     out = ask(desk, inputs, set(book))
+    assert out.offered["i1"].lots == 1
     assert out.entered is None and out.blocked == "HALF of 1 lot rounds to zero lots"
 
 
@@ -296,7 +329,11 @@ def test_no_candidates_when_no_entry_is_possible_but_the_book_is_shown(inputs):
     out = ask(desk, inputs, set(book))
     assert out.entries.startswith("desk halted") and out.candidates == [] and out.entered is None
     packet = seen[-1]
-    assert packet["CANDIDATES"] == [] and packet["HEADER"]["ENTRIES"].startswith("desk halted")
+    assert packet["IDEAS"][0]["enterable"].startswith("no entry now: desk halted")
+    assert packet["HEADER"]["ENTRIES"].startswith("desk halted")
+    # The armed idea is still traded in the shadow book (it measures the idea, not the book); the
+    # grid's baseline is taken only while an entry is possible.
+    assert [t.src for t in desk.shadow.all()] == ["IDEA"]
     assert packet["BOOK"]["HALTED"] == "daily loss limit hit" and packet["BOOK"]["DAILY_STOP"] == 20000
     assert desk.done_for_the_day(inputs.now)
 

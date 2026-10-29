@@ -1,6 +1,8 @@
 # Trade ideas: connecting the mesh to the trades
 
-Proposed design, 29 Oct 2026. Not built yet. Follows the second live paper session (PR #11).
+Design of 29 Oct 2026, refined the same day after the second live paper session (PR #11) and built
+in three phases (see **Build phases**). The open decisions of the first draft are settled in
+**Decisions**; each has a config switch or a default Sidhant can change.
 
 The desk's mesh debates well, but none of its reasoning reaches the trades. Candidates come from a mechanical grid that picks strikes by delta bands and ranks them by an expiry score, whatever the desk is saying. This design makes **trade ideas** a first-class object. The mesh proposes, debates and tracks ideas. Python builds, prices and watches them. The head trader is asked when an idea's trigger fires, and decides on that idea with its full history in front of it. Python still computes every number, and no agent ever types a strike or a price.
 
@@ -37,6 +39,18 @@ From 11:30 to the close of the session the desk took no trades, and every NO_TRA
 - The devil could only attack the grid's top row. Specialists argued about the market, never about a specific trade.
 - With no trades and nothing tracked, the session gives no evidence about whether the mesh's reasoning has any edge.
 
+## Decisions
+
+| # | Question | Settled as | Change it in |
+|---|---|---|---|
+| 1 | Who proposes ideas | The strategist only. Specialists SUPPORT or CHALLENGE on the idea's thread. One owner per idea, bounded token cost. | — |
+| 2 | Structures | S1–S5 and S7, the families `desk/strategies.py` already prices. No single legs or ratios. | — |
+| 3 | The grid | Shadow book only. The head trader's table holds only what the desk argued for; the grid's top candidate is traded virtually at every request as the baseline. | — |
+| 4 | Arming confirmation | The trigger must hold for 2 snapshots in a row. `arm i3` lets the head trader ask early. | `ideas.arm_min` |
+| 5 | Intraday floor | Three checks on every build: `today.POP_PCT` at or above a floor; the family's TARGET reachable by the flat (TARGET_MOVE_PTS not null) unless the idea has its own target; for S3/S7 without a target, a profit after a one-SD move its way. The POP floor is computed on a zero-drift distribution, the same bias that got the EV filter removed, so it starts low (30) and is Sidhant's to raise once the shadow book has data. | `ideas.min_pop_pct` |
+| 6 | Morning brief proposing ideas | No. At 08:45 there is no live chain, so no leg can be priced or checked. The strategist's 09:20 opening wake turns the plan's scenarios (and the specialists' first reads) into ideas instead. | — |
+| 7 | Exit authority | See **Exits**: risk and profit rules stay automatic as today; an idea's invalidation puts an exit review to Opus, as `--inval` does now. The shadow book, which has no Opus, follows every rule automatically. | — |
+
 ## Core idea
 
 ```
@@ -45,11 +59,11 @@ From 11:30 to the close of the session the desk took no trades, and every NO_TRA
       └──────── idea thread on the board ◀────────────────────────┘
                                                                  │ every minute:
                                                     re-price, check trigger / invalidation
-                                                                 │ trigger holds
+                                                                 │ trigger holds 2 min
                                                                  ▼
                          devil attacks it ──▶ head trader: ENTER idea / pass
                                                                  │
-                                    entered: idea's exits watched │ not entered: shadow book
+                                    entered: idea's exits watched │ armed: shadow book (entered or not)
 ```
 
 An idea is a hypothesis about **today**. It names a market view, the structure that expresses it, where its strikes sit relative to levels the desk cares about, what must happen before it is worth entering, and what would prove it wrong. Python turns that into a priced candidate, using the same engine and the same `today` block as now. Python then keeps the candidate current until the idea arms, dies or expires.
@@ -57,18 +71,20 @@ An idea is a hypothesis about **today**. It names a market view, the structure t
 ### How a trade reaches Opus
 
 1. **Direction and evidence.** Opus sets its view and priorities. The chief of staff coordinates the specialists and brings disagreements and unanswered questions to Opus. The strategist reads this work and may also receive a direct request from Opus.
-2. **Proposal.** The strategist proposes a conditional idea: a market thesis, a structure anchored to feature references, an entry trigger, an invalidation and a target. The proposal is not an order.
-3. **Build.** Python resolves the references to listed strikes, checks quotes and structure, and calculates the candidate's price, size and risk. If it rejects the idea, it returns the reason and available numbers to the strategist for a possible revision.
-4. **Track.** A built idea waits on the board. Python re-prices it and checks its trigger and invalidation each minute. The specialists can support or challenge it, and the chief of staff can surface their disagreement. If invalidated before entry, the idea dies.
-5. **Decision.** If the trigger holds for two minutes, the idea arms and is brought directly to Opus with its current candidate and context. Opus decides to enter at full or half size, or pass. Opus can also request early consideration using `arm`.
-6. **Execution and monitoring.** An ENTER decision goes through the existing re-pricing, coverage and risk checks before the paper broker can open the position. Python then watches the position's conditions and exit rules. The precise division between automatic exits and requests for Opus to decide remains open below.
-7. **Review.** In phase 3, the shadow book records a virtual trade for every armed idea, including ones Opus passes, and tracks the mechanical grid as a comparison baseline.
+2. **Proposal.** The strategist proposes a conditional idea: a market thesis, a structure anchored to feature references, an entry trigger, an invalidation and an optional target. The proposal is not an order. A malformed proposal (unknown feature, invented number, an anchor that is not a price level, a leg shape the family cannot have, over the cap) bounces back to the strategist at once, like any reply.
+3. **Build.** At the next minute Python resolves the references to listed strikes, checks quotes and structure, and calculates the candidate's price, size and risk. If it rejects the idea, it posts the reason and its numbers on the idea's thread and wakes the strategist, which may revise it once.
+4. **Track.** A built idea waits on the board. Python re-prices it and checks its trigger and invalidation each minute. The specialists can support or challenge it, and the chief of staff can surface their disagreement. If its invalidation holds before entry, the idea dies.
+5. **Decision.** If the trigger holds for two snapshots, the idea arms and is brought directly to Opus with its current candidate and context. Opus decides to enter at full or half size, or pass. Opus can also request early consideration using `arm`.
+6. **Execution and monitoring.** An ENTER decision goes through the existing re-pricing, coverage and risk checks before the paper broker can open the position. Python then watches the position's conditions and exit rules (see **Exits**).
+7. **Review.** The shadow book records a virtual trade for every armed idea, including ones Opus passes, and for the mechanical grid as a comparison baseline.
 
 For example, Opus may be interested in an upside breakout only if participation improves. The chief of staff follows up with price, chain and breadth; the strategist expresses the view as a conditional bullish spread; and Python watches for the trigger. Opus makes the entry decision when the idea is brought back.
 
 ## The idea object
 
-### What an agent writes (no numbers it did not copy)
+### What the strategist writes (no numbers it did not copy)
+
+The strategist's reply (`StrategistReply` in `desk/agents/schemas.py`) carries its read (conviction, evidence, rationale), up to 2 board posts, ids of its ideas to kill, and at most one new idea:
 
 ```json
 {
@@ -76,138 +92,147 @@ For example, Opus may be interested in an upside breakout only if participation 
   "family": "S3",
   "direction": "BULL",
   "legs": [
-    {"action": "BUY",  "side": "CE", "at": "OC.ATM_STRIKE",                "steps": 0},
-    {"action": "SELL", "side": "CE", "at": "OC.CALL_WALLS.CALL_WALL_1",    "steps": 0}
+    {"action": "BUY",  "side": "CE", "at": "OC.ATM_STRIKE",             "steps": 0},
+    {"action": "SELL", "side": "CE", "at": "OC.CALL_WALLS.CALL_WALL_1", "steps": 0}
   ],
-  "trigger":      [["PX.SPOT", ">", "PX.OR_HIGH"], ["PX.FUT_OI_CHG_PCT", ">", "-1.0"]],
-  "invalidation": [["PX.SPOT", "<", "PX.VWAP"]],
-  "target":       [["PX.SPOT", ">", "OC.CALL_WALLS.CALL_WALL_1"]],
-  "why": "Pin breaks up only with new longs; 23000 is where call writers sit.",
-  "refs": ["OC.MAX_PAIN", "PX.FUT_OI_CHG_PCT", "VOL.SQUEEZE"]
+  "trigger":      [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_HIGH"},
+                   {"feature": "PX.FUT_OI_CHG_PCT", "op": ">", "threshold": "-1.0"}],
+  "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}],
+  "target":       [{"feature": "PX.SPOT", "op": ">", "threshold": "OC.CALL_WALLS.CALL_WALL_1"}],
+  "why": "Pin breaks up only with new longs; CALL_WALL_1 is where call writers sit.",
+  "refs": ["OC.MAX_PAIN", "PX.FUT_OI_CHG_PCT", "VOL.SQUEEZE"],
+  "revises": null,
+  "replaces": null
 }
 ```
 
 - **thesis** is an enum: BREAKOUT_UP, BREAKOUT_DOWN, FADE_UP, FADE_DOWN, PIN, VOL_UP, VOL_DOWN. It describes the market view, so the lead and the shadow book can group ideas.
-- **family** is S1 to S5 or S7, the families `desk/strategies.py` already prices. Phase 1 adds no new structures.
-- **legs** anchor each strike to a feature id that resolves to a price level. The anchors are: OC.ATM_STRIKE, the OC.CALL_WALLS.* and OC.PUT_WALLS.* walls, OC.MAX_PAIN, OC.EXPECTED_UPPER and OC.EXPECTED_LOWER, PX.VWAP, PX.OR_HIGH, PX.OR_LOW, PX.PREV_HIGH, PX.PREV_LOW, and the morning plan's levels (PLAN_LEVELS by index). `steps` shifts the strike by that many listed strikes; it is a small integer, which the validator already allows as a free word (0–10). Python snaps each anchor to the nearest listed strike for that side.
-- **trigger**, **invalidation** and **target** each take up to three conditions, all of which must hold (AND). A condition is `[feature, op, threshold]`, where the threshold is a feature id or a number copied from the packet. This is the same form and the same validator as today's `--inval` and agent watches, including the new same-scale check. An empty trigger means "arm now".
+- **family** is S1 to S5 or S7, and **direction** must match it: S3/S7/S4 are BULL or BEAR, S1/S2 NEUTRAL, S5 LONG_VOL.
+- **legs** anchor each strike to a feature id that resolves to a price level. The anchors are: OC.ATM_STRIKE, OC.CALL_WALLS.* and OC.PUT_WALLS.*, OC.MAX_PAIN, OC.EXPECTED_UPPER and OC.EXPECTED_LOWER, PX.SPOT, PX.VWAP, PX.OR_HIGH, PX.OR_LOW, PX.PREV_HIGH, PX.PREV_LOW, PX.PREV_CLOSE, the CPR levels (PX.CPR_PIVOT, PX.CPR_BC, PX.CPR_TC), and the morning plan's levels as `PLAN_LEVELS.LEVELS[i]`. `steps` is a signed integer from −5 to 5: Python snaps the anchor to the nearest listed strike for that side with a two-sided quote, then moves that many listed strikes up (+) or down (−).
+- The leg shape is checked against the family when the reply arrives: a debit spread (S3/S7) is a BUY and a SELL on calls for BULL or puts for BEAR; a credit spread (S4) is a SELL and a BUY on puts for BULL or calls for BEAR; S1/S2 are a bought and a sold put plus a sold and a bought call; S5 buys a call and a put. Strike order is checked when Python builds it.
+- **trigger**, **invalidation** and **target** each take up to three conditions, all of which must hold (AND). A condition is `{feature, op, threshold}` with op `<` or `>`, the same form as the head trader's `--inval`. The threshold is a numeric feature id on the same scale (the watches' same-scale check), or a number copied from the packet. An empty trigger means "arm now". **The invalidation needs at least one condition**: an idea with nothing that proves it wrong cannot be tracked or watched once entered.
 - **why** is at most 300 characters. **refs** lists the feature ids the case rests on.
+- **revises** names a rejected idea of its own this one revises (once per rejected idea). **replaces** names a live idea this one replaces; it is required when 3 ideas are already live.
 
 ### What Python adds
 
 | Field | Source |
 |---|---|
-| `id` (i1, i2, …), `by`, `born`, `thread` (its board thread) | Python |
-| `cand`: the built candidate (legs, lots, max_loss, `today` block) | `strategies.evaluate` + `intraday`, re-run every minute |
-| `status`, `status_since`, `history` | lifecycle below |
-| `support` / `challenge`: agent → message id | the idea thread |
+| `id` (i1, i2, …), `by`, `born`, `thread` (the board message that started its thread) | Python, when the reply is accepted |
+| `cand`: the built candidate (legs, lots, max_loss, `today` block) or `issue` (why it does not build now) | `ideas.build` with `strategies.evaluate` + `intraday`, re-run every minute until it is entered or dies |
+| `status`, `since`, `history` | lifecycle below |
+| `trig` / `inval_now` / `target_now`: each condition with its value now and whether it holds | every minute |
+| `support` / `challenge`: agent → message id, the latest of each agent on the thread | the idea thread (on demand) |
+| `devil`: conviction, objection ref, message id | the devil's last attack on it |
 | `shadow`: virtual entry and exit, P&L | shadow book |
+
+Everything lives in the desk database (`data/desk/desk.db`, tables `idea` and `shadow`), so a restart resumes the ideas, their counters and the shadow book.
 
 ## Building an idea (Python)
 
-`desk/ideas.py` gains `build(idea, chain, market, ctx, costs) -> Candidate | Rejection`:
+`desk/ideas.build(spec, chain, values, ctx, costs, …) -> (Candidate | None, reason)`, run every minute for every live idea by `Desk.track_ideas`:
 
-1. Resolve every anchor through the validator's `resolve`, so short forms work as they do now. The anchor must be a numeric price-level feature, or the idea is rejected with "anchor X is not a price level".
-2. Snap the anchor plus `steps` to a listed strike with live two-sided quotes on the feed; streamable is checked as `offer()` does now.
-3. Check the shape is legal for the family. A debit spread's long and short legs must be in the right order with width ≥ 1 step. A condor or fly must have wings outside the shorts. Any failure is rejected with a reason.
-4. Price with `make_leg` and `evaluate` (sizing, costs, liquidity) and attach the `today` block. The candidate id follows today's format, so the risk gate and broker need no change.
-5. Apply the intraday floor that is missing today. Reject an idea whose `today.POP_PCT` is under a configurable floor, or whose `TARGET` cannot be reached and has no target condition of its own. Today all four S4 candidates would have been rejected with their own numbers, and the rejection would have gone back to the strategist. That feedback is the point.
+1. Resolve each anchor to its value this minute. Anchors are re-resolved every minute: an idea anchored at CALL_WALL_1 follows the wall if it migrates. What the head trader is offered is the candidate of the request; that is what is executed.
+2. Snap to the nearest listed strike for the leg's side with a two-sided quote, move `steps` strikes, and check the leg is streamed by the feed (exits need live quotes).
+3. Check the strike order for the family: a debit spread's long below its short for calls (above for puts); a credit spread's short nearer the money than its long; a condor's puts below its calls with wings outside the shorts; a fly's shorts on one strike with wings outside; a long strangle's call at or above its put. Legs are put in the grid's order, so the candidate id is the one the grid would give the same structure.
+4. Price with `make_leg` and `evaluate` (sizing by worst case, costs, liquidity) and attach the `today` block. S7 and the regime's half-size cells are sized at half, as the grid does. The grid's structure filters apply: reward:risk at least 1.5 for S3/S7, condor credit at least a quarter of its widest wing.
+5. Apply the intraday floor (decision 5): `today.POP_PCT` under `ideas.min_pop_pct` rejects; a TARGET that cannot be reached by the flat rejects unless the idea has a target of its own; an S3/S7 idea without a target needs `PNL_UP_1SD` (BULL) or `PNL_DOWN_1SD` (BEAR) above zero, because that is its profit level (see **Exits**).
 
-A rejected idea is posted to its thread with Python's reason and numbers. The author can revise it once, using the same bounce the validator already does.
+The first build decides PROPOSED → TRACKED or REJECTED. A rejection is posted on the idea's thread with Python's reason and numbers, the thread is settled, and the strategist is woken (IDEA_REJECTED) with the rejected idea and its numbers in its IDEAS section, so it can revise with `revises` set. A revision that is rejected again does not wake it. Later re-prices that fail keep the idea TRACKED with an `issue` and no candidate; it cannot arm or be entered until it builds again.
+
+The regime's selection matrix is not a filter for ideas, which are conditional on a market that has not happened yet; each row shows `matrix` IN or OUT so the head trader sees it. The playbook's hard rule stays hard: with EVENT_RISK, S1/S2/S4 ideas cannot be entered (they still arm, and the shadow book still trades them).
 
 ## Lifecycle
 
 ```
-PROPOSED ──built ok──▶ TRACKED ──trigger holds 2 min──▶ ARMED ──head trader ENTER──▶ ENTERED ──exit──▶ CLOSED
+PROPOSED ──built ok──▶ TRACKED ──trigger holds 2 min──▶ ARMED ──head trader ENTER──▶ ENTERED ──position closed──▶ CLOSED
     │                     │  ▲                             │
-    │ rejected            │  └── trigger lapses (no ENTER) ─┘
+    │ rejected            │  └── trigger fails 2 min ──────┘ (an `arm` by the head trader lasts until its decision)
     ▼                     │
- REJECTED          invalidation holds / 14:30 / killed ──▶ DEAD
+ REJECTED          invalidation holds 2 min / entry cutoff / killed / replaced ──▶ DEAD   (from TRACKED or ARMED)
 ```
 
-- **TRACKED**: Python re-prices it every minute, so its `today` block is always current. The trigger and invalidation are evaluated by the watch engine (`desk/watches.py`) as a new priority, IDEA.
-- **ARMED**: the trigger has held for 2 minutes, which reuses the confirmation idea from the scenario fix. The conductor opens a head-trader request with the reason `IDEA i3 ARMED: <thesis>`. The 5-minute gap applies, but an armed idea moves to the front of the pending reasons.
-- **ENTERED**: the head trader answers `ENTER i3 FULL|HALF`. Execution is unchanged: re-price tolerance, coverage, risk gate. The idea's invalidation and target become the position's watches (today's POSITION priority), so the trader no longer re-types `--inval`.
-- **DEAD**: the invalidation held, 14:30 passed (`no_entry_after`), the head trader or strategist killed it, or it was replaced. A dead idea keeps its record and its shadow result.
-- **Caps**: at most 3 ideas TRACKED or ARMED at once, and at most 8 proposed per day. A new idea over the cap must name the one it replaces.
+- **TRACKED**: Python re-prices it every minute, so its `today` block is always current. Its trigger and invalidation are checked in `desk/ideas.py` on the per-minute snapshot. An idea is an AND of up to three conditions with one hold counter, which is why it is not three independent watches; once entered, its invalidation becomes POSITION watches in `desk/watches.py` like `--inval`. A condition whose feature is missing this minute leaves the counters as they are.
+- **ARMED**: the trigger has held for 2 snapshots and the idea has a built candidate. The conductor puts `IDEA i3 ARMED: BREAKOUT_UP` at the front of the pending head-trader reasons. The 5-minute gap applies. Passing on an armed idea (NO_TRADE) leaves it armed and enterable in later requests without asking again; it goes back to TRACKED when its trigger has failed for 2 snapshots.
+- **ENTERED**: the head trader answers ENTER with the idea's id, FULL or HALF. Execution is unchanged: re-price tolerance, coverage, risk gate. The idea's invalidation becomes the position's POSITION watches (with any `--inval` the trader adds), and its target becomes an exit.
+- **DEAD**: the invalidation held for 2 snapshots, the entry cutoff passed (`no_entry_after`, 13:30 on expiry day), the head trader or strategist killed it, or it was replaced. A dead idea keeps its record and its shadow result, and its thread is settled so it leaves the inboxes.
+- **Caps**: at most 3 ideas PROPOSED, TRACKED or ARMED at once (`ideas.max_live`), and at most 8 proposed per day (`ideas.max_per_day`), rejected ones included. A new idea over the live cap must name the one it replaces.
 
 ## Who does what
 
-**Strategist (new seat, DeepSeek).** Part of the Head Trader's Office and a direct report to Opus. It was in the original mesh design and never built. It reads the tape (every specialist's stance and view), DESK_SO_FAR, the active DAY_PLAN scenario, the live ideas with their `today` blocks, and the head trader's latest `--view`/`--watch`. It writes at most one new idea per wake, plus kills or revisions. It wakes:
-- after each round of specialist reads that changed a stance,
-- when a scenario changes (after the 3-minute confirmation),
-- when an idea it owns is rejected or dies,
-- on a head-trader order.
+**Strategist (new seat, DeepSeek).** Part of the Head Trader's Office and a direct report to Opus. Its packet holds PX, OC, VOL, BR_SUMMARY, EV, REGIME, PLAN_LEVELS and DATA; DAY_PLAN with each scenario's live status; the head trader's latest view and watch; IDEAS (its live ideas with their candidates and condition states, today's rejected and dead ones with their reasons, free slots and proposals left today); and its DESK lens (wake reason, notebook, the specialists' tape, DESK_SO_FAR, inbox). It writes at most one new idea per wake, plus kills, a revision or a replacement, and up to 2 posts (to answer a challenge on its idea, or Opus). It wakes, after the specialists of the same minute and before the lead:
+- at 09:20 with the specialists' opening reads (OPENING),
+- after specialist reads that changed a stance,
+- when a plan scenario changes (after the 3-minute confirmation),
+- when an idea of its own is rejected or dies (once each),
+- when Opus orders it (`order strategist --idea "…"` or `--task`), or a question or challenge is addressed to it.
 
-It is the only seat that proposes ideas. Specialists react to them; they do not propose. This keeps one owner per idea and bounds the token cost.
+It does not wake when the desk is quiet or after the entry cutoff.
 
-**Specialists.** Each live idea's thread appears in their inbox. They SUPPORT or CHALLENGE it, with refs to their own features: chain on the anchor walls, price on the trigger, vol on whether a debit or a credit is right, breadth on participation. Board kinds and validation are unchanged. Each idea row shows a running count of support and challenge.
+**Specialists.** Each live idea's thread (its IDEA message and Python's build note, both desk-wide) reaches their inbox. They SUPPORT or CHALLENGE it by message id, with refs to their own features: chain on the anchor walls, price on the trigger, vol on whether a debit or a credit is right, breadth on participation. Board kinds and validation are unchanged. Each idea row shows who supports and who challenges it (each agent's latest on the thread).
 
-**Devil.** It attacks the idea that is ARMED, or the TRACKED idea closest to arming, instead of the grid's top row. The idea's thread is its context.
+**Devil.** It attacks, in order: an idea the head trader challenged (`order devil --challenge i3`), else the most recently ARMED idea, else the TRACKED idea closest to arming (most trigger conditions holding, then the longest hold). Its attack is posted on the idea's thread and kept on the idea. With no live idea there is no attack.
 
-**Chief of staff (existing desk lead).** A direct report to Opus, it coordinates specialist work and follows up on Opus's priorities and unanswered questions. Its brief gains an IDEAS line: each live idea, its status, who backs and who challenges it, and any unanswered challenge. It escalates when an armed idea has an unanswered challenge from the specialist who owns the trigger's domain. The strategist can communicate directly with Opus; the chief of staff does not approve or filter its ideas.
+**Chief of staff (existing desk lead).** A direct report to Opus, it coordinates specialist work and follows up on Opus's priorities and unanswered questions. Its packet gains IDEAS (each live idea, its status, who backs and who challenges it, unanswered challenges, shadow results), and its brief an IDEAS line. When an idea arms with an unanswered CHALLENGE from the specialist who owns its trigger's domain, Python adds it to the arming reason ("unanswered CHALLENGE m52 from price"), so the escalation never depends on a model noticing. The strategist communicates directly with Opus; the chief of staff does not approve or filter its ideas.
 
-**Head trader (Opus).** It can direct and question the chief of staff and strategist independently, and retains the final entry decision. The request's CANDIDATES table becomes **IDEAS**. Each row holds the id, thesis, status, trigger state, support/challenge counts, the devil's verdict and the built candidate with its `today` block. New orders:
-- `order strategist --idea "<plain words>"`: ask for an idea, which the strategist must express in the schema;
-- `kill i3`;
-- `arm i3`: ask now even though the trigger hasn't fired; the trader takes responsibility.
+**Head trader (Opus).** It can direct and question the chief of staff and strategist independently, and retains the final entry decision. The request's CANDIDATES table becomes **IDEAS** (shown only while ENTRIES is OPEN). Each row holds the id, thesis, family, status, `enterable` (true, or why not), the trigger, invalidation and target with values now, who supports and challenges, the devil's verdict, `fits` and `matrix`, the built candidate with its `today` block, and its shadow trade. New orders:
+- `scripts.trader order strategist --idea "<plain words>"`: ask for an idea, which the strategist must express in the schema;
+- `scripts.trader kill i3`;
+- `scripts.trader arm i3`: ask now even though the trigger hasn't fired; the trader takes responsibility. The idea must have a built candidate.
 
-ENTER takes an idea id. When no idea is armed, a NO_TRADE is expected, and HEARTBEAT requests can be shorter.
+ENTER takes an idea id (`decide --action ENTER --idea i3 --size FULL`); EXIT_REQUEST still takes the open position's candidate id. When no idea is armed, NO_TRADE is the expected answer.
 
 **Python.** Python builds, prices, watches, enforces the caps and runs the shadow book. It also keeps the mechanical grid running **in the shadow book only**, as the baseline the mesh has to beat.
 
-## Shadow book
-
-Every idea that reaches ARMED gets a virtual entry at the prices it would have filled at (asks for buys, bids for sells, as the paper broker does). Python then follows its own exits:
-- the idea's target or invalidation;
-- the S-family stop from `EXIT_RULES`;
-- the time stop;
-- the flat at 15:15.
-
-The result is the P&L net of round-trip costs. The grid's top candidate gets the same treatment at every head-trader request.
-
-At the end of the day `data/desk/ideas/<date>.json` holds every idea with its history and shadow result. A short IDEAS section goes into the lead's day story and tomorrow's morning brief, for example: "BREAKOUT_UP i2 armed 13:52, shadow +₹1,410; grid S3 shadow −₹380". Over a few weeks this answers whether the mesh's ideas beat the grid, which nothing can answer today.
-
 ## Exits
 
-The idea's target replaces the S3/S7 rule "65% of the at-expiry max profit", which cannot be reached intraday (open item 1 in PR #11). Exits are checked in this order:
-1. the idea's invalidation;
-2. the idea's target;
-3. the family stop from `EXIT_RULES`, kept as a hard backstop;
-4. the 60-minute no-progress time stop;
-5. the flat at 15:15.
+Who closes what, for a real position entered from an idea:
 
-An idea without a target falls back to `today.PNL_UP_1SD` (or `PNL_DOWN_1SD` for bears) as the profit level, which the head trader can see before entering.
+| Rule | Who | Notes |
+|---|---|---|
+| Kill switch, daily stop, flat at 15:15 | Python, automatic | unchanged |
+| Family stop (`EXIT_RULES`), S1 short-delta and short-strike stops, S3/S7 trend exit, 60-minute time stop | Python, automatic | unchanged, the hard backstop |
+| Family profit target (S1/S2/S4/S5) | Python, automatic | unchanged |
+| S3/S7 profit target | Python, automatic | The rule "65% of the at-expiry max profit" cannot be reached intraday (open item 1 in PR #11). An idea with a target uses its target instead; an idea without one uses `today.PNL_UP_1SD` (BULL) or `PNL_DOWN_1SD` (BEAR), frozen at entry and scaled to the lots held, which the head trader sees before entering. |
+| The idea's target conditions | Python, automatic | held 2 snapshots; a profit-taking rule like the family targets |
+| The idea's invalidation | **Opus** | POSITION watches: an exit review is put to the head trader at once (not held by the gap), as `--inval` does now. Whether the thesis is broken is a judgment, so the head trader makes it. |
+| Any other early exit | **Opus** | EXIT_REQUEST |
+
+The playbook's rule holds: Claude may request an early exit, never delay one. The shadow book has no Opus, so it exits on the invalidation automatically; that is the only place its rules differ from a real position's.
+
+## Shadow book
+
+Every idea that reaches ARMED gets a virtual entry at the prices it would have filled at (asks for buys, bids for sells, plus slippage, as the paper broker does), at its full lots. The grid's top tradeable candidate gets the same at every head-trader request while entries are open, unless the same structure is already open in the shadow book. Python follows each one every minute until:
+- the idea's invalidation or target holds for 2 snapshots;
+- an exit rule of the table above fires (S3/S7 use the same one-SD profit level, for the grid too, so both are judged alike);
+- the flat at 15:15.
+
+The result is the P&L net of round-trip costs. `scripts.trader show ideas` lists it during the day. At the close `data/desk/ideas/<date>.json` holds every idea with its history, the shadow book and a short summary, for example "BREAKOUT_UP i2 armed 13:52, shadow +1410; grid S3 13:30 shadow -380; ideas net +1410, grid net -380". The summary goes into the day's end-of-session record, which tomorrow's morning brief reads (DESK_YESTERDAY), and the lead sees the shadow results in its IDEAS during the day. Over a few weeks this answers whether the mesh's ideas beat the grid, which nothing can answer today.
 
 ## Tokens and time
 
 - The strategist adds one call per wake. With the triggers above, that is about 8–12 calls a day at about 5k prompt tokens each, in line with the specialists measured on 29 Oct (3.7–5.1k).
 - An idea's thread adds at most 6 messages to an inbox, the existing cap. Rejected and dead ideas leave the inboxes.
-- Re-pricing the live ideas every minute is Python-only (the 3 ideas cost about as much as the current grid), with no model calls.
+- Re-pricing the live ideas every minute is Python-only (at most 3 ideas, about the cost of the current grid), with no model calls. Proposals are built at the next minute, so no model ever waits on pricing.
 - An ARMED request replaces most HEARTBEAT requests. Those currently arrive every 30 minutes with nothing new.
 
 ## What does not change
 
 - No agent types a strike, price or size. Anchors are feature ids, and steps are small integers. The validator still rejects any foreign number.
 - The risk gate, the paper broker, the daily stop, `max_loss_per_trade`, `max_lots`, `no_entry_after`, the 3-of-4 coverage rule and live-trading approval are untouched.
-- The head trader still makes every entry and every early exit.
-
-The last point needs a precise implementation decision: which watched conditions request an Opus exit decision, and which hard stops or force-flat rules execute automatically? The shadow book's hypothetical exits do not settle authority over real positions.
+- The head trader still makes every entry and every early exit; mechanical stops and targets stay mechanical.
 
 ## Build phases
 
-1. **Ideas and the strategist.** Covers the schema and validator, `desk/ideas.py` (build, store in `desk.db` table `idea`, lifecycle, re-price each minute), IDEA-priority watches, the strategist seat and prompt, the IDEAS section in the head-trader packet, `ENTER <idea id>`, and the `kill`/`arm`/`--idea` orders. The grid moves to the shadow book; until phase 3 it is still logged. This is the smallest version that connects the mesh to trades. Tests: build from anchors on a synthetic chain, each rejection reason, each lifecycle transition, the cap, and the arming trigger through the conductor.
-2. **Debate on ideas.** Idea threads in inboxes, SUPPORT/CHALLENGE counts, the devil on the arming idea, the IDEAS line in the lead's brief, the escalation rule.
-3. **Shadow book and idea exits.** Virtual fills and exits, the grid baseline, the end-of-day file, the brief and day story sections, and idea-driven exits for entered positions.
+1. **Ideas and the strategist.** The schema and validator, `desk/ideas.py` (build, store in `desk.db` table `idea`, lifecycle, re-price each minute), the strategist seat and prompt, the IDEAS section in the head-trader packet, `ENTER --idea`, and the `kill`/`arm`/`--idea` orders. The grid leaves the trader's table.
+2. **Debate on ideas.** Idea threads in inboxes, support/challenge per idea, the devil on the arming idea, IDEAS in the lead's packet and brief, the unanswered-challenge escalation.
+3. **Shadow book and idea exits.** Virtual fills and exits (`desk/shadow.py`, table `shadow`), the grid baseline, the end-of-day file and summary, and idea-driven exits for entered positions.
 
-Each phase is replayed against the 29 Oct board and snapshots (`data/desk/snapshots/2026-10-29.jsonl`) before a live paper session. On that day, phase 1 should have produced a BREAKOUT_UP idea anchored at CALL_WALL_1 with an OI trigger, and Python should have rejected a PIN credit structure with its intraday numbers.
+Tests cover building from anchors on a synthetic chain, each rejection reason, each lifecycle transition, the caps, arming through the conductor to an ENTER, the strategist's wakes, the shadow book's fills and exits, and the idea exits of a real position.
 
-## Decisions needed
+Before a live paper session, check it against the 29 Oct board and snapshots (`data/desk/snapshots/2026-10-29.jsonl`): the snapshots hold every feature, so the conditions, anchors and arming times of the ideas the desk argued for (a BREAKOUT_UP idea anchored at CALL_WALL_1 with an OI trigger) can be replayed; pricing needs the chain, which the snapshots do not keep, so the PIN credit rejection is checked in the first paper session instead.
 
-1. **Who proposes ideas.** Proposed: the strategist only, with specialists supporting or challenging. The alternative is any specialist, which costs more tokens and spreads ownership of each idea.
-2. **Structures.** Proposed: the S1–S5/S7 families only in phase 1. The alternative is allowing single long options or ratio spreads, which needs new pricing and exit rules.
-3. **The grid.** Proposed: shadow-only from phase 1, so the trader's table holds only what the desk argued for. The alternative is offering both until the shadow book shows ideas winning.
-4. **Arming confirmation.** Proposed: 2 minutes, and `arm` lets the trader override.
-5. **Intraday floor for a built idea.** A `today.POP_PCT` floor and/or `PNL_SPOT_UNCHANGED` limit, set in `config/settings.yaml`. The value is yours to choose; 29 Oct candidates ran from 36.8 to 46.5.
-6. **Morning brief.** Should the 08:45 brief propose the day's first one or two ideas (as DAY_PLAN scenarios with legs), so the strategist starts from them at 09:20?
-7. **Exit authority.** Which idea conditions and existing stops require Opus to decide, and which execute automatically? Define this before implementing idea-driven exits for entered positions.
+## Left for Sidhant
+
+- The POP floor (`ideas.min_pop_pct`, 30 to start): raise it once the shadow book shows where losing ideas sat.
+- Whether the strategist should also wake on a slow heartbeat on days when nothing changes its inputs.

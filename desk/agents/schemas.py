@@ -31,6 +31,7 @@ class Kind(str, Enum):
     ASK = "ASK"                # a question to one agent
     ANSWER = "ANSWER"          # the reply to an ASK
     WATCH = "WATCH"            # propose a watch
+    IDEA = "IDEA"              # strategist: a conditional trade idea (posted by Python from its reply)
     BRIEF = "BRIEF"            # desk lead: the briefing for the head trader
     ESCALATE = "ESCALATE"      # desk lead: this needs the head trader now
     ORDER = "ORDER"            # head trader only
@@ -136,8 +137,8 @@ class VolEventView(AnalystBase):
 
 
 class DevilsAdvocate(AnalystBase):
-    target_candidate_id: str = Field(description="the candidate being argued against")
-    strongest_objection_ref: str = Field(description="feature id or candidate field that most undermines it")
+    target_candidate_id: str = Field(description="the id of the idea being argued against (TOP_CANDIDATE.id)")
+    strongest_objection_ref: str = Field(description="feature id or TOP_CANDIDATE field that most undermines it")
 
 
 class ThreadStatus(str, Enum):
@@ -164,21 +165,98 @@ class LeadReport(Strict):
     chase: list[Note] = Field(default_factory=list, max_length=2, description="ASKs chasing unanswered questions")
 
 
-class Action(str, Enum):
-    ENTER = "ENTER"
-    NO_TRADE = "NO_TRADE"
-    EXIT_REQUEST = "EXIT_REQUEST"
-
-
 class InvalCondition(Strict):
     feature: str = Field(description="numeric feature id")
     op: str = Field(pattern="^[<>]$")
     threshold: str = Field(description="a numeric feature id, or a number copied from the packet")
 
 
+class Thesis(str, Enum):
+    """The market view a trade idea expresses (desk.ideas)."""
+    BREAKOUT_UP = "BREAKOUT_UP"
+    BREAKOUT_DOWN = "BREAKOUT_DOWN"
+    FADE_UP = "FADE_UP"
+    FADE_DOWN = "FADE_DOWN"
+    PIN = "PIN"
+    VOL_UP = "VOL_UP"
+    VOL_DOWN = "VOL_DOWN"
+
+
+class Family(str, Enum):
+    """The structures desk.strategies prices (STRATEGY_NAMES)."""
+    S1 = "S1"
+    S2 = "S2"
+    S3 = "S3"
+    S4 = "S4"
+    S5 = "S5"
+    S7 = "S7"
+
+
+class Direction(str, Enum):
+    BULL = "BULL"
+    BEAR = "BEAR"
+    NEUTRAL = "NEUTRAL"
+    LONG_VOL = "LONG_VOL"
+
+
+class LegAction(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class OptionSide(str, Enum):
+    CE = "CE"
+    PE = "PE"
+
+
+class LegSpec(Strict):
+    """One leg of an idea: Python snaps `at` to the nearest listed strike, then moves `steps` strikes."""
+    action: LegAction
+    side: OptionSide
+    at: str = Field(description="price-level feature id the strike is anchored to, e.g. OC.CALL_WALLS.CALL_WALL_1, "
+                                "OC.ATM_STRIKE, PX.OR_HIGH, PLAN_LEVELS.LEVELS[0]")
+    steps: int = Field(default=0, ge=-5, le=5, description="listed strikes to move from the anchor: + up, - down")
+
+
+class IdeaSpec(Strict):
+    """A conditional trade idea (docs/TRADE_IDEAS_DESIGN.md). Feature ids and copied numbers only."""
+    thesis: Thesis
+    family: Family
+    direction: Direction = Field(description="S3/S4/S7: BULL or BEAR; S1/S2: NEUTRAL; S5: LONG_VOL")
+    legs: list[LegSpec] = Field(min_length=2, max_length=4)
+    trigger: list[InvalCondition] = Field(default_factory=list, max_length=3,
+                                          description="all must hold for 2 minutes to arm it; empty arms it at once")
+    invalidation: list[InvalCondition] = Field(min_length=1, max_length=3,
+                                               description="all holding for 2 minutes proves it wrong")
+    target: list[InvalCondition] = Field(default_factory=list, max_length=3,
+                                         description="all holding takes the profit; empty uses the family's rule")
+    why: str = Field(max_length=300, description="the case in plain words; numbers only if copied")
+    refs: list[str] = Field(default_factory=list, max_length=6, description="feature ids the case rests on")
+    revises: str | None = Field(default=None, description="id of your rejected idea this one revises")
+    replaces: str | None = Field(default=None, description="id of your live idea this one replaces")
+
+
+class StrategistReply(Strict):
+    """The strategist: its read, at most one new idea, ideas it kills, and up to 2 posts."""
+    conviction: Conviction
+    evidence: list[str] = Field(description="feature ids from the packet that support the read", min_length=1)
+    rationale: str = Field(max_length=400, description="Plain words. Any number must be copied from the packet.")
+    idea: IdeaSpec | None = Field(default=None, description="a new idea, or null")
+    kill: list[str] = Field(default_factory=list, max_length=3, description="ids of your live ideas to drop")
+    post: list[Note] = Field(default_factory=list, max_length=2,
+                             description="messages: ANSWER a challenge on your idea, ASK an agent, OBS")
+
+
+class Action(str, Enum):
+    ENTER = "ENTER"
+    NO_TRADE = "NO_TRADE"
+    EXIT_REQUEST = "EXIT_REQUEST"
+
+
 class TraderDecision(Strict):
     action: Action
-    candidate_id: str | None = Field(description="exact id from the candidate table (ENTER) or open position (EXIT_REQUEST)")
+    candidate_id: str | None = Field(default=None, description="EXIT_REQUEST: the open position's candidate id")
+    idea_id: str | None = Field(default=None, description="ENTER: the id of an enterable idea in IDEAS, e.g. 'i3'")
     size_choice: Size
     thesis: str = Field(max_length=800, description="why, citing analyst views and feature ids; numbers only if copied")
     invalidation: str = Field(max_length=400, description="what observation would make this trade wrong")

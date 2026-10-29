@@ -1,8 +1,9 @@
 """Head-trader CLI for the interactive Claude Code session.
 
   python -m scripts.trader pending                 # show the open decision round
-  python -m scripts.trader decide <request_id> --action ENTER --candidate <id> --size FULL \
+  python -m scripts.trader decide <request_id> --action ENTER --idea i3 --size FULL \
          --thesis "..." --invalidation "..." [--inval "PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; ..."]
+  python -m scripts.trader decide <request_id> --action EXIT_REQUEST --candidate <open position id> ...
   python -m scripts.trader status                  # positions, P&L, kill-switch state
 
 Mesh desk (read-only drill-down, and orders to the desk):
@@ -11,11 +12,15 @@ Mesh desk (read-only drill-down, and orders to the desk):
   python -m scripts.trader show feature OC.PCR_OI  # the feature through the day
   python -m scripts.trader show board --since 10:30
   python -m scripts.trader show watches
+  python -m scripts.trader show ideas              # every idea today: status, candidate, shadow trade
   python -m scripts.trader order chain --task "Is PUT_WALL_1 still being added to?"
+  python -m scripts.trader order strategist --idea "An up-break only with fresh longs"
   python -m scripts.trader order vol --mandate "..." | --pause | --resume | --reset
-  python -m scripts.trader order devil --challenge <candidate_id>
+  python -m scripts.trader order devil --challenge <idea id>
   python -m scripts.trader approve w1 w3 | all     # watches proposed before the open
   python -m scripts.trader drop w2
+  python -m scripts.trader kill i3                 # drop an idea
+  python -m scripts.trader arm i3                  # be asked about an idea now, before its trigger
 
 `decide` and `order` validate exactly like the desk does (schema, ids, no invented
 numbers) and only write if they pass.
@@ -33,11 +38,10 @@ from desk.agents.schemas import TraderDecision
 from desk.agents.validator import AgentOutputError, foreign_numbers, packet_numbers, validate
 from desk.board import Board
 from desk.history import SnapshotLog
+from desk.ideas import IdeaBook
 from desk.watches import Watches
 
-CAND_COLS = ["candidate_id", "strategy", "direction", "legs", "lots", "max_loss", "expiry_max_profit",
-             "expiry_pop_pct", "reward_risk", "score", "fits", "today"]
-ORDERS = ("task", "mandate", "pause", "resume", "reset", "challenge")
+ORDERS = ("task", "mandate", "pause", "resume", "reset", "challenge", "idea")
 
 
 def _now() -> datetime:
@@ -83,6 +87,9 @@ def _mesh_view(r: dict, left: float) -> None:
         flag = "changed" if v.get("changed") else "same"
         extra = " PAUSED" if v.get("paused") else ""
         print(f"  {s:<8} {v.get('stance') or '-':<13} {v.get('c') or '-':<4} {v.get('t') or '--:--'} {flag:<7}{extra} | {v.get('view') or ''}")
+    st = d.get("strategist")
+    if st:
+        print(f"  strategist {st.get('c') or '-':<4} {st.get('t')} {'changed' if st.get('changed') else 'same':<7} | {st.get('view')}")
     b = p.get("BRIEF")
     print(f"BRIEF ({b['t']} {b['id']})  {b['text']}" if b else "BRIEF  none yet")
     print("DEVIL  " + (json.dumps(p["DEVIL"]) if p.get("DEVIL") else "none"))
@@ -104,18 +111,32 @@ def cmd_pending(_args) -> int:
     return 0
 
 
+def _compact(x) -> str:
+    return json.dumps(x, separators=(",", ":"))
+
+
 def _plan_and_candidates(r: dict) -> None:
     p = r["packet"]
     if p.get("DAY_PLAN"):
-        print(f"DAY_PLAN  {json.dumps(p['DAY_PLAN'], separators=(',', ':'))}")
+        print(f"DAY_PLAN  {_compact(p['DAY_PLAN'])}")
     else:
         print("DAY_PLAN  none (no morning brief today)")
-    print(f"TRADER_STATE  {json.dumps(p.get('TRADER_STATE'), separators=(',', ':'))}")
-    print("CANDIDATES (eligible; Python-computed)")
-    for c in p.get("CANDIDATES", []):
-        print("  " + "  ".join(f"{k}={c.get(k)}" for k in CAND_COLS))
-    if not p.get("CANDIDATES"):
-        print("  none -> NO_TRADE unless you request an exit")
+    print(f"TRADER_STATE  {_compact(p.get('TRADER_STATE'))}")
+    print("IDEAS (Python-built and priced; ENTER --idea takes an id whose enterable is true)")
+    for i in p.get("IDEAS", []):
+        print(f"  {i['id']} {i['thesis']} {i['family']} {i['direction']}  {i['status']} since {i.get('since')}  "
+              f"enterable={i.get('enterable')}  matrix={i.get('matrix')}  fits={i.get('fits')}  by {i.get('by')} "
+              f"thread {i.get('thread')}")
+        print(f"     legs {_compact(i['legs'])}  why: {i['why']}")
+        print(f"     trigger {_compact(i['trigger'])}  invalidation {_compact(i['invalidation'])}  "
+              f"target {_compact(i['target'])}")
+        print(f"     support {i.get('support', [])}  challenge {i.get('challenge', [])}  "
+              f"unanswered {i.get('unanswered', [])}  devil {_compact(i.get('devil'))}")
+        print(f"     cand {_compact(i['cand'])}" if i.get("cand") else f"     no candidate: {i.get('issue')}")
+        if i.get("shadow"):
+            print(f"     shadow {_compact(i['shadow'])}")
+    if not any(i.get("enterable") is True for i in p.get("IDEAS", [])):
+        print("  no idea can be entered -> NO_TRADE unless you request an exit")
     print(f"full packet: {DESK_DIR / 'requests' / (r['request_id'] + '.json')}")
 
 
@@ -146,13 +167,13 @@ def cmd_decide(args) -> int:
         print("deadline passed; the desk already treated this round as NO_TRADE")
         return 1
     packet = req["packet"]
-    ids = {c["candidate_id"] for c in packet.get("CANDIDATES", [])} | set(packet.get("OPEN_POSITIONS", []))
+    ids = {i["id"] for i in packet.get("IDEAS", []) if i.get("enterable") is True} | set(packet.get("OPEN_POSITIONS", []))
     try:
         inval = parse_inval(args.inval)
     except ValueError as exc:
         print(f"REJECTED: {exc}")
         return 1
-    decision = {"action": args.action, "candidate_id": args.candidate, "size_choice": args.size,
+    decision = {"action": args.action, "candidate_id": args.candidate, "idea_id": args.idea, "size_choice": args.size,
                 "thesis": args.thesis, "invalidation": args.invalidation,
                 "working_view": args.view, "watch": args.watch, "scenario_id": args.scenario,
                 "inval": inval or None}
@@ -163,7 +184,7 @@ def cmd_decide(args) -> int:
         print(f"REJECTED: {exc}")
         return 1
     write_decision(args.request_id, decision, DESK_DIR)
-    print(f"decision written for {args.request_id}: {args.action} {args.candidate or ''}")
+    print(f"decision written for {args.request_id}: {args.action} {args.idea or args.candidate or ''}")
     return 0
 
 
@@ -221,6 +242,20 @@ def cmd_show(args) -> int:
     elif args.what == "watches":
         for w in Watches(DESK_DIR / "desk.db", _now().date()).all():
             print(f"{w.describe():<50} {w.owner:<8} {w.status:<8} {w.priority:<8} fired {w.fired or '-'}  {w.note}")
+    elif args.what == "ideas":
+        for i in IdeaBook(DESK_DIR / "desk.db", _now().date()).all():
+            s = i.spec
+            print(f"{i.id} {s['thesis']} {s['family']} {i.status} since {i.since} (born {i.born[11:16]}, thread {i.thread})"
+                  f"  {s['why']}")
+            c = i.cand
+            if c:
+                print(f"   cand {c['candidate_id']} x{c['lots']} max loss {c['max_loss']} today {_compact(c['today'])}")
+            for t, st, note in i.history:
+                print(f"   {t} {st}: {note}")
+            if i.shadow:
+                print(f"   shadow {_compact(i.shadow)}")
+            if i.pnl is not None:
+                print(f"   entered as {i.position}: net {i.pnl}")
     return 0
 
 
@@ -248,11 +283,15 @@ def cmd_order(args) -> int:
     if o == "challenge" and args.agent != "devil":
         print("--challenge goes to the devil")
         return 1
+    if o == "idea" and args.agent != "strategist":
+        print("--idea goes to the strategist")
+        return 1
     value = getattr(args, o)
     return _post_order(args.agent, o.upper() + (f": {value}" if isinstance(value, str) else ""))
 
 
 def cmd_watch(args) -> int:
+    """approve / drop (watches), kill / arm (ideas): applied by the desk at its next minute."""
     return _post_order(None, f"{args.cmd.upper()}: {' '.join(args.ids)}")
 
 
@@ -270,7 +309,8 @@ def main(argv=None) -> int:
     d = sub.add_parser("decide")
     d.add_argument("request_id")
     d.add_argument("--action", required=True, choices=["ENTER", "NO_TRADE", "EXIT_REQUEST"])
-    d.add_argument("--candidate", default=None)
+    d.add_argument("--candidate", default=None, help="EXIT_REQUEST: the open position's candidate id")
+    d.add_argument("--idea", default=None, help="ENTER: the id of an enterable idea, e.g. i3")
     d.add_argument("--size", default="NONE", choices=["FULL", "HALF", "NONE"])
     d.add_argument("--thesis", required=True)
     d.add_argument("--invalidation", required=True)
@@ -281,14 +321,14 @@ def main(argv=None) -> int:
                    help="mesh desk: up to 3 conditions Python watches, e.g. 'PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; VOL.VIX > 14.2'")
     d.set_defaults(fn=cmd_decide)
     sh = sub.add_parser("show")
-    sh.add_argument("what", choices=["agent", "thread", "feature", "board", "watches"])
+    sh.add_argument("what", choices=["agent", "thread", "feature", "board", "watches", "ideas"])
     sh.add_argument("name", nargs="?", default=None)
     sh.add_argument("--since", default=None, help="HH:MM, for show board")
     sh.add_argument("--history", action="store_true", help="accepted for show feature (always the day's series)")
     sh.set_defaults(fn=cmd_show)
     o = sub.add_parser("order")
     o.add_argument("agent")
-    for name in ("task", "mandate", "challenge"):
+    for name in ("task", "mandate", "challenge", "idea"):
         o.add_argument(f"--{name}", default=None)
     for name in ("pause", "resume", "reset"):
         o.add_argument(f"--{name}", action="store_true")
@@ -296,6 +336,10 @@ def main(argv=None) -> int:
     for name in ("approve", "drop"):
         w = sub.add_parser(name)
         w.add_argument("ids", nargs="+", help="watch ids, or 'all' (approve)")
+        w.set_defaults(fn=cmd_watch)
+    for name in ("kill", "arm"):
+        w = sub.add_parser(name)
+        w.add_argument("ids", nargs="+", help="idea ids, e.g. i3")
         w.set_defaults(fn=cmd_watch)
     args = ap.parse_args(argv)
     return args.fn(args)

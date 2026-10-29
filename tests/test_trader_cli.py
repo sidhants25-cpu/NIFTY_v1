@@ -5,7 +5,7 @@ import pytest
 
 import scripts.trader as tr
 from desk.board import Board
-from tests.test_agents import CANDS, CID, MARKET
+from tests.test_agents import CAND, CID, IID, MARKET
 
 NOW = datetime(2026, 10, 28, 10, 0)
 
@@ -24,7 +24,18 @@ def mesh_request(desk_dir, rid="r1"):
               "DESK": {"price": {"stance": "BULL", "c": "MED", "t": "09:55", "changed": True, "view": "Above VWAP"},
                        "COVERAGE": 3},
               "BRIEF": {"t": "09:56", "id": "m12", "text": "Desk leans up."}, "DEVIL": None, "WATCHES": [],
-              "REGIME": MARKET["REGIME"], "CANDIDATES": [{**CANDS[0], "fits": "FITS UP"}], "OPEN_POSITIONS": [],
+              "REGIME": MARKET["REGIME"], "OPEN_POSITIONS": [],
+              "IDEAS": [{"id": IID, "thesis": "FADE_DOWN", "family": "S4", "direction": "BULL", "status": "ARMED",
+                         "since": "09:58", "enterable": True, "matrix": "IN", "fits": "FITS UP", "by": "strategist",
+                         "thread": "m9", "legs": ["SELL PE @OC.PUT_WALLS.PUT_WALL_1 -1"],
+                         "trigger": [["PX.SPOT", ">", "PX.VWAP", 25512.35, True]],
+                         "invalidation": [["PX.SPOT", "<", "OC.PUT_WALLS.PUT_WALL_1", 25512.35, False]],
+                         "target": "none: the family's rule", "why": "Writers defend the wall.",
+                         "support": ["chain"], "challenge": ["breadth"], "unanswered": ["m11 breadth"],
+                         "cand": {"candidate_id": CID, "lots": 1, "max_loss": CAND["max_loss"], "today": CAND["today"]}},
+                        {"id": "i2", "thesis": "PIN", "family": "S2", "direction": "NEUTRAL", "status": "TRACKED",
+                         "enterable": "tracked: its trigger has not held", "legs": [], "trigger": [],
+                         "invalidation": [], "target": [], "why": "Pin at max pain.", "issue": "not built yet"}],
               "TIME": "10:00", "MARKET": {k: v for k, v in MARKET.items() if k != "REGIME"}}
     req = {"request_id": rid, "created": datetime.now().isoformat(),
            "deadline": (datetime.now() + timedelta(minutes=5)).isoformat(), "rejected_previous_reply": None,
@@ -47,15 +58,18 @@ def test_pending_shows_the_desk_view(desk_dir, capsys):
     assert tr.main(["pending"]) == 0
     out = capsys.readouterr().out
     assert "TRIGGER  HEARTBEAT" in out and "coverage 3 of 4" in out and "Desk leans up." in out
-    assert "fits=FITS UP" in out
+    assert "fits=FITS UP" in out and "i1 FADE_DOWN S4 BULL  ARMED" in out and "enterable=True" in out
+    assert "unanswered ['m11 breadth']" in out and "no candidate: not built yet" in out
 
 
 def test_decide_with_invalidation_conditions(desk_dir, capsys):
     mesh_request(desk_dir)
-    args = ["decide", "r1", "--action", "ENTER", "--candidate", CID, "--size", "FULL", "--thesis", "Puts hold.",
+    args = ["decide", "r1", "--action", "ENTER", "--idea", IID, "--size", "FULL", "--thesis", "Puts hold.",
             "--invalidation", "Spot under the put wall."]
     assert tr.main(args + ["--inval", "PX.SPOT < 25300"]) == 1                 # not a number in the packet
     assert "REJECTED" in capsys.readouterr().out
+    assert tr.main([*args[:5], "i2", *args[6:]]) == 1                            # i2 is not enterable
+    assert "unknown candidate id 'i2'" in capsys.readouterr().out
     assert tr.main(args + ["--inval", "PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; VOL.VIX > 13.2"]) == 0
     d = json.loads((desk_dir / "decisions" / "r1.json").read_text())
     assert d["inval"][0] == {"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}
@@ -66,13 +80,17 @@ def test_orders_are_checked_and_posted(desk_dir, capsys):
     assert tr.main(["order", "chain", "--task", "Is the wall at 25350 holding?"]) == 1
     assert tr.main(["order", "chain", "--task", "Is PUT_WALL_1 at 25400.0 still being added to?"]) == 0
     assert tr.main(["order", "vol", "--pause"]) == 0
-    assert tr.main(["order", "price", "--challenge", CID]) == 1                 # challenges go to the devil
-    assert tr.main(["order", "devil", "--challenge", CID]) == 0
+    assert tr.main(["order", "price", "--challenge", IID]) == 1                 # challenges go to the devil
+    assert tr.main(["order", "devil", "--challenge", IID]) == 0
     assert tr.main(["approve", "w1", "w2"]) == 0
+    assert tr.main(["order", "chain", "--idea", "Fade the rally"]) == 1        # ideas come from the strategist
+    assert tr.main(["order", "strategist", "--idea", "An up-break only with fresh longs"]) == 0
+    assert tr.main(["kill", "i2"]) == 0 and tr.main(["arm", IID]) == 0
     msgs = Board(desk_dir / "desk.db", NOW.date()).messages()
     assert [(m["to"], m["say"]) for m in msgs] == [
         ("chain", "TASK: Is PUT_WALL_1 at 25400.0 still being added to?"), ("vol", "PAUSE"),
-        ("devil", f"CHALLENGE: {CID}"), (None, "APPROVE: w1 w2")]
+        ("devil", f"CHALLENGE: {IID}"), (None, "APPROVE: w1 w2"),
+        ("strategist", "IDEA: An up-break only with fresh longs"), (None, "KILL: i2"), (None, f"ARM: {IID}")]
     capsys.readouterr()
     assert tr.main(["show", "board", "--since", "09:00"]) == 0
     assert "m1 10:00 opus->chain ORDER: TASK" in capsys.readouterr().out

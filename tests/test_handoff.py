@@ -6,7 +6,7 @@ import pytest
 
 import scripts.trader as trader
 from desk.agents.handoff import InteractiveTraderTransport, pending_requests
-from tests.test_agents import CID, ask_desk, fake_analyst
+from tests.test_agents import CID, IID, ask_desk, fake_analyst
 
 
 def answer_when_posted(root, decide_args, timeout=5.0):
@@ -36,19 +36,19 @@ def root(tmp_path, monkeypatch):
 
 def test_round_trip_through_cli(root, capsys):
     transport = InteractiveTraderTransport(root, deadline_s=5, poll_s=0.02)
-    t, rc = answer_when_posted(root, ["--action", "ENTER", "--candidate", CID, "--size", "FULL",
+    t, rc = answer_when_posted(root, ["--action", "ENTER", "--idea", IID, "--size", "FULL",
                                       "--thesis", "Puts defended at PUT_WALL_1 and IV rich.",
                                       "--invalidation", "Spot breaks PUT_WALL_1."])
     r = ask_desk(root / "desk", fake_analyst(), transport)
     t.join()
-    assert rc[-1] == 0 and r.decision.action.value == "ENTER" and r.decision.candidate_id == CID
+    assert rc[-1] == 0 and r.decision.action.value == "ENTER" and r.decision.idea_id == IID
     req = json.loads(next((root / "requests").glob("*.json")).read_text())
-    assert req["packet"]["CANDIDATES"][0]["candidate_id"] == CID and "schema" in req
+    assert req["packet"]["IDEAS"][0]["cand"]["candidate_id"] == CID and "schema" in req
 
 
 def test_cli_rejects_invented_numbers_then_accepts(root, capsys):
     transport = InteractiveTraderTransport(root, deadline_s=5, poll_s=0.02)
-    bad = ["--action", "ENTER", "--candidate", CID, "--size", "FULL",
+    bad = ["--action", "ENTER", "--idea", IID, "--size", "FULL",
            "--thesis", "Nifty should rally 0.8% today.", "--invalidation", "n/a"]
     good = ["--action", "NO_TRADE", "--size", "NONE", "--thesis", "Views mixed.", "--invalidation", "n/a"]
     codes = []
