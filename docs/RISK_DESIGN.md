@@ -99,14 +99,20 @@ strategist. An idea is enterable only with its GO and a card that passes Python'
 specialists support or challenge it. With no sensible card, no trade, and the reason is one
 the desk can argue with.
 
-**Trade Manager** (while a trade is open). It wakes on the monitor's events and every 10-15
-minutes while a trade is open, reads the card and the desk, and asks whether the thesis is
-alive (it can ask the specialists on the trade's thread). It **recommends** to the head trader:
-hold, tighten the stop, book part, exit, or raise the target. It does not act on its own; the
-head trader approves or rejects. Python's automatic exits fire regardless.
+**Trade Manager** (while a trade is open, built). It wakes on Python's position events
+(POSITIONS: a new trade, T1 reached, half its peak profit given back, near its stop, its time
+limit running out without a profit, a trend label change, 30 minutes to the flat), every 15
+minutes while a trade is open, and on questions to it. It reads the card's live state and the
+desk, asks the specialists whether the thesis is alive, and **recommends** (at most 2 a call):
+TIGHTEN the stop to a level, BOOK some lots, EXIT, or RAISE_TARGET. Each recommendation goes to
+the head trader at once, as a position event. It does not act on its own; Python's automatic
+exits fire regardless.
 
-**Head trader.** Enters an idea at 1, 2 or 3 lots from its Trade Card, approves or rejects the
-Trade Manager's recommendations, and can always order an exit.
+**Head trader.** Enters an idea at 1, 2 or 3 lots from its Trade Card, approves the Trade
+Manager's recommendations it agrees with (`approve`; the rest shown are rejected, and one not
+decided within 15 minutes lapses), and can always order an exit. Python carries out an approved
+recommendation only if it reduces risk: a stop moves only toward spot and never past it, a
+target only further in the trade's favour, a booking is part of the lots.
 
 ## Build order
 

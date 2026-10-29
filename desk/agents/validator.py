@@ -33,7 +33,7 @@ CLOCK = re.compile(r"\b\d{1,2}:\d{2}\b")
 # Small integers are allowed as ordinary words ("two analysts", "top 3 walls").
 FREE_INTEGERS = set(range(0, 11))
 # Optional parts of a reply: a fault in one drops that item, not the reply (`dropped` mode).
-OPTIONAL_LISTS = ("post", "watches", "hypotheses", "chase", "threads", "kill", "cards")
+OPTIONAL_LISTS = ("post", "watches", "hypotheses", "chase", "threads", "kill", "cards", "recs")
 # Sections a watch cannot use: they are not in the per-minute snapshot Python checks.
 NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "IDEAS", "TRADER_STATE", "DAY_CONTEXT", "DESK_PLAN", "MOVE",
                  "VIEW", "HEAD_TRADER")
@@ -94,7 +94,7 @@ def _free_text_fields(obj: BaseModel) -> list[str]:
     texts += [t["state"] for t in d.get("threads") or []]
     if d.get("idea"):
         texts.append(d["idea"]["why"])
-    texts += [c["why"] for c in d.get("cards") or []]
+    texts += [c["why"] for c in (d.get("cards") or []) + (d.get("recs") or [])]
     return texts
 
 
@@ -330,6 +330,8 @@ def _redact(obj: BaseModel, allowed: set[float], dropped: list[str]) -> BaseMode
         update["idea"] = obj.idea.model_copy(update={"why": scrub(obj.idea.why, "idea why")})
     if getattr(obj, "cards", None):
         update["cards"] = [c.model_copy(update={"why": scrub(c.why, f"card {c.idea} why")}) for c in obj.cards]
+    if getattr(obj, "recs", None):
+        update["recs"] = [r.model_copy(update={"why": scrub(r.why, f"rec {r.position} why")}) for r in obj.recs]
     return obj.model_copy(update=update)
 
 

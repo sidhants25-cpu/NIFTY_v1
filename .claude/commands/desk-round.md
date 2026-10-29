@@ -24,13 +24,15 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
    - ENTER one idea whose `enterable` is true (an ARMED idea with the risk officer's GO card), size by
      your conviction: ONE lot (normal), TWO (decent) or THREE (very confident); its card is per lot;
    - EXIT_REQUEST an open position (e.g. its invalidation in TRADER_STATE has happened);
+   - with any action, approve the trade manager's RECS you agree with (`--approve r2`): they only
+     reduce risk (tighten a stop, book lots, exit, raise a target); the ones you leave out are rejected;
    - NO_TRADE (the default when no idea is armed, views conflict, conviction is low, the devil's
      advocate objection is not answered by the packet, or a specialist's challenge is unanswered).
      A pass needs a reason from today's data, not only a morning condition that has not been
      met; a missed confirmed move is a cost too (MOVE). On a MOVE or LEVEL trigger the devil
      argues FOR a trade (DEVIL case FOR): your thesis must answer it.
 4. Submit it:
-   `.venv/Scripts/python.exe -m scripts.trader decide <request_id> --action <ACTION> --idea <idea id for ENTER, or omit> --candidate "<open position id for EXIT_REQUEST, or omit>" --size <ONE|TWO|THREE|NONE> --thesis "<why>" --invalidation "<what would prove it wrong>" --view "<current read of the day, terse>" --watch "<what to check next round>" --plan-item <DESK_PLAN or DAY_CONTEXT watch id, or omit>`
+   `.venv/Scripts/python.exe -m scripts.trader decide <request_id> --action <ACTION> --idea <idea id for ENTER, or omit> --candidate "<open position id for EXIT_REQUEST, or omit>" --size <ONE|TWO|THREE|NONE> --thesis "<why>" --invalidation "<what would prove it wrong>" --view "<current read of the day, terse>" --watch "<what to check next round>" --plan-item <DESK_PLAN or DAY_CONTEXT watch id, or omit> --approve "<the RECS ids to carry out, e.g. r2,r3, or omit>"`
    --view/--watch/--plan-item are optional but carry your thinking to the next round; keep them terse.
    If it prints REJECTED, fix what it names and submit again before the deadline.
 5. Reply with a two-line summary: the decision, and the one-sentence thesis.

@@ -64,11 +64,11 @@ from desk.clock import hhmm as _hhmm
 from desk.agents.desk import CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
 from desk.agents.llm import Transport
 from desk.agents.mesh import Mesh
-from desk.agents.prompts import HEAD_TRADER, LEAD, LESSONS, RISK_OFFICER, ROLES, RULES
+from desk.agents.prompts import HEAD_TRADER, LEAD, LESSONS, RISK_OFFICER, ROLES, RULES, TRADE_MANAGER
 from desk.agents.prompts import STRATEGIST as STRATEGIST_ROLE
-from desk.agents.roles import DOMAIN, LABELS, RISK, SECTIONS, SPECIALISTS, STRATEGIST
-from desk.agents.schemas import (ANALYST_SCHEMAS, Action, LeadLessons, LeadReport, OnFire, RiskOfficerReply, Size,
-                                 StrategistReply, TraderDecision)
+from desk.agents.roles import DOMAIN, LABELS, MANAGER, RISK, SECTIONS, SPECIALISTS, STRATEGIST
+from desk.agents.schemas import (ANALYST_SCHEMAS, Action, LeadLessons, LeadReport, ManagerReply, OnFire,
+                                 RiskOfficerReply, Size, StrategistReply, TraderDecision)
 from desk.agents.validator import AgentOutputError, flatten, packet_numbers, resolve
 from desk.board import Board, ThreadLimit
 from desk.ideas import LIVE, Idea, IdeaBook, condition_features, describe, level_values
@@ -119,6 +119,8 @@ class MeshConfig:
     # / sqrt(252)) from the last request. run5 sat out +110 points in 30 minutes, 0.54 of an SD.
     move_sd: float = 0.5
     strategist_timeout_s: float = float(os.environ.get("DESK_STRATEGIST_TIMEOUT_S", "180"))
+    manager_every_min: int = 15     # the trade manager's heartbeat while a trade is open
+    rec_expiry_min: int = 15        # a recommendation not decided by then lapses
 
     @classmethod
     def from_cfg(cls, cfg: dict) -> "MeshConfig":
@@ -173,6 +175,10 @@ class Conductor:
         self._risk_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="risk")
         self._risk_job: Future | None = None
         self._risk_wake: list[str] = []
+        # The trade manager's lane: it watches open trades and recommends to the head trader.
+        self._mgr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="manager")
+        self._mgr_job: Future | None = None
+        self._mgr_wake: list[str] = []
         # Wakes queued by `observe` for the next `work`, with the label changes behind them.
         self._wakes: dict[str, list[str]] = {}
         self._strat_wake: list[str] = []
@@ -238,6 +244,7 @@ class Conductor:
         out = self.work(market, now)
         self.wait_strategist()
         self.wait_risk()
+        self.wait_manager()
         out.strategist = out.strategist if out.strategist is not None else self._take_strategist()
         out.fired = fired
         return out
@@ -297,6 +304,26 @@ class Conductor:
             self._risk_wake = [r for r in self._risk_wake if r not in reasons]
         return rep
 
+    @property
+    def manager_busy(self) -> bool:
+        job = self._mgr_job
+        return job is not None and not job.done()
+
+    def wait_manager(self, timeout: float | None = None) -> None:
+        job = self._mgr_job
+        if job is not None:
+            job.result(timeout)
+
+    def _manager_lane(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
+        try:
+            rep = self._run_manager(market, now, reasons)
+        except Exception as exc:              # never lose the lane to one bad call
+            log.exception("trade manager call failed")
+            rep = f"ABSTAIN: {exc}"
+        with self._lock:
+            self._mgr_wake = [r for r in self._mgr_wake if r not in reasons]
+        return rep
+
     def ensure_cards(self, market: dict, now: datetime, iids: list[str]) -> None:
         """Before a head-trader request: every armed idea has the risk officer's card (its call in
         the lane is waited for; if a card is still missing, it is asked now)."""
@@ -340,7 +367,9 @@ class Conductor:
             if quiet:
                 self._wakes, self._strat_wake, self._lead_wake, self._changes = {}, [], [], {}
                 self._risk_wake = []
-                return out
+                if not open_ids:
+                    self._mgr_wake = []
+                    return out
         if t < self.cfg.open_reads or t > self.cfg.stop:
             return out
 
@@ -388,9 +417,11 @@ class Conductor:
                                        notebooks.get(STRATEGIST, {}).get("paused"), out.fired)
 
         risk = self._risk_wakes(now, read_upto.get(RISK, 0))
+        mgr = self._manager_wakes(market, now, read_upto.get(MANAGER, 0), changes)
         with self._lock:
             self._strat_wake += [r for r in strat if r not in self._strat_wake]
             self._risk_wake += [r for r in risk if r not in self._risk_wake]
+            self._mgr_wake += [r for r in mgr if r not in self._mgr_wake]
             for s, reasons in wakes.items():
                 if not notebooks.get(s, {}).get("paused"):
                     queued = self._wakes.setdefault(s, [])
@@ -407,6 +438,54 @@ class Conductor:
                 out.woken[STRATEGIST] = list(self._strat_wake)
             if self._risk_wake:
                 out.woken[RISK] = list(self._risk_wake)
+            if self._mgr_wake:
+                out.woken[MANAGER] = list(self._mgr_wake)
+        return out
+
+    def _manager_wakes(self, market: dict, now: datetime, seen: int, changes: dict) -> list[str]:
+        """Why the trade manager should look this minute, from POSITIONS (Python's live state of
+        each open trade): a new trade, T1 reached, half its peak profit given back, near its stop,
+        little of its time limit left without a profit, a trend label change, 30 minutes to the
+        flat, its heartbeat while a trade is open, or a question to it. Each event once."""
+        positions = market.get("POSITIONS") or {}
+        flags = self.board.get("mgr_flags", {})
+        out, new_flags = [], {}
+        last = self.board.get("tried", {}).get(MANAGER)
+        noise = self._values(market).get("RISK.NOISE_15M")
+        for cid, p in positions.items():
+            f = dict(flags.get(cid, {}))
+
+            def once(key: str, reason: str) -> None:
+                if not f.get(key):
+                    f[key] = _hhmm(now)
+                    out.append(reason)
+            once("entered", f"ENTERED {cid}: a new trade; read its thesis and card")
+            if p.get("T1_DONE"):
+                once("t1", f"T1 {cid}: half booked or the stop at breakeven; manage the rest")
+            peak, mtm = p.get("PEAK"), p.get("NET_MTM")
+            if isinstance(peak, (int, float)) and peak > 0 and isinstance(mtm, (int, float)) and mtm <= peak / 2:
+                once(f"giveback{int(peak)}", f"GIVEBACK {cid}: P&L {mtm} from a peak of {peak}")
+            to_stop = p.get("TO_STOP_PTS")
+            if isinstance(to_stop, (int, float)) and isinstance(noise, (int, float)) and to_stop < noise / 2:
+                once("near_stop", f"NEAR_STOP {cid}: {to_stop} points from its stop")
+            left = p.get("TIME_LEFT_MIN")
+            if isinstance(left, (int, float)) and left <= 10 and isinstance(mtm, (int, float)) and mtm <= 0:
+                once("time", f"TIME {cid}: {left} minutes of its time limit left, not in profit")
+            new_flags[cid] = f
+        if positions:
+            if now.time() >= (datetime.combine(now.date(), self.cfg.stop) - timedelta(minutes=30)).time():
+                if not self.board.get("mgr_flat"):
+                    self.board.put("mgr_flat", True)
+                    out.append("FLAT_SOON: 30 minutes to the flat")
+            for fid, (old, new) in changes.items():
+                if fid == "REGIME.TREND":
+                    out.append(f"REGIME {fid} {old} -> {new}: does it change a thesis?")
+            if last is None or now - datetime.fromisoformat(last) >= timedelta(minutes=self.cfg.manager_every_min):
+                out.append("HEARTBEAT: the open trades")
+            for m in self.board.messages(after=seen):
+                if m["to"] == MANAGER and m["f"] != MANAGER and m["k"] in ("ASK", "CHALLENGE", "ANSWER"):
+                    out.append(f"{m['k']} {m['id']} from {m['f']}")
+        self.board.put("mgr_flags", new_flags)
         return out
 
     def _risk_wakes(self, now: datetime, seen: int) -> list[str]:
@@ -498,6 +577,9 @@ class Conductor:
             risk_wake = [] if self.risk_busy else self._risk_wake
             if risk_wake:
                 self._risk_wake = []
+            mgr_wake = [] if self.manager_busy else self._mgr_wake
+            if mgr_wake:
+                self._mgr_wake = []
             lead_wake, self._lead_wake = self._lead_wake, []
             changes, self._changes = self._changes, {}
             quiet = self._quiet
@@ -532,6 +614,10 @@ class Conductor:
         if risk_wake:
             out.woken[RISK] = risk_wake
             self._risk_job = self._risk_pool.submit(self._risk_lane, market, now, risk_wake)
+        if mgr_wake:
+            out.woken[MANAGER] = mgr_wake
+            self._kv_merge("tried", {MANAGER: now.isoformat(timespec="seconds")})
+            self._mgr_job = self._mgr_pool.submit(self._manager_lane, market, now, mgr_wake)
         out.lead = self._run_lead(market, now, lead_wake) if run_lead else None
         out.trigger = self._trigger(now, changes, out.lead)
         return out
@@ -736,7 +822,7 @@ class Conductor:
             tape[s] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
             if nb.get("failure") or at is None or now - at > stale_after:
                 stale.append(s)
-        for seat in (STRATEGIST, RISK):
+        for seat in (STRATEGIST, RISK, MANAGER):
             nb = notebooks.get(seat, {})
             if nb.get("t"):
                 tape[seat] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
@@ -935,7 +1021,7 @@ class Conductor:
             overridden = "no trade before the opening range is complete"
             decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
                                       thesis=decision.thesis, invalidation=decision.invalidation,
-                                      working_view=decision.working_view)
+                                      working_view=decision.working_view, approve=decision.approve)
         decision, overridden = guard(decision, cand_ids, set(open_ids), overridden)
 
         self.mesh.record_decision(decision.model_dump(mode="json"), now)
@@ -945,7 +1031,7 @@ class Conductor:
             self.board.put("opus_spot", [_hhmm(now), spot])          # where MOVE measures from
         with self._kv_lock:
             self.board.put("since", [])
-        self.board.put("seen", {s: self.board.notebook(s).get("msg") for s in (*SPECIALISTS, STRATEGIST, RISK)})
+        self.board.put("seen", {s: self.board.notebook(s).get("msg") for s in (*SPECIALISTS, STRATEGIST, RISK, MANAGER)})
         if trigger.kind == "OPENING":
             self.board.put("opening_opus", now.isoformat(timespec="seconds"))
         else:
@@ -958,7 +1044,9 @@ class Conductor:
         views: dict[str, dict | str] = {s: nb for s, nb in self.board.notebooks().items() if s in SPECIALISTS and nb.get("stance")}
         if devil is not None:
             views["devil"] = devil
-        result = CycleResult(now, views, decision, overridden, {"trader": packet_hash(packet)})
+        shown = [r["id"] for r in packet.get("RECS") or []]
+        approved = self._settle_recs(decision.approve, shown, set(open_ids), now)
+        result = CycleResult(now, views, decision, overridden, {"trader": packet_hash(packet)}, approved)
         if self.journal_dir:
             _journal(result, packet, self.journal_dir, market)
         return result
@@ -1017,7 +1105,7 @@ class Conductor:
                        **({"mandate": nb["mandate"]} if nb.get("mandate") else {}),
                        **({"paused": True} if nb.get("paused") else {}),
                        **({"failure": nb["failure"]} if nb.get("failure") else {})}
-        for seat in (STRATEGIST, RISK):
+        for seat in (STRATEGIST, RISK, MANAGER):
             nb = notebooks.get(seat, {})
             if nb.get("t"):
                 desk[seat] = {"stance": nb.get("stance"), "c": nb.get("c"), "t": nb.get("t"), "view": nb.get("view"),
@@ -1042,9 +1130,14 @@ class Conductor:
             "WATCHES": [[w.id, w.owner, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note] for w in live],
             "REGIME": market.get("REGIME"),
             "IDEAS": rows,
+            # Open trades with their cards' live state, and the trade manager's recommendations.
+            "POSITIONS": market.get("POSITIONS") or {},
+            "RECS": [{k: v for k, v in r.items() if k not in ("msg", "status")} for r in self.recs()
+                     if r["status"] == "PENDING" and r["position"] in open_ids],
             # Every feature of the minute, for citing and for invalidation conditions (scripts.trader
             # show feature gives its history).
-            "MARKET": {k: v for k, v in market.items() if not k.startswith("HIST_") and k not in ("REGIME", "DATA", "VENDOR")},
+            "MARKET": {k: v for k, v in market.items() if not k.startswith("HIST_")
+                       and k not in ("REGIME", "DATA", "VENDOR", "MENU", "POSITIONS")},
             "OPEN_POSITIONS": sorted(open_ids),
         }
         if self.day:
@@ -1176,6 +1269,124 @@ class Conductor:
         after = since[11:16] if since else ""
         return [[i.id, i.status, i.history[-1][0], (i.reject or i.history[-1][2])[:160]]
                 for i in self.ideas.all() if i.status in ("REJECTED", "DEAD") and i.history and i.history[-1][0] >= after]
+
+    def _run_manager(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
+        """The trade manager's call: its read of the open trades and up to 2 recommendations, each
+        put to the head trader at once (a position event, not held by the gap)."""
+        positions = market.get("POSITIONS") or {}
+        if not positions:
+            return "ABSTAIN: no open trade"
+        values = self._values(market)
+        read_upto = self.board.get("read_upto", {})
+        shown = self.board.last_n()
+        p: dict[str, Any] = {}
+        if self.day:
+            ctx = self.day.context(brief=True)
+            if ctx:
+                p["DAY_CONTEXT"] = round_floats(ctx)
+        p.update(round_floats(section_packet(market, MANAGER)))
+        ideas = [i for i in (self.ideas.all() if self.ideas else []) if i.position in positions]
+        rows = [self._idea_row(i) for i in ideas]
+        if rows:
+            p["IDEAS"] = round_floats(rows)
+        p["DESK"] = round_floats(self.mesh.lens(MANAGER, market, SECTIONS[MANAGER], wake=reasons, values=values,
+                                                seen=read_upto.get(MANAGER, 0)))
+        pending = [r for r in self.recs() if r["status"] == "PENDING"]
+        if pending:
+            p["DESK"]["MY_PENDING_RECS"] = pending
+        dropped: list[str] = []
+        try:
+            rep = _ask(self.analyst, f"{RULES}\n\n{TRADE_MANAGER}", p, ManagerReply, None,
+                       message_ids=self.mesh.visible_ids(p["DESK"], rows), dropped=dropped).model_dump(mode="json")
+        except AgentOutputError as exc:
+            self._dropped(MANAGER, dropped, now)
+            log.warning("trade manager abstained: %s", exc)
+            self.mesh.record_abstain(MANAGER, str(exc), now)
+            return f"ABSTAIN: {exc}"
+        self._kv_merge("read_upto", {MANAGER: shown})
+        self.mesh.record_view(MANAGER, rep, p, now)
+        known = level_values(values)
+        allowed = packet_numbers(p)
+        for rec in rep["recs"]:
+            try:
+                self._add_rec(rec, positions, known, allowed, values, now)
+            except ValueError as exc:
+                dropped.append(f"rec {rec['position']} {rec['action']}: {exc}")
+        self._dropped(MANAGER, dropped, now)
+        return rep
+
+    def _add_rec(self, rec: dict, positions: dict, known: dict, allowed: set[float], values: dict,
+                 now: datetime) -> None:
+        """Check a recommendation and put it to the head trader."""
+        if rec["action"] == "HOLD":
+            return
+        if rec["position"] not in positions:
+            raise ValueError("not an open trade")
+        out = {"position": rec["position"], "action": rec["action"], "why": rec["why"]}
+        if rec["action"] in ("TIGHTEN", "RAISE_TARGET"):
+            ref = rec.get("level")
+            if ref is None:
+                raise ValueError("needs a level")
+            try:
+                value = float(str(ref).replace(",", ""))
+                if round(value, 6) not in allowed:
+                    raise ValueError(f"level {ref} is not a number in the packet")
+            except ValueError as exc:
+                if "not a number" in str(exc):
+                    raise
+                fid = resolve(ref, set(known))
+                if fid is None:
+                    raise ValueError(f"{ref} is not a price level")
+                value = known[fid]
+            out.update(level=str(ref), value=value)
+        if rec["action"] == "BOOK":
+            lots = positions[rec["position"]].get("LOTS", 1)
+            if not rec.get("lots") or lots < 2:
+                raise ValueError("BOOK needs lots, and a trade of 2 or more lots")
+            out["lots"] = rec["lots"]
+        with self._kv_lock:
+            recs = self.board.get("recs", [])
+            rid = f"r{len(recs) + 1}"
+            idea = next((i for i in (self.ideas.all() if self.ideas else []) if i.position == rec["position"]), None)
+            mid = self.board.post(MANAGER, "CLAIM", f"{rid} {rec['action']} {rec['position']}: {rec['why']}", now,
+                                  snap=self.mesh.snap(), re=idea.thread if idea else None)
+            recs.append({"id": rid, **out, "status": "PENDING", "at": now.isoformat(timespec="seconds"), "msg": mid})
+            self.board.put("recs", recs)
+        with self._lock:
+            self.position_reasons.append(f"MANAGER {rid}: {rec['action']} {rec['position']}: {rec['why']}")
+
+    def recs(self) -> list[dict]:
+        """The trade manager's recommendations today, with their status (PENDING, APPROVED, REJECTED,
+        LAPSED) and, once carried out, what was done."""
+        return self.board.get("recs", [])
+
+    def rec_done(self, rid: str, done: str, now: datetime) -> None:
+        with self._kv_lock:
+            recs = self.board.get("recs", [])
+            for r in recs:
+                if r["id"] == rid:
+                    r["done"] = done
+            self.board.put("recs", recs)
+
+    def _settle_recs(self, approve: list[str], shown: list[str], open_ids: set[str], now: datetime) -> list[dict]:
+        """After a decision: approved recs go to Python; the rest shown are rejected; pending ones on
+        closed trades or older than rec_expiry_min lapse."""
+        approved = []
+        with self._kv_lock:
+            recs = self.board.get("recs", [])
+            for r in recs:
+                if r["status"] != "PENDING":
+                    continue
+                if r["id"] in approve and r["id"] in shown:
+                    r["status"] = "APPROVED"
+                    approved.append(dict(r))
+                elif r["id"] in shown:
+                    r["status"] = "REJECTED"
+                elif r["position"] not in open_ids or \
+                        now - datetime.fromisoformat(r["at"]) >= timedelta(minutes=self.cfg.rec_expiry_min):
+                    r["status"] = "LAPSED"
+            self.board.put("recs", recs)
+        return approved
 
     def _run_risk(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
         """The risk officer's call: a Trade Card for each live idea that has a candidate (desk.card):

@@ -181,7 +181,11 @@ def cmd_decide(args) -> int:
     decision = {"action": args.action, "candidate_id": args.candidate, "idea_id": args.idea, "size_choice": args.size,
                 "thesis": args.thesis, "invalidation": args.invalidation,
                 "working_view": args.view, "watch": args.watch, "plan_item": args.plan_item,
-                "inval": inval or None}
+                "inval": inval or None, "approve": [r.strip() for r in args.approve.split(",") if r.strip()] or None}
+    unknown = set(decision["approve"] or []) - {r["id"] for r in packet.get("RECS", [])}
+    if unknown:
+        print(f"REJECTED: no such recommendation in this round: {', '.join(sorted(unknown))}")
+        return 1
     decision = {k: v for k, v in decision.items() if v is not None or k == "candidate_id"}
     try:
         validate(decision, TraderDecision, packet, ids)
@@ -335,6 +339,8 @@ def main(argv=None) -> int:
     d.add_argument("--view", default=None, help="working view carried to later rounds")
     d.add_argument("--watch", default=None, help="what to check next round")
     d.add_argument("--plan-item", default=None, help="the DESK_PLAN or DAY_CONTEXT watch id acted on")
+    d.add_argument("--approve", default="", help="the trade manager's RECS to carry out, e.g. r2,r3 (the rest shown "
+                                                 "are rejected)")
     d.add_argument("--inval", default=None,
                    help="mesh desk: up to 3 conditions Python watches, e.g. 'PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; VOL.VIX > 14.2'")
     d.set_defaults(fn=cmd_decide)

@@ -108,8 +108,8 @@ profit lock, and two agents (Risk Officer, Trade Manager).
 | RK1b | 1/2/3-lot sizing replaces FULL/HALF; new gate limits; the arbitrary filters (R:R >= 1.5 at expiry, condor credit, POP floor, reachable target) removed | built |
 | RK1c | Exits by the card every 10 s: thesis stop, backstop (1.5x the planned loss), T1 books half and moves the stop to breakeven, trail (40% giveback), T2, time limit; partial booking in the paper broker and the shadow book | built |
 | RK2 | Risk Officer agent: writes each idea's card from its priced LEVELS (GO / NO_GO, stop, T1, T2, time limit, lots), in its own lane; entry needs its GO; asked before a request if an armed idea has no card | built |
-| RK3 | Trade Manager agent: recommends hold / tighten / book / exit to the head trader | next |
-| RK4 | Book view: direction and exposure of all open trades | planned |
+| RK3 | Trade Manager agent: wakes on position events from POSITIONS (entered, T1, giveback, near the stop, time running out, trend change, 30 min to the flat, 15-min heartbeat, questions); recommends TIGHTEN / BOOK / EXIT / RAISE_TARGET, each put to the head trader at once; the head trader approves (`approve`, `--approve`); Python applies only risk-reducing changes | built |
+| RK4 | Book view: direction and exposure of all open trades | next |
 
 ## Proposed: model calls, caching and speed
 

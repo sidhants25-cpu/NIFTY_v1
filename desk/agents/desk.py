@@ -48,6 +48,7 @@ class CycleResult:
     decision: TraderDecision
     overridden: str | None = None                # why the decision was forced to NO_TRADE
     hashes: dict[str, str] = field(default_factory=dict)
+    approved: list[dict] = field(default_factory=list)  # the trade manager's recs the head trader approved
 
 
 def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel],
@@ -102,8 +103,10 @@ def guard(decision: TraderDecision, idea_ids: set[str], open_ids: set[str],
     if decision.action == Action.ENTER and decision.size_choice == Size.NONE:
         overridden = "ENTER with size NONE"
     if overridden and decision.action != Action.NO_TRADE:
+        # Approvals of the trade manager's recs stand: they only ever reduce risk.
         decision = TraderDecision(action=Action.NO_TRADE, candidate_id=None, size_choice=Size.NONE,
-                                  thesis=decision.thesis, invalidation=decision.invalidation)
+                                  thesis=decision.thesis, invalidation=decision.invalidation,
+                                  approve=decision.approve)
     return decision, overridden
 
 

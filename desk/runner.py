@@ -30,7 +30,7 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
-from desk.card import SESSION_MIN_PER_YEAR, TradeCard, card_from_dict, manage, price
+from desk.card import NOISE_MIN, SESSION_MIN_PER_YEAR, TradeCard, card_from_dict, manage, move_pts, price
 from desk.card import levels as card_levels
 from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, level_values, own_target, profit_level
 from desk.ideas import build as build_idea
@@ -213,10 +213,10 @@ class Desk:
         if not self.ideas:
             return []
         now = x.now
+        ctx = self.context(built, x, lot_size)
         if now.time() > self.gate.cutoff(built.is_expiry_day):
             self.ideas.close_window(now)
         else:
-            ctx = self.context(built, x, lot_size)
             for idea in self.ideas.live():
                 # Wall anchors are fixed at their strikes from the first build (desk.ideas.freeze).
                 frozen = idea.frozen or freeze(idea.spec, built.flat)
@@ -229,10 +229,11 @@ class Desk:
                     lv_values = level_values(values)
                     lv = card_levels(cand, lv_values, ctx, self.costs, list(lv_values))
                 self.ideas.built(idea.id, cand, issue, now, frozen=frozen, levels=lv)
-            built.market["RISK"] = self.risk_section()
             # The strategist's MENU: the standard shapes priced now, as its ideas would be.
             built.market["MENU"] = idea_menu(built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
                                              streamable, self.gate.per_lot_at_stop)
+        built.market["RISK"] = {**self.risk_section(), "NOISE_15M": round(move_pts(ctx, NOISE_MIN), 2)}
+        built.market["POSITIONS"] = self.positions_section(built.spot, now)
         events = self.ideas.evaluate(built.flat, now)
         for idea, ev in events:
             if ev == "ARMED" and self.shadow:
@@ -276,6 +277,77 @@ class Desk:
                     "EXPIRY_WORST_CASE_MAX": g.expiry_cap,
                     "CAPITAL_ROOM": round(g.capital_cap - sum(o.capital for o in st.open), 2),
                     "OPEN": len(st.open), "OPEN_MAX": g.max_open}
+
+    def positions_section(self, spot: float | None, now: datetime) -> dict:
+        """POSITIONS in the minute's packet: each open trade with its card's live state (Python's
+        numbers, for the trade manager and the head trader)."""
+        out = {}
+        with self.lock:
+            risk = {o.candidate_id: o for o in self.state.open}
+            for p in self.broker.open:
+                card = p.card or {}
+                live = card.get("live") or {}
+                d = card.get("direction")
+                stop = card.get("stop_below") if d == "BULL" else card.get("stop_above") if d == "BEAR" else None
+                nxt = card.get("t2") if live.get("t1") else card.get("t1")
+                mins = (now - p.opened_at).total_seconds() / 60
+                row = {"IDEA": p.idea, "STRATEGY": p.cand.strategy, "DIRECTION": p.cand.direction, "LOTS": p.lots,
+                       "OPENED": p.opened_at.strftime("%H:%M"), "MIN_OPEN": round(mins, 1),
+                       "NET_MTM": round(self._mark(p), 2), "PEAK": live.get("peak"), "T1_DONE": bool(live.get("t1")),
+                       "STOP": stop, "STOP_BELOW": card.get("stop_below") if d not in ("BULL", "BEAR") else None,
+                       "STOP_ABOVE": card.get("stop_above") if d not in ("BULL", "BEAR") else None,
+                       "T1": card.get("t1"), "T2": card.get("t2"), "T1_PNL": card.get("t1_pnl"),
+                       "TIME_LIMIT_MIN": card.get("time_limit_min"),
+                       "AT_STOP": getattr(risk.get(p.cand.candidate_id), "at_stop", None)}
+                if card.get("time_limit_min") and not live.get("t1"):
+                    row["TIME_LEFT_MIN"] = round(card["time_limit_min"] - mins, 1)
+                if spot is not None and stop is not None:
+                    row["TO_STOP_PTS"] = round(abs(spot - stop), 2)
+                if spot is not None and nxt is not None:
+                    row["TO_TARGET_PTS"] = round(abs(nxt - spot), 2)
+                out[p.cand.candidate_id] = {k: v for k, v in row.items() if v is not None}
+        return out
+
+    def apply_rec(self, rec: dict, now: datetime, spot: float | None) -> str:
+        """Carry out a trade-manager recommendation the head trader approved. Agents only reduce
+        risk: a stop only moves toward spot (never past it), a target only further in the trade's
+        favour, a booking is part of the lots. Returns what was done, or why not."""
+        with self.lock:
+            pos = next((p for p in self.broker.open if p.cand.candidate_id == rec["position"]), None)
+            if pos is None:
+                return "not open any more"
+            if not pos.quoted(self.quote) and rec["action"] in ("EXIT", "BOOK"):
+                return "no two-sided quote: not carried out"
+            why = f"trade manager {rec['id']} (approved): {rec['why']}"
+            act, card = rec["action"], pos.card or {}
+            if act == "EXIT" or (act == "BOOK" and (rec.get("lots") or 0) >= pos.lots):
+                self._close(pos, now, why)
+                self._save(now)
+                return "closed"
+            if act == "BOOK":
+                self._book(pos, rec["lots"], now, why)
+                self._save(now)
+                return f"booked {rec['lots']} lots"
+            d, level = card.get("direction"), rec.get("value")
+            if d not in ("BULL", "BEAR") or level is None or spot is None:
+                return f"{act} needs a directional card and a level"
+            sgn = 1 if d == "BULL" else -1
+            if act == "TIGHTEN":
+                key = "stop_below" if d == "BULL" else "stop_above"
+                old = card.get(key)
+                if (level - old) * sgn <= 0 or (spot - level) * sgn <= 0:
+                    return f"stop {level:g} is not tighter than {old:g} and short of spot {spot:g}"
+                card[key] = level
+                card.setdefault("src", {})["stop"] = rec.get("level")
+                return f"stop moved to {level:g}"
+            key = "t2" if (card.get("live") or {}).get("t1") else "t1"
+            old = card.get(key)
+            if old is None or (level - old) * sgn <= 0:
+                return f"target {level:g} is not beyond {old}"
+            card[key] = level
+            if key == "t1" and card.get("t2") is not None and (card["t2"] - level) * sgn <= 0:
+                card["t2"] = level + (level - old)
+            return f"{key.upper()} moved to {level:g}"
 
     def _shadow_idea(self, idea, now: datetime) -> None:
         """An idea armed: its virtual entry, with the exits a real position from it would have."""
@@ -377,6 +449,10 @@ class Desk:
         out = CycleOutcome(built, cands, agents, entries=block, offered=offered)
         exec_now = clock() if clock else now + timedelta(seconds=time.monotonic() - started)
         self.execute(out, offered, exec_now, built, conductor.coverage(exec_now))
+        for rec in agents.approved:
+            done = self.apply_rec(rec, exec_now, built.spot)
+            conductor.rec_done(rec["id"], done, exec_now)
+            log.info("rec %s %s %s: %s", rec["id"], rec["action"], rec["position"], done)
         if out.entered:
             idea = self.ideas.get(out.entered.idea) if self.ideas and out.entered.idea else None
             conductor.position_watches(agents.decision, out.entered.cand.candidate_id, built.market, exec_now,

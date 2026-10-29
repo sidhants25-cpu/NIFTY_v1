@@ -307,6 +307,39 @@ class RiskOfficerReply(AnalystBase):
                              description="messages: ANSWER a challenge on a card, ASK an agent, OBS")
 
 
+class Health(str, Enum):
+    """The trade manager's read of the open trades' theses."""
+    GREEN = "GREEN"            # the thesis is working or intact
+    AMBER = "AMBER"            # weakening: watch it
+    RED = "RED"                # broken: get out or cut
+
+
+class RecAction(str, Enum):
+    HOLD = "HOLD"
+    TIGHTEN = "TIGHTEN"            # move the stop closer to spot (never further)
+    BOOK = "BOOK"                  # book part of the lots now
+    EXIT = "EXIT"                  # close the whole trade now
+    RAISE_TARGET = "RAISE_TARGET"  # move the next target further in the trade's favour
+
+
+class Rec(Strict):
+    """A recommendation on one open trade, for the head trader to approve or reject."""
+    position: str = Field(description="the open trade's id, a key of POSITIONS")
+    action: RecAction
+    level: str | None = Field(default=None, description="TIGHTEN: the new stop; RAISE_TARGET: the new target; a "
+                                                        "price-level feature id or a number copied from the packet")
+    lots: int | None = Field(default=None, ge=1, le=2, description="BOOK: how many lots to book now")
+    why: str = Field(max_length=300, description="the case in plain words; numbers only if copied")
+
+
+class ManagerReply(AnalystBase):
+    """The trade manager: its read of the open trades (health, on the tape) and its recommendations."""
+    health: Health = Field(description="GREEN, AMBER or RED: the open trades' theses as you read them now")
+    recs: list[Rec] = Field(default_factory=list, max_length=2)
+    post: list[Note] = Field(default_factory=list, max_length=3,
+                             description="messages: ASK a specialist whether a thesis is alive, ANSWER, OBS")
+
+
 class Action(str, Enum):
     ENTER = "ENTER"
     NO_TRADE = "NO_TRADE"
@@ -329,6 +362,8 @@ class TraderDecision(Strict):
     # Mesh desk: the invalidation as up to 3 conditions Python checks every minute (desk.watches).
     inval: list[InvalCondition] = Field(default_factory=list, max_length=3,
                                         description="on ENTER: conditions that, when they hold, put an exit review to you")
+    approve: list[str] = Field(default_factory=list, max_length=4,
+                               description="ids of the trade manager's RECS to carry out (the rest shown are rejected)")
 
 
 ANALYST_SCHEMAS: dict[str, type[AnalystBase]] = {

@@ -477,3 +477,93 @@ def test_a_stop_on_the_wrong_side_of_spot_fails_the_card(inputs):
     out = ask(desk, inputs, set(book))
     assert out.entered is None
     assert "is not below spot" in seen[-1]["IDEAS"][0]["enterable"]
+
+
+def managed(recs_for):
+    """Plain reads, the risk officer's GO, and the trade manager answering with `recs_for(POSITIONS)`."""
+    base = reading_analyst()
+
+    def t(system, user, schema):
+        if "Role: trade manager" not in system:
+            return base(system, user, schema)
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        return json.dumps({"conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "The trade.",
+                           "health": "AMBER", "recs": recs_for(packet["POSITIONS"])})
+    return t
+
+
+def approving(trader_first):
+    """Enters with `trader_first` on the first request; afterwards approves every pending rec."""
+    calls = []
+
+    def t(system, user, schema):
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        calls.append(packet)
+        if len(calls) == 1:
+            return trader_first(system, user, schema)
+        return json.dumps({"action": "NO_TRADE", "size_choice": "NONE", "thesis": "Approving the manager.",
+                           "invalidation": "n/a", "approve": [r["id"] for r in packet["RECS"]]})
+    return t, calls
+
+
+def manager_minute(desk, inputs, book, t):
+    """One minute after the entry: Python's tracking, then the mesh (the trade manager wakes)."""
+    inputs.now = t
+    built = desk.prepare(inputs)
+    desk.track_ideas(built, inputs, 65, set(book))
+    c = desk.conductor
+    c.observe(built.market, t, desk.open_ids(), values=built.flat)
+    res = c.work(built.market, t)
+    c.wait_manager()
+    return res, built
+
+
+def test_the_trade_manager_recommends_and_the_head_trader_approves(inputs):
+    inputs.events = []
+    trader, seen = approving(sized("TWO"))
+    exit_rec = lambda pos: [{"position": cid, "action": "EXIT", "why": "Breadth has rolled over."} for cid in pos]
+    desk, book = make_desk(inputs, trader, analyst=managed(exit_rec))
+    out = ask(desk, inputs, set(book))
+    cid = out.entered.cand.candidate_id
+    res, built = manager_minute(desk, inputs, book, datetime(2026, 10, 28, 11, 1))
+    assert res.woken["manager"][0] == f"ENTERED {cid}: a new trade; read its thesis and card"
+    assert built.market["POSITIONS"][cid]["LOTS"] == 2
+    [rec] = desk.conductor.recs()
+    assert rec["status"] == "PENDING" and rec["action"] == "EXIT" and rec["id"] == "r1"
+    trig = desk.conductor.position_trigger()
+    assert trig.position and trig.reasons == [f"MANAGER r1: EXIT {cid}: Breadth has rolled over."]
+    # The head trader sees it in RECS, approves it, and Python closes the trade.
+    ask(desk, inputs, set(book))
+    assert seen[-1]["RECS"][0]["id"] == "r1" and seen[-1]["POSITIONS"][cid]["LOTS"] == 2
+    assert not desk.broker.open and desk.broker.closed[-1].exit_reason.startswith("trade manager r1 (approved)")
+    assert desk.conductor.recs()[0]["status"] == "APPROVED" and desk.conductor.recs()[0]["done"] == "closed"
+
+
+def test_a_rec_shown_and_not_approved_is_rejected(inputs):
+    inputs.events = []
+    trader, seen = recording(sized("TWO"))
+    desk, book = make_desk(inputs, trader, analyst=managed(
+        lambda pos: [{"position": cid, "action": "BOOK", "lots": 1, "why": "The move stalls."} for cid in pos]))
+    ask(desk, inputs, set(book))
+    manager_minute(desk, inputs, book, datetime(2026, 10, 28, 11, 1))
+    ask(desk, inputs, set(book))                                  # the head trader does not approve it
+    assert desk.conductor.recs()[0]["status"] == "REJECTED" and desk.broker.open[0].lots == 2
+
+
+def test_approved_recs_only_ever_reduce_risk(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("THREE"))
+    out = ask(desk, inputs, set(book))
+    pos, spot = out.entered, out.built.spot
+    stop, t1 = pos.card["stop_below"], pos.card["t1"]
+    t = datetime(2026, 10, 28, 11, 2)
+    rec = {"id": "r9", "position": pos.cand.candidate_id, "why": "w"}
+    assert desk.apply_rec({**rec, "action": "TIGHTEN", "value": stop - 10}, t, spot).startswith("stop")  # wider: no
+    assert pos.card["stop_below"] == stop
+    assert desk.apply_rec({**rec, "action": "TIGHTEN", "value": spot + 5}, t, spot).startswith("stop")  # past spot: no
+    assert desk.apply_rec({**rec, "action": "TIGHTEN", "value": stop + 10}, t, spot) == f"stop moved to {stop + 10:g}"
+    assert desk.apply_rec({**rec, "action": "RAISE_TARGET", "value": t1 - 5}, t, spot).startswith("target")  # closer: no
+    assert desk.apply_rec({**rec, "action": "RAISE_TARGET", "value": t1 + 20}, t, spot) == f"T1 moved to {t1 + 20:g}"
+    assert desk.apply_rec({**rec, "action": "BOOK", "lots": 1}, t, spot) == "booked 1 lots" and pos.lots == 2
+    assert desk.apply_rec({**rec, "action": "EXIT"}, t, spot) == "closed" and not desk.broker.open
+    assert desk.apply_rec({**rec, "action": "EXIT"}, t, spot) == "not open any more"

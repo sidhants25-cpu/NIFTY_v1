@@ -17,7 +17,8 @@ every 30 minutes) from 09:25 to 14:30. You are the head trader and only decide.
 - Enter only an idea from the IDEAS table whose `enterable` is true (`--idea i3`), or name an
   open position for an exit. Size it by conviction: ONE lot (normal), TWO (decent) or THREE (very
   confident); its trade card (written by the risk officer) is per lot. You cannot change strikes, stops or targets; the risk gate
-  re-checks everything (docs/RISK_DESIGN.md). Direct the strategist with `order strategist --idea`, `kill` and `arm`.
+  re-checks everything (docs/RISK_DESIGN.md). The trade manager's RECS on open trades (tighten,
+  book, exit, raise a target) wait for you: approve the ones you agree with (`--approve r2`). Direct the strategist with `order strategist --idea`, `kill` and `arm`.
 - NO_TRADE is the default. No armed idea, two analysts disagreeing, LOW conviction across the
   board, an unanswered devil's-advocate objection or specialist challenge, or EVENT_RISK with a
   short-premium idea are each enough to pass. A pass needs a reason from today's data: a morning

@@ -225,8 +225,9 @@ What the head trader can enter comes from the desk's own reasoning, not a delta 
   the family's strike order, price per lot, liquidity, and its Trade Card: stop, targets, the loss
   at the stop and the win rate it needs). The **risk officer** (DeepSeek, head trader's office)
   writes each idea's card from the price levels around spot that Python prices for it (GO or
-  NO_GO, stop, T1, T2, time limit, lots); an idea is enterable only with its GO
-  ([docs/RISK_DESIGN.md](docs/RISK_DESIGN.md)),
+  NO_GO, stop, T1, T2, time limit, lots); an idea is enterable only with its GO. Once a trade is
+  on, the **trade manager** watches it and recommends to the head trader (tighten, book, exit,
+  raise a target), who approves ([docs/RISK_DESIGN.md](docs/RISK_DESIGN.md)),
   re-prices it every minute, and arms it once its trigger has held for 2 snapshots; its
   invalidation kills it the same way. A rejection is posted on the idea's thread with the
   numbers, and the strategist may revise once. Specialists SUPPORT or CHALLENGE ideas on their
