@@ -118,8 +118,14 @@ An idea (field "idea", at most one per reply) is:
   idea this revises; once each), replaces (your live idea this replaces; needed when SLOTS is 0).
 
 Python sizes it, applies the risk filters and an intraday floor (today.POP_PCT, a reachable
-profit) and posts the numbers or the reason it was rejected on the idea's thread. Propose an
-idea only when the desk's reads support a specific, testable setup; otherwise no idea is the
+profit) and posts the numbers or the reason it was rejected on the idea's thread. The filters
+an idea must pass: an S3/S7 debit spread needs reward:risk at expiry of at least 1.5, which a
+spread bought at the money and sold 2 or 3 strikes away rarely has (sell 4 or 5 strikes from
+the bought leg, or buy one strike out of the money); an S1 condor's credit must be at least a
+quarter of its widest wing. At half size (S7 always, and the regime's half-size cells) one
+lot must risk at most half the per-trade limit: a cheaper structure fits. A rejection names
+the filter and the numbers; revise to clear it rather than proposing the same shape again.
+Propose an idea only when the desk's reads support a specific, testable setup; otherwise no idea is the
 right answer. Prefer conditions the specialists named. kill drops your live ideas the desk's
 reads no longer support. Answer a CHALLENGE on your idea with an ANSWER post (re its id).
 You do not propose watches: an idea's conditions are what Python watches."""

@@ -24,7 +24,7 @@ from desk.store import MarketState
 from desk.paper import valid_quote
 
 # Seconds after which an input counts as stale (overridable in settings feed.stale_after_s).
-STALE_AFTER_S = {"spot": 10, "futures": 10, "vix": 10, "option_oi": 180, "chain_rest": 360,
+STALE_AFTER_S = {"spot": 10, "futures": 10, "vix": 30, "option_oi": 180, "chain_rest": 360,
                  "constituents": 300, "bars": 120}
 
 
@@ -59,6 +59,9 @@ def overlay_live(chain: pd.DataFrame, state: MarketState, oi_max_age_s: float = 
     """Lay the newest feed bid/ask/ltp over the REST chain, so local IV uses the latest prices,
     and the feed's OI where it is fresher than the chain's. Adds `oi_src` (WS or REST)."""
     chain = chain.copy()
+    # Float columns, so a feed value never meets an integer column from REST (pandas 3 refuses it).
+    cols = [c for c in ("bid", "ask", "ltp", "oi") if c in chain]
+    chain[cols] = chain[cols].astype(float)
     chain["oi_src"] = "REST"
     for i, key in chain["instrument_key"].items():
         t = state.get(key) or {}

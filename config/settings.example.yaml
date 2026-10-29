@@ -25,7 +25,7 @@ feed:
   stale_after_s:               # an input older than this marks its packet section STALE (DATA.STATUS)
     spot: 10
     futures: 10
-    vix: 10
+    vix: 30                    # India VIX is disseminated in steps (about every 15 s)
     option_oi: 180             # the feed sends option OI in a batch about once a minute
     chain_rest: 360
     constituents: 300

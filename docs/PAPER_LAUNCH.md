@@ -2,6 +2,7 @@
 
 This is a paper desk, with Rs 200,000 configured capital. Returns and model availability are not guaranteed. No preflight check places orders. Run commands from `C:\Trading\NIFTY_v1` in PowerShell, using the workspace virtualenv.
 
+0. Before the session, pull `main` and in your `config/settings.yaml` (a copy of the example) set `feed.stale_after_s.vix: 30`. India VIX is disseminated in steps of about 15 s, so at 10 the vol analyst sees VOL flip to STALE between updates. Entries no longer depend on it either way.
 1. On the morning of the session, obtain a fresh Upstox daily access token through the normal login flow and set `UPSTOX_ACCESS_TOKEN` securely. An existing process environment variable overrides `.env`; do not print the token. Review `config/events.yaml` for relevant scheduled events before trading.
 2. Around 08:45 IST, generate the day plan: `.venv\Scripts\python.exe -m scripts.morning_brief`. Confirm today's `data/briefs/2026-10-30.plan.json` exists. The brief uses the configured Claude backend and model; quota must be available. If it fails, investigate rather than assume a plan was generated.
 3. Run `.venv\Scripts\python.exe -m scripts.preflight --date 2026-10-30`. This is offline and checks local configuration, dependencies, credentials' presence and persisted positions. It cannot validate a token or model quota. Review warnings, especially the day plan and events calendar. Resolve prior-day open paper positions before starting; do not discard state blindly.
