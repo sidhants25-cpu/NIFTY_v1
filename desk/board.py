@@ -202,15 +202,22 @@ class Board:
             self._db.execute("INSERT OR REPLACE INTO notebook VALUES (?,?,?,?)",
                              (self.day, agent, json.dumps(data, default=str), t.isoformat(timespec="seconds")))
 
-    def desk_so_far(self) -> str | None:
+    def desk_plan(self) -> dict | None:
+        """The lead's working plan (desk.agents.schemas.DeskPlan), latest version."""
         with self._lock:
             r = self._db.execute("SELECT text FROM desk_note WHERE day=? ORDER BY rowid DESC LIMIT 1",
                                  (self.day,)).fetchone()
-        return r["text"] if r else None
+        if not r:
+            return None
+        try:
+            return json.loads(r["text"])
+        except ValueError:            # a summary written before the plan replaced it
+            return {"story": r["text"], "items": []}
 
-    def set_desk_so_far(self, text: str, t: datetime) -> None:
+    def set_desk_plan(self, plan: dict, t: datetime) -> None:
         with self._lock, self._db:
-            self._db.execute("INSERT INTO desk_note VALUES (?,?,?)", (self.day, t.isoformat(timespec="seconds"), text))
+            self._db.execute("INSERT INTO desk_note VALUES (?,?,?)",
+                             (self.day, t.isoformat(timespec="seconds"), json.dumps(plan, separators=(",", ":"))))
 
     # --- small desk state (e.g. which head-trader orders were handled) ----------------
 

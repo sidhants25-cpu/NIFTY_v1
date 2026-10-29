@@ -22,6 +22,8 @@ from desk.features.baseline import daily_baseline, pctl_rank
 
 CLOSE = time(15, 30)
 OPEN = time(9, 15)
+SCALE_SESSIONS = 10       # sessions behind LIVE_SCALE
+ROLLOVER_AFTER = 2        # sessions after a monthly expiry whose OI change is rollover, not positioning
 
 
 def _iso(d: date) -> str:
@@ -207,6 +209,39 @@ def all_months(frames: dict[str, pd.DataFrame], expiries: dict[str, date], sessi
     return out
 
 
+def _scale(values: dict[str, float], excluded: list[str]) -> dict[str, Any] | None:
+    if not values:
+        return None
+    a = sorted(abs(v) for v in values.values())
+    return {"DAY_SO_FAR": True, "SESSIONS": len(a), "MEDIAN_ABS": float(np.median(a)), "MAX_ABS": a[-1],
+            "BY_DAY": values, **({"EXCLUDED_ROLLOVER": excluded} if excluded else {})}
+
+
+def live_scale(x: BriefInputs, sessions: list[date]) -> dict[str, Any]:
+    """How large the live packet's day-cumulative features get by the close, over recent sessions.
+    Intraday each starts near zero and grows: run5 (29 Oct) watched PX.FUT_OI_CHG_PCT > 3.07, the
+    previous day's full-day change inflated by the monthly rollover, while the live value ran
+    -1.53 to -0.84. OI uses every Nifty future's total (rollover-neutral) and leaves out each
+    monthly expiry day and the ROLLOVER_AFTER sessions after it."""
+    months = all_months({s: _by_date(df) for s, df in x.futures.items()}, x.fut_expiries, sessions, x.lot_size)
+    rolled, excluded, oi, px = 0, [], {}, {}
+    for d, r in months.items():
+        if r["IS_MONTHLY_EXPIRY"]:
+            rolled = ROLLOVER_AFTER + 1
+        if rolled:
+            excluded.append(d)
+            rolled -= 1
+        else:
+            oi[d] = r["TOTAL_OI_CHG_PCT"]
+        px[d] = r["FRONT_CHG_PCT"]
+    vd = _by_date(x.vix_daily)["close"].astype(float)
+    vix = {_iso(d): (vd.iloc[i] / vd.iloc[i - 1] - 1) * 100
+           for i, d in enumerate(vd.index) if i and d in set(sessions)}
+    out = {"PX.FUT_OI_CHG_PCT": _scale(oi, excluded), "PX.FUT_PRICE_CHG_PCT": _scale(px, []),
+           "VOL.VIX_CHG_PCT": _scale(vix, [])}
+    return {k: v for k, v in out.items() if v}
+
+
 # --- options ---------------------------------------------------------------------
 
 def options_snapshot(x: BriefInputs, regime_cfg: dict) -> dict[str, Any]:
@@ -353,7 +388,8 @@ def calendar_section(x: BriefInputs, for_day: date) -> dict[str, Any]:
             "WEEKLY_EXPIRY": _iso(x.expiry), "IS_WEEKLY_EXPIRY_DAY": x.expiry == for_day,
             "SESSIONS_TO_WEEKLY_EXPIRY": int(np.busday_count(for_day, x.expiry)),
             "MONTHLY_FUT_EXPIRY": _iso(near_fut),
-            "EXPIRIES_IN_WINDOW": {_iso(d): k for d, k in sorted(x.recent_expiries.items())},
+            "EXPIRIES_IN_WINDOW": {_iso(d): k for d, k in sorted(x.recent_expiries.items())
+                                   if d >= for_day - timedelta(days=7)},
             "EVENTS_NEXT_7_DAYS": [{"DATE": str(e["date"]), "TIME": e.get("time"), "NAME": e["name"]} for e in upcoming],
             "HOLIDAYS_KNOWN": False}
 
@@ -371,6 +407,10 @@ def build_packet(x: BriefInputs, regime_cfg: dict, days: int = 4) -> dict[str, A
         "VIX": vix_section(x.vix_daily, spot_close, sessions),
         "FUT": futures_section(x, sessions),
     }
+    try:
+        packet["LIVE_SCALE"] = live_scale(x, sessions_of(x.spot_daily, SCALE_SESSIONS))
+    except Exception as exc:
+        gaps.append(f"LIVE_SCALE could not be computed: {exc}")
     for name, fn in (("OPTIONS_SNAPSHOT", lambda: options_snapshot(x, regime_cfg)),
                      ("OPTIONS_HISTORY", lambda: options_history(x, sessions, regime_cfg)),
                      ("STOCKS", lambda: stocks_section(x, sessions))):
@@ -385,8 +425,8 @@ def build_packet(x: BriefInputs, regime_cfg: dict, days: int = 4) -> dict[str, A
         if fno_asof and fno_asof < _iso(sessions[-1]):
             gaps.append(f"Participant-wise F&O OI is published in the evening; latest available is {fno_asof}, "
                         f"one session behind {_iso(sessions[-1])}.")
-    # What the desk did and thought last session; filled by the caller from the trader state.
-    packet["DESK_YESTERDAY"] = None
+    # The desk's DESK_LOG of its last sessions; filled by the caller from the trader state.
+    packet["DESK_HISTORY"] = None
     packet["DATA_GAPS"] = gaps
     return clean(packet)
 

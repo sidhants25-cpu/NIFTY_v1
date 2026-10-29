@@ -6,13 +6,15 @@ Every minute, after the snapshot, `observe` (Python only, never waits on a model
   2. watches are checked against the snapshot (desk.watches); a position's invalidation
      watch firing is available at once through `position_trigger`
   3. each specialist (price, chain, vol+event, breadth) is queued for a wake if it has a reason:
-       OPENING     09:20, its first read against the plan (and up to 3 watches)
+       OPENING     09:20, its first read of the day with the day's context (and up to 3 watches)
        HEARTBEAT   15 minutes since its last review until 10:15, 30 after
        WATCH       one of its watches fired
        ASK/TASK    a question, challenge or task addressed to it since its last review
-       SCENARIO / REGIME  a plan scenario or regime label changed in its domain
+       LEVEL / REGIME     spot crossed a DAY_CONTEXT level (price, chain), or a regime label
+                          changed in its domain
      the strategist (head trader's office, proposes trade ideas, desk.ideas) is queued at
-     09:20 with the opening reads, on a scenario change, when an idea of its own was rejected
+     09:20 with the opening reads, on a level cross, when the desk is flat through a move (MOVE),
+     when an idea of its own was rejected
      or died, on a head-trader order or a question or challenge addressed to it, and (in
      `work`) after specialist reads that changed a stance; never after the entry cutoff
 Then `work` (the model calls; the desk runs it whenever the previous one has finished):
@@ -24,9 +26,13 @@ Then `work` (the model calls; the desk runs it whenever the previous one has fin
      only questions `chase_after_min` old.
   4. the head trader is asked (a Trigger is returned) at 09:25 for the day view (no trade),
      at 09:30, when an idea arms (first in line; with an unanswered challenge from the
-     specialist who owns its trigger, the reason says so), when a scenario or the trend/vol
-     regime changes, when the lead escalates, when a position's invalidation watch fires, and
-     at least every 30 minutes; requests are at least 5 minutes apart except for position events.
+     specialist who owns its trigger, the reason says so), when the trend/vol regime changes,
+     when the lead escalates, when a position's invalidation watch fires, when the desk is flat
+     through a move (MOVE: spot `move_sd` of a day's SD from the last request, or LEVEL: a
+     DAY_CONTEXT level crossed; the devil then argues FOR a trade), and at least every 30
+     minutes; requests are at least 5 minutes apart except for position events.
+
+The morning DAY_CONTEXT and the lead's DESK_PLAN are guidance: nothing here enforces them.
 
 `tick` is observe + work in one call. `quiet` (nothing open, no entry possible for the rest of
 the day) keeps the Python side running but wakes nobody.
@@ -40,6 +46,7 @@ gate) stay in desk.runner.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from collections import defaultdict
@@ -54,10 +61,11 @@ from desk.clock import hhmm as _hhmm
 from desk.agents.desk import CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
 from desk.agents.llm import Transport
 from desk.agents.mesh import Mesh
-from desk.agents.prompts import HEAD_TRADER, LEAD, ROLES, RULES
+from desk.agents.prompts import HEAD_TRADER, LEAD, LESSONS, ROLES, RULES
 from desk.agents.prompts import STRATEGIST as STRATEGIST_ROLE
 from desk.agents.roles import DOMAIN, LABELS, SECTIONS, SPECIALISTS, STRATEGIST
-from desk.agents.schemas import ANALYST_SCHEMAS, Action, LeadReport, OnFire, Size, StrategistReply, TraderDecision
+from desk.agents.schemas import (ANALYST_SCHEMAS, Action, LeadLessons, LeadReport, OnFire, Size, StrategistReply,
+                                 TraderDecision)
 from desk.agents.validator import AgentOutputError, flatten
 from desk.board import Board, ThreadLimit
 from desk.ideas import LIVE, Idea, IdeaBook, condition_features, describe
@@ -68,10 +76,17 @@ log = logging.getLogger(__name__)
 OPUS_LABELS = ("REGIME.TREND", "REGIME.VOL")
 # Wakes that are conversation, not market events: they wait for the agent's reply gap and are
 # then answered together in one call. Everything else (opening, heartbeat, watch, head-trader
-# orders, scenario and regime changes, the refresh before a request) runs at once.
+# orders, level crosses and regime changes, the refresh before a request) runs at once.
 CONVERSATION = ("ASK ", "CHALLENGE ", "ASKED by ", "STANCE ", "IDEA_")
 ON_FIRE = {OnFire.OWNER.value: "owner", OnFire.OWNER_LEAD.value: "owner+lead"}
 LEAD_THREADS = 8
+# Who wakes when spot crosses a DAY_CONTEXT level (the strategist too, in its own wakes).
+LEVEL_WAKES = ("price", "chain")
+
+
+def day_sd(spot: float, atm_iv: float) -> float:
+    """One day's standard deviation of spot in points, from the weekly ATM IV (percent)."""
+    return spot * atm_iv / 100 / math.sqrt(252)
 LEAD_TAPE = ("PX.SPOT", "PX.VWAP", "PX.OR_HIGH", "PX.OR_LOW", "PX.ADX_15M", "PX.FUT_BUILDUP", "OC.PCR_OI",
              "OC.MAX_PAIN", "OC.CALL_WALLS", "OC.PUT_WALLS", "OC.ATM_IV", "VOL.VIX", "VOL.VRP",
              "BR.PCT_ADVANCING", "BR.PCT_ABOVE_VWAP")
@@ -97,6 +112,9 @@ class MeshConfig:
     reply_gap_min: int = 3          # conversation wakes wait until the agent's last call is this old
     lead_every_min: int = 5         # the lead summarises at most this often (sooner for a watch or a request)
     chase_after_min: int = 5        # the lead chases only questions unanswered this long
+    # The case for trading: the desk flat while spot moves this many of a day's SDs (spot x ATM IV
+    # / sqrt(252)) from the last request. run5 sat out +110 points in 30 minutes, 0.54 of an SD.
+    move_sd: float = 0.5
     strategist_timeout_s: float = float(os.environ.get("DESK_STRATEGIST_TIMEOUT_S", "180"))
 
     @classmethod
@@ -158,7 +176,8 @@ class Conductor:
         self._label_pend: dict[str, tuple[Any, int]] = {}      # label -> (new value, minutes held)
         self.position_reasons: list[str] = []
         self.challenge: tuple[str, datetime] | None = None
-        self.offered: list[dict] = []                # the last request's IDEAS rows, with fits
+        self.offered: list[dict] = []                # the last request's IDEAS rows
+        self._case: list[str] = []                   # MOVE / LEVEL reasons while the desk is flat
 
     # --- state kept on the board -----------------------------------------------------------
 
@@ -226,8 +245,12 @@ class Conductor:
                 with self._lock:
                     self.position_reasons.append(f"POSITION {w.position}: invalidation {w.describe()} holds")
         for fid, (old, new) in changes.items():
-            self._note_since(f"{_hhmm(now)} {fid} {old} -> {new}")
+            self._note_since(f"{_hhmm(now)} " + (f"spot crossed {new.lower()} {self.day.describe(fid)}"
+                                                if fid.startswith("LV.") and self.day else f"{fid} {old} -> {new}"))
+        case = self._case_for(values, now, open_ids, changes)
         with self._lock:
+            self._case += [r for r in case if r not in self._case]
+            self._strat_wake += [r for r in case if r not in self._strat_wake]
             self._quiet = quiet
             if quiet:
                 self._wakes, self._strat_wake, self._lead_wake, self._changes = {}, [], [], {}
@@ -241,7 +264,7 @@ class Conductor:
         if opening:
             self.board.put("opening_reads", now.isoformat(timespec="seconds"))
             for s in SPECIALISTS:
-                wakes[s].append("OPENING: your first read of the day against the plan; propose up to 3 watches")
+                wakes[s].append("OPENING: your first read of the day, with DAY_CONTEXT as background; propose up to 3 watches")
         notebooks = self.board.notebooks()
         tried = self.board.get("tried", {})
         read_upto = self.board.get("read_upto", {})       # last board message each agent was shown
@@ -269,8 +292,12 @@ class Conductor:
             elif w.on_fire.startswith("ask:") and w.on_fire[4:] in SPECIALISTS:
                 wakes[w.on_fire[4:]].append(f"ASKED by {w.owner}'s watch {w.id}: {w.note}")
         for fid, (old, new) in changes.items():
-            for s in LABELS.get(fid, SPECIALISTS):
-                wakes[s].append(("SCENARIO " if fid.startswith("SC.") else "REGIME ") + f"{fid} {old} -> {new}")
+            if fid.startswith("LV."):
+                for s in LEVEL_WAKES:
+                    wakes[s].append(f"LEVEL spot crossed {new.lower()} {self.day.describe(fid)}")
+            else:
+                for s in LABELS.get(fid, SPECIALISTS):
+                    wakes[s].append(f"REGIME {fid} {old} -> {new}")
         strat = self._strategist_wakes(now, opening, changes, read_upto.get(STRATEGIST, 0),
                                        notebooks.get(STRATEGIST, {}).get("paused"))
 
@@ -292,13 +319,35 @@ class Conductor:
                 out.woken[STRATEGIST] = list(self._strat_wake)
         return out
 
+    def _case_for(self, values: dict, now: datetime, open_ids: set[str], changes: dict) -> list[str]:
+        """While the desk is flat in the entry window: MOVE when spot has moved `move_sd` of a day's
+        SD from the last request (once per request), LEVEL when it crossed a DAY_CONTEXT level. Each
+        asks the head trader, with the devil arguing FOR a trade, and wakes the strategist."""
+        t = now.time()
+        if open_ids or not self.board.get("first_decision") or not self.cfg.first_decision <= t <= self.cfg.last_decision:
+            return []
+        out = []
+        ref = self.board.get("opus_spot")
+        spot, iv = values.get("PX.SPOT"), values.get("OC.ATM_IV")
+        if ref and all(isinstance(v, (int, float)) and v > 0 for v in (spot, iv)) and self.board.get("move_told") != ref[0]:
+            sd = day_sd(spot, iv)
+            moved = spot - ref[1]
+            if abs(moved) >= self.cfg.move_sd * sd:
+                self.board.put("move_told", ref[0])
+                out.append(f"MOVE: spot {moved:+.2f} points ({moved / sd:+.2f} of a day's SD {sd:.2f}) since the "
+                           f"request at {ref[0]}, desk flat")
+        for fid, (_, new) in changes.items():
+            if fid.startswith("LV.") and self.day:
+                out.append(f"LEVEL: spot crossed {new.lower()} {self.day.describe(fid)}, desk flat")
+        return out
+
     def _strategist_wakes(self, now: datetime, opening: bool, changes: dict, seen: int, paused: bool) -> list[str]:
         """Why the strategist should look this minute (its stance-change wake is added in `work`)."""
         if self.ideas is None or paused or now.time() > self.cfg.last_decision:
             return []
         out = []
         if opening:
-            out.append("OPENING: the desk's first reads and the plan; propose an idea if a setup is clear")
+            out.append("OPENING: the desk's first reads and the day's context; propose an idea if a setup is clear")
         tried = self.board.get("tried", {}).get(STRATEGIST)
         at = self.board.notebook(STRATEGIST).get("at")
         last = max((datetime.fromisoformat(x) for x in (at, tried) if x), default=None)
@@ -315,8 +364,8 @@ class Conductor:
             elif m["to"] == STRATEGIST and m["k"] == "ORDER" and m["say"].upper().startswith(("TASK", "IDEA", "RESET")):
                 out.append(f"{m['say'].split(':')[0].upper()} {m['id']} from {m['f']}")
         for fid, (old, new) in changes.items():
-            if fid.startswith("SC."):
-                out.append(f"SCENARIO {fid} {old} -> {new}")
+            if fid.startswith("LV."):
+                out.append(f"LEVEL spot crossed {new.lower()} {self.day.describe(fid)}")
         for idea in self.ideas.untold(STRATEGIST):
             out.append(f"IDEA_{idea.status} {idea.id}: {idea.reject or idea.history[-1][2]}")
         return out
@@ -392,7 +441,7 @@ class Conductor:
 
     def _label_changes(self, values: dict) -> dict[str, tuple[Any, Any]]:
         """Labels that changed. A regime label counts once it has held for CONFIRM_MIN minutes
-        (it flickered UP/RANGE on a borderline score); scenarios are confirmed by the DayContext."""
+        (it flickered UP/RANGE on a borderline score); level sides are confirmed by the DayContext."""
         raw = {fid: values.get(fid) for fid in LABELS}
         now = dict(self.labels) if self.labels else dict(raw)
         for fid, v in raw.items():
@@ -407,7 +456,7 @@ class Conductor:
             else:
                 self._label_pend[fid] = (v, n)
         if self.day:
-            now.update({f"SC.{k}": v for k, v in self.day.scenario_status().items()})
+            now.update(self.day.level_status())
         prev, self.labels = self.labels, now
         if not prev:
             return {}
@@ -442,6 +491,9 @@ class Conductor:
                         self.watches.set_status(wid, "LIVE" if sub == "APPROVE" else "DROPPED")
                     except (KeyError, ValueError) as exc:
                         self.board.reject("opus", f"order {m['id']}: {exc}", now)
+            elif sub == "PLAN" and agent == "lead":
+                with self._lock:
+                    self._lead_wake.append(f"PLAN ORDER {m['id']} from the head trader: {text}")
             elif sub == "CHALLENGE":
                 with self._lock:
                     self.challenge = (text, now + timedelta(minutes=self.cfg.challenge_delay_min))
@@ -485,6 +537,9 @@ class Conductor:
         packets = {}
         for r in roles:
             p = round_floats(section_packet(market, r))
+            ctx = self.day.context(brief=True) if self.day else None
+            if ctx:
+                p["DAY_CONTEXT"] = round_floats(ctx)
             p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market),
                                                     seen=read_upto.get(r, 0)))
             mine = [[w.id, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note]
@@ -563,9 +618,9 @@ class Conductor:
             "MARKET": {f: v for f, v in self._values(market).items() if f in LEAD_TAPE},
             "DATA_STATUS": (market.get("DATA") or {}).get("STATUS"), "TAPE": tape, "STALE": stale,
             "FAILURES": {s: notebooks[s]["failure"] for s in SPECIALISTS if notebooks.get(s, {}).get("failure")},
-            "THREADS": threads, "DESK_SO_FAR": self.board.desk_so_far(),
+            "THREADS": threads, "DESK_PLAN": self.board.desk_plan(),
             "MANDATES": {s: notebooks.get(s, {}).get("mandate") for s in SPECIALISTS if notebooks.get(s, {}).get("mandate")},
-            "SCENARIOS": self.day.scenario_status() if self.day else {},
+            "DAY_CONTEXT": self.day.context() if self.day else None,
         })
         ideas = self._lead_ideas()
         if ideas:
@@ -590,7 +645,7 @@ class Conductor:
             log.warning("desk lead abstained: %s", exc)
             self.board.reject("lead", str(exc), now)
             return f"ABSTAIN: {exc}"
-        self.board.set_desk_so_far(rep["desk_so_far"], now)
+        self.board.set_desk_plan(rep["desk_plan"], now)
         for u in rep["threads"]:
             self.board.set_thread(u["thread"], status=u["status"], state=u["state"])
         self.board.post("lead", "BRIEF", rep["brief"], now, snap=self.mesh.snap(), to="opus")
@@ -603,6 +658,18 @@ class Conductor:
             except (ThreadLimit, KeyError) as exc:
                 self.board.reject("lead", f"chase dropped: {exc}", now)
         return rep
+
+    def lessons(self, market: dict, now: datetime, eod: dict) -> list[str] | None:
+        """The lead's lessons at the close, from the day's DESK_LOG facts (`eod`) and its last
+        working plan: context for the next mornings, not rules."""
+        packet = round_floats({"TIME": _hhmm(now), "DESK_LOG": eod, "DESK_PLAN": self.board.desk_plan(),
+                               "DAY_CONTEXT": self.day.context() if self.day else None})
+        try:
+            rep = _ask(self.analyst, LESSONS, packet, LeadLessons, None)
+        except AgentOutputError as exc:
+            log.warning("lessons not written: %s", exc)
+            return None
+        return rep.lessons
 
     def _dropped(self, agent: str, dropped: list[str], now: datetime) -> None:
         """What was dropped from an accepted reply, on the board's reject log."""
@@ -622,7 +689,10 @@ class Conductor:
             return position
         if t < self.cfg.first_decision or t > self.cfg.last_decision:
             return None
-        reasons = [f"{k} {a} -> {b}" for k, (a, b) in changes.items() if k in OPUS_LABELS or k.startswith("SC.")]
+        reasons = [f"{k} {a} -> {b}" for k, (a, b) in changes.items() if k in OPUS_LABELS]
+        with self._lock:
+            reasons += self._case
+            self._case = []
         if isinstance(lead, dict) and lead.get("escalate"):
             reasons.append(f"ESCALATE: {lead['escalate']}")
         last = self._last_opus()
@@ -686,17 +756,6 @@ class Conductor:
         return sum(1 for s in SPECIALISTS if not (nb := self.board.notebook(s)).get("failure")
                    and (at := nb.get("at")) and now - datetime.fromisoformat(at) <= fresh)
 
-    def fits_off(self, decision: TraderDecision) -> str | None:
-        """The scenario an ENTER's idea was offered under, if it is no longer ACTIVE."""
-        if decision.action != Action.ENTER or not self.day:
-            return None
-        fits = next((r.get("fits") for r in self.offered if r["id"] == decision.idea_id), None)
-        if fits and fits.startswith("FITS "):
-            sc = fits[5:]
-            if self.day.scenario_status().get(sc) != "ACTIVE":
-                return sc
-        return None
-
     def decide(self, trigger: Trigger, market: dict, ideas: dict[str, dict] | None, open_ids: set[str],
                now: datetime, book: dict | None = None, entries: str | None = None) -> CycleResult:
         """Ask the head trader. `ideas`: for each live idea, whether it can be entered now (True,
@@ -716,7 +775,8 @@ class Conductor:
             if self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
                          older_than=timedelta(minutes=self.cfg.refresh_older_min)) or self.board.get("lead_due"):
                 self._run_lead(market, now, ["REFRESH: the head trader is about to decide"])
-            devil = self._devil(market, rows, now)
+            case = next((r for r in trigger.reasons if r.startswith(("MOVE:", "LEVEL:"))), None)
+            devil = self._devil(market, rows, now, case=case)
             if devil is not None:
                 rows = idea_rows()                    # with the devil's verdict on the idea it attacked
         self.offered = rows
@@ -739,6 +799,9 @@ class Conductor:
 
         self.mesh.record_decision(decision.model_dump(mode="json"), now)
         self.board.put("last_opus", now.isoformat(timespec="seconds"))
+        spot = self._values(market).get("PX.SPOT")
+        if isinstance(spot, (int, float)):
+            self.board.put("opus_spot", [_hhmm(now), spot])          # where MOVE measures from
         with self._kv_lock:
             self.board.put("since", [])
         self.board.put("seen", {s: self.board.notebook(s).get("msg") for s in (*SPECIALISTS, STRATEGIST)})
@@ -759,14 +822,22 @@ class Conductor:
             _journal(result, packet, self.journal_dir, market)
         return result
 
-    def _devil(self, market: dict, rows: list[dict], now: datetime) -> dict | str | None:
+    def _devil(self, market: dict, rows: list[dict], now: datetime, case: str | None = None) -> dict | str | None:
         """The devil attacks the idea the head trader is most likely to take: one it challenged,
         else the most recently armed, else the tracked one closest to arming (most trigger
-        conditions holding, then the longest hold). Its attack goes on the idea's thread."""
+        conditions holding, then the longest hold). Its attack goes on the idea's thread.
+        On a `case` (MOVE or LEVEL while the desk is flat) it argues FOR the live idea that trades
+        the move's direction instead (armed first); with none, the strategist was woken to propose."""
         with self._lock:
             wanted = self.challenge[0] if self.challenge else None
         target = next((r for r in rows if r["id"] == wanted), None)
-        if target is None:
+        if case:
+            up = "+" in case.split("spot ", 1)[1][:2] if case.startswith("MOVE") else "above" in case
+            fits = [r for r in rows if r.get("direction") == ("BULL" if up else "BEAR")]
+            target = max(fits, key=lambda r: (r["status"] == "ARMED", r["since"], r["id"])) if fits else None
+            if target is None:
+                return None
+        elif target is None:
             armed = [r for r in rows if r["status"] == "ARMED"]
             tracked = [r for r in rows if r["status"] == "TRACKED"]
             if armed:
@@ -777,8 +848,8 @@ class Conductor:
         if target is None:
             return None
         p = round_floats(section_packet({**market, "TOP_CANDIDATE": target}, "devil"))
-        p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the idea in TOP_CANDIDATE"],
-                                                values=self._values(market)))
+        wake = [f"CASE FOR: {case}. Argue FOR trading TOP_CANDIDATE now"] if case else ["ATTACK the idea in TOP_CANDIDATE"]
+        p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=wake, values=self._values(market)))
         try:
             dropped: list[str] = []
             view = _ask(self.analyst, f"{RULES}\n\n{ROLES['devil']}", p, ANALYST_SCHEMAS["devil"],
@@ -790,8 +861,8 @@ class Conductor:
             return f"ABSTAIN: {exc}"
         mid = self.mesh.record_view("devil", view, p, now, re=target.get("thread"))
         self.ideas.update(target["id"], devil={"c": view["conviction"], "ref": view["strongest_objection_ref"],
-                                               "msg": mid, "t": _hhmm(now)})
-        return view
+                                               "msg": mid, "t": _hhmm(now), **({"case": "FOR"} if case else {})})
+        return {**view, "case": "FOR"} if case else view
 
     def _desk_view(self, trigger: Trigger, market: dict, rows: list[dict], open_ids: set[str], now: datetime,
                    devil: dict | str | None, book: dict | None = None, entries: str | None = None) -> dict:
@@ -819,8 +890,11 @@ class Conductor:
                        "ENTRIES": entries or "OPEN"},
             # Python's P&L and positions: day P&L against the stop and the target, each position's MTM.
             "BOOK": book,
+            # What the market did while the desk watched: a missed move is a cost too.
+            "MOVE": self._move(market, now),
             "SINCE_YOU_LOOKED": self._since() + self._wall_moves(market, now),
             "DESK": {**desk, "COVERAGE": self.coverage(now)},
+            "DESK_PLAN": self.board.desk_plan(),
             "BRIEF": {"t": brief["t"][11:16], "id": brief["id"], "text": brief["say"]} if brief else None,
             "DEVIL": devil,
             "WATCHES": [[w.id, w.owner, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note] for w in live],
@@ -834,6 +908,24 @@ class Conductor:
         if self.day:
             packet.update(self.day.round_context(set(open_ids)))
         return round_floats(packet)
+
+    def _move(self, market: dict, now: datetime) -> dict | None:
+        """Spot now against the day's first snapshot and the last request, in points and in a day's
+        SD (spot x ATM IV / sqrt(252))."""
+        values = self._values(market)
+        spot, iv = values.get("PX.SPOT"), values.get("OC.ATM_IV")
+        snaps = self.mesh.snapshots
+        if not isinstance(spot, (int, float)) or not isinstance(iv, (int, float)) or iv <= 0:
+            return None
+        sd = day_sd(spot, iv)
+        out = {"DAY_SD_PTS": sd}
+        first = snaps.items[0]["v"].get("PX.SPOT") if snaps and snaps.items else None
+        if isinstance(first, (int, float)):
+            out.update(SINCE_OPEN_PTS=spot - first, SINCE_OPEN_SD=(spot - first) / sd)
+        ref = self.board.get("opus_spot")
+        if ref:
+            out.update(LAST_REQUEST=ref[0], SINCE_LAST_REQUEST_PTS=spot - ref[1], SINCE_LAST_REQUEST_SD=(spot - ref[1]) / sd)
+        return out
 
     def _wall_moves(self, market: dict, now: datetime) -> list[str]:
         last = self._last_opus()
@@ -895,7 +987,7 @@ class Conductor:
                "invalidation": conds(idea.inval_now, "invalidation"),
                "target": conds(idea.target_now, "target") or "none: the family's rule", "why": spec["why"], "by": idea.by,
                "thread": idea.thread, "support": support, "challenge": challenge, "unanswered": unanswered,
-               "devil": idea.devil, "fits": self.day.fits(spec["family"]) if self.day else None,
+               "devil": idea.devil,
                "cand": None if c is None else {
                    "candidate_id": c["candidate_id"], "lots": c["lots"], "net_premium": c["net_premium"],
                    "max_loss": c["max_loss"], "reward_risk": c["reward_risk"], "costs": c["costs"],
@@ -936,9 +1028,9 @@ class Conductor:
         shown = self.board.last_n()
         p = round_floats(section_packet(market, STRATEGIST))
         if self.day:
-            plan = self.day.round_context(set()).get("DAY_PLAN")
-            if plan:
-                p["DAY_PLAN"] = plan
+            ctx = self.day.context()
+            if ctx:
+                p["DAY_CONTEXT"] = ctx
             p["HEAD_TRADER"] = self.day.trader_notes()
         p["IDEAS"] = round_floats(self._strategist_ideas())
         p["DESK"] = round_floats(self.mesh.lens(STRATEGIST, market, SECTIONS[STRATEGIST], wake=reasons, values=values,

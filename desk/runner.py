@@ -1,6 +1,6 @@
 """The desk loop logic, independent of where data comes from.
 
-prepare():       snapshot -> regime -> history sections, plan scenarios and levels (every minute)
+prepare():       snapshot -> regime -> history sections, the day context's levels (every minute)
 track_ideas():   the trade ideas (desk.ideas) every minute: build and re-price them, check their
                  conditions, take an entered idea's target, and follow the shadow book (desk.shadow)
 request():       one head-trader request: the ideas it may enter (only when an entry is possible),
@@ -135,7 +135,8 @@ class Desk:
     # --- entries -------------------------------------------------------------------
 
     def prepare(self, x: Inputs) -> Built:
-        """Snapshot, regime, the live desk's extra sections, and the plan's scenarios and levels."""
+        """Snapshot, regime, the live desk's extra sections, and the day context's levels (where spot
+        is against them, and each live feature's range so far today)."""
         built = build(x, self.regime_cfg)
         self.last_trend, self.is_expiry_day = built.regime.trend, built.is_expiry_day
         self.basis, self.rate = built.forward - built.spot, built.risk_free_rate
@@ -147,7 +148,7 @@ class Desk:
         # The packet is complete: flatten it once for every reader this minute.
         built.flat = flatten(built.market)
         if self.day:
-            self.day.update_scenarios(built.market, x.now, values=built.flat)
+            self.day.update(built.market, x.now, values=built.flat)
         with self.lock:
             self._latest_snapshot = (x, built)
         return built
@@ -312,7 +313,7 @@ class Desk:
         agents = conductor.decide(trigger, built.market, info, self.open_ids(), now, book=self.book(now), entries=block)
         out = CycleOutcome(built, cands, agents, entries=block, offered=offered)
         exec_now = clock() if clock else now + timedelta(seconds=time.monotonic() - started)
-        self.execute(out, offered, exec_now, built, conductor.coverage(exec_now), conductor.fits_off(agents.decision))
+        self.execute(out, offered, exec_now, built, conductor.coverage(exec_now))
         if out.entered:
             idea = self.ideas.get(out.entered.idea) if self.ideas and out.entered.idea else None
             conductor.position_watches(agents.decision, out.entered.cand.candidate_id, built.market, exec_now,
@@ -322,10 +323,10 @@ class Desk:
         return out
 
     def execute(self, out: CycleOutcome, offered: dict[str, Candidate], now: datetime, built: Built,
-                coverage: int | None = None, fits_off: str | None = None) -> None:
+                coverage: int | None = None) -> None:
         """Carry out the head trader's decision. An ENTER needs `coverage` (fresh specialist
-        reads) of at least MIN_COVERAGE, a scenario it was offered under still on, and a net
-        premium that has not moved more than the re-price tolerance since it was offered."""
+        reads) of at least MIN_COVERAGE and a net premium that has not moved more than the
+        re-price tolerance since it was offered. The day context never blocks an entry."""
         d = out.agents.decision
         with self.lock:
             # Idea mutations use their own shared database lock. Hold it through the fill
@@ -347,8 +348,6 @@ class Desk:
                         out.blocked = "idea is no longer armed with the offered candidate"
                     elif coverage is not None and coverage < MIN_COVERAGE:
                         out.blocked = f"only {coverage} of 4 specialists have a fresh read (need {MIN_COVERAGE})"
-                    elif fits_off:
-                        out.blocked = f"scenario {fits_off} it was offered under is no longer active"
                     elif latest and (health_issue := self._snapshot_issue(*latest, now)):
                         out.blocked = health_issue
                     elif latest and latest[1].regime.event_risk and cand.strategy in set(self.regime_cfg.get("short_premium", ("S1", "S2", "S4"))):

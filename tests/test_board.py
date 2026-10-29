@@ -80,11 +80,11 @@ def test_inbox_drops_threads_already_read_unless_a_question_is_owed(tmp_path):
 def test_notebooks_and_summary_survive_a_restart(tmp_path):
     b = board(tmp_path)
     b.save_notebook("price", {"stance": "BULL", "c": "MED"}, at("10:00"))
-    b.set_desk_so_far("Quiet open.", at("10:00"))
+    b.set_desk_plan({"story": "Quiet open.", "items": []}, at("10:00"))
     b.reject("vol", "numbers not present in packet", at("10:00"))
     b.close()
     b = board(tmp_path)
-    assert b.notebook("price") == {"stance": "BULL", "c": "MED"} and b.desk_so_far() == "Quiet open."
+    assert b.notebook("price") == {"stance": "BULL", "c": "MED"} and b.desk_plan()["story"] == "Quiet open."
     assert b.rejects()[0]["agent"] == "vol" and b.notebook("chain") == {}
     assert board(tmp_path / "other", day=NOW.date().replace(day=29)).notebook("price") == {}
 

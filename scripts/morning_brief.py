@@ -1,9 +1,9 @@
-"""Write the day plan the desk's agents carry through the next session.
+"""Write the day context the desk's agents start the next session with (guidance, not rules).
 
 Usage:  python -m scripts.morning_brief [--days 4] [--no-llm] [--packet data/briefs/2026-10-29.json]
 Best run around 08:45 IST, after NSE's evening participant-wise OI file is out.
 Writes data/briefs/<date>.json (the full Python packet, for drill-down) and
-data/briefs/<date>.plan.json (the compact plan the desk injects into every round).
+data/briefs/<date>.plan.json (the compact day context the desk injects into every round).
 Opus is reached through BRIEF_BACKEND (default claude_code: headless `claude -p`).
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from datetime import date
 from pathlib import Path
 
 
-from desk.agents.daycontext import yesterday_summary
+from desk.agents.daycontext import desk_history
 from desk.agents.validator import AgentOutputError
 from desk.brief.collect import collect
 from desk.brief.features import build_packet
@@ -52,8 +52,8 @@ def main() -> int:
         finally:
             client.close()
         packet = build_packet(x, load_regime_config(), days=args.days)
-        packet["DESK_YESTERDAY"] = yesterday_summary(store / "desk" / "trader_state",
-                                                     date.fromisoformat(packet["CALENDAR"]["BRIEF_FOR"]))
+        packet["DESK_HISTORY"] = desk_history(store / "desk" / "trader_state",
+                                              date.fromisoformat(packet["CALENDAR"]["BRIEF_FOR"]))
 
     stem = packet["CALENDAR"]["BRIEF_FOR"]
     (out_dir / f"{stem}.json").write_text(compact(packet))

@@ -35,7 +35,7 @@ FREE_INTEGERS = set(range(0, 11))
 # Optional parts of a reply: a fault in one drops that item, not the reply (`dropped` mode).
 OPTIONAL_LISTS = ("post", "watches", "hypotheses", "chase", "threads", "kill")
 # Sections a watch cannot use: they are not in the per-minute snapshot Python checks.
-NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "IDEAS", "TRADER_STATE", "DAY_PLAN",
+NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "IDEAS", "TRADER_STATE", "DAY_CONTEXT", "DESK_PLAN", "MOVE",
                  "VIEW", "HEAD_TRADER")
 
 
@@ -84,7 +84,10 @@ def foreign_numbers(text: str, allowed: set[float]) -> list[str]:
 def _free_text_fields(obj: BaseModel) -> list[str]:
     d = obj.model_dump()
     texts = [v for k, v in d.items() if k in ("rationale", "thesis", "invalidation", "working_view", "watch",
-                                              "desk_so_far", "brief", "escalate") and isinstance(v, str)]
+                                              "brief", "escalate") and isinstance(v, str)]
+    texts += d.get("lessons") or []
+    if d.get("desk_plan"):
+        texts += [d["desk_plan"]["story"], *(i["note"] for i in d["desk_plan"]["items"])]
     texts += [n["say"] for n in (d.get("post") or []) + (d.get("chase") or [])]
     texts += [h["text"] for h in d.get("hypotheses") or []]
     texts += [w["note"] for w in d.get("watches") or [] if isinstance(w, dict)]
@@ -281,7 +284,7 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
 
 
 # Core free text: a number not in the packet is redacted here rather than costing the read.
-REDACT_FIELDS = ("rationale", "desk_so_far", "brief", "escalate")
+REDACT_FIELDS = ("rationale", "brief", "escalate")
 
 
 def _redact(obj: BaseModel, allowed: set[float], dropped: list[str]) -> BaseModel:
@@ -313,6 +316,13 @@ def _redact(obj: BaseModel, allowed: set[float], dropped: list[str]) -> BaseMode
                 update[f] = ok or (None if f == "hypotheses" else [])
     if getattr(obj, "watches", None):
         update["watches"] = [w.model_copy(update={"note": scrub(w.note, "watch note")}) for w in obj.watches]
+    if getattr(obj, "desk_plan", None):
+        plan = obj.desk_plan
+        update["desk_plan"] = plan.model_copy(update={
+            "story": scrub(plan.story, "desk_plan story"),
+            "items": [i.model_copy(update={"note": scrub(i.note, f"desk_plan {i.id}")}) for i in plan.items]})
+    if getattr(obj, "lessons", None):
+        update["lessons"] = [scrub(x, "lesson") for x in obj.lessons]
     if getattr(obj, "threads", None):
         update["threads"] = [t.model_copy(update={"state": scrub(t.state, "thread state")}) for t in obj.threads]
     if getattr(obj, "idea", None):

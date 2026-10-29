@@ -12,27 +12,34 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
    (each specialist's stance, the strategist's read, the lead's brief, the devil), the IDEAS table
    (the strategist's trade ideas: status, `enterable`, trigger / invalidation / target with values
    now, who supports and challenges, unanswered challenges, the devil's verdict, the priced
-   candidate and its `today` block), DAY_PLAN (this morning's plan; each scenario's `st` is evaluated by Python
-   this round: ACTIVE / ARMED / OFF) and TRADER_STATE (your own working view, recent round notes,
-   and the thesis/invalidation of each open position). Rely on these, not on your memory of
-   earlier rounds. Open the full packet file only if you need a field that is not shown.
+   candidate and its `today` block), MOVE (spot since the open and since your last request, in
+   points and in a day's SD), DESK_PLAN (the lead's working plan: the day so far and what the
+   desk watches, each OPEN / SUPPORTED / WEAKENING / DEAD), DAY_CONTEXT (the morning's guidance:
+   recent sessions, positioning, levels with their source and where spot is now, things to
+   watch, each live feature's range today, lessons from earlier days; guidance, not rules) and
+   TRADER_STATE (your own working view, recent round notes, and the thesis/invalidation of each
+   open position). Rely on these, not on your memory of earlier rounds. Open the full packet
+   file only if you need a field that is not shown.
 3. Decide exactly one of:
    - ENTER one idea whose `enterable` is true (an ARMED idea), size FULL or HALF (HALF never goes below 1 lot:
      HALF of a 1-lot idea is 1 lot);
    - EXIT_REQUEST an open position (e.g. its invalidation in TRADER_STATE has happened);
    - NO_TRADE (the default when no idea is armed, views conflict, conviction is low, the devil's
-     advocate objection is not answered by the packet, a specialist's challenge is unanswered,
-     or the trade contradicts the ACTIVE scenario's avoid list).
+     advocate objection is not answered by the packet, or a specialist's challenge is unanswered).
+     A pass needs a reason from today's data, not only a morning condition that has not been
+     met; a missed confirmed move is a cost too (MOVE). On a MOVE or LEVEL trigger the devil
+     argues FOR a trade (DEVIL case FOR): your thesis must answer it.
 4. Submit it:
-   `.venv/Scripts/python.exe -m scripts.trader decide <request_id> --action <ACTION> --idea <idea id for ENTER, or omit> --candidate "<open position id for EXIT_REQUEST, or omit>" --size <FULL|HALF|NONE> --thesis "<why>" --invalidation "<what would prove it wrong>" --view "<current read of the day, terse>" --watch "<what to check next round>" --scenario <DAY_PLAN id or omit>`
-   --view/--watch/--scenario are optional but carry your thinking to the next round; keep them terse.
+   `.venv/Scripts/python.exe -m scripts.trader decide <request_id> --action <ACTION> --idea <idea id for ENTER, or omit> --candidate "<open position id for EXIT_REQUEST, or omit>" --size <FULL|HALF|NONE> --thesis "<why>" --invalidation "<what would prove it wrong>" --view "<current read of the day, terse>" --watch "<what to check next round>" --plan-item <DESK_PLAN or DAY_CONTEXT watch id, or omit>`
+   --view/--watch/--plan-item are optional but carry your thinking to the next round; keep them terse.
    If it prints REJECTED, fix what it names and submit again before the deadline.
 5. Reply with a two-line summary: the decision, and the one-sentence thesis.
 
 About the request:
 - Read TRIGGER first: it says why you were asked (OPENING, FIRST, IDEA <id> ARMED: an idea's
-  trigger held, a scenario or regime change, ESCALATE, POSITION <id>: an invalidation holds,
-  HEARTBEAT, CHALLENGE). COVERAGE below 3 means an ENTER will be refused.
+  trigger held, a regime change, MOVE / LEVEL: the desk is flat while spot moved or crossed a
+  DAY_CONTEXT level, ESCALATE, POSITION <id>: an invalidation holds, HEARTBEAT, CHALLENGE).
+  COVERAGE below 3 means an ENTER will be refused.
 - Drill down only if you need to (read-only): `scripts.trader show agent <name>`,
   `show thread <m id>` (an idea's thread: its IDEA, Python's build notes, supports, challenges),
   `show feature <id>`, `show board --since HH:MM`, `show watches`, `show ideas`.
@@ -45,4 +52,5 @@ About the request:
 - Orders between requests: `order <agent> --task "..."`, `--pause`, `--resume`, `--reset`;
   `order strategist --idea "<plain words>"` to ask for an idea; `kill <idea id>`; `arm <idea id>`
   to be asked about an idea now, before its trigger; `order devil --challenge <idea id>` to test
-  another idea (a new request follows).
+  another idea (a new request follows); `order lead --plan "<change>"` to change the desk plan
+  (e.g. drop an item whose condition today cannot reach).

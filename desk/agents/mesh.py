@@ -6,7 +6,9 @@ lens()    the DESK section added to an agent's packet on every call:
             NOTEBOOK           its own stance, conviction, hypotheses and last review time
             SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now]
             TAPE               every other analyst's latest stance: [stance, conviction, time, msg id, view]
-            DESK_SO_FAR        the lead's running summary of the day
+            DESK_PLAN          the lead's working plan: the day so far and what the desk watches
+            MY_RECORD          the agent's own calls today, each with spot (and VIX for vol) then
+                               and now, so it can judge its record itself
             INBOX              open threads it is in; each ref printed as [value then, value now]
 record_*  after the call: the review becomes a CLAIM on the board and updates the notebook;
           the agent's own posts (ASK, CHALLENGE, ...) go on the board; rejects are logged.
@@ -31,6 +33,9 @@ log = logging.getLogger(__name__)
 CHANGES_KEPT = 20
 SKIP_IN_CHANGES = ("HIST_", "DATA", "DESK")
 MSG_ID = re.compile(r"^m\d+$")
+RECORD_KEPT = 8
+# What MY_RECORD shows with each call: spot for everyone, VIX too for the vol seat.
+RECORD_FEATURES = {"vol": ("PX.SPOT", "VOL.VIX"), None: ("PX.SPOT",)}
 
 
 def _scalar(v: Any) -> Any:
@@ -85,9 +90,12 @@ class Mesh:
                     if a != role and a in STANCE and n.get("failure")}
         if failures:
             out["FAILURES"] = failures
-        summary = self.board.desk_so_far()
-        if summary:
-            out["DESK_SO_FAR"] = summary
+        record = self.record(role, nb)
+        if record:
+            out["MY_RECORD"] = record
+        plan = self.board.desk_plan()
+        if plan:
+            out["DESK_PLAN"] = plan
         inbox = []
         for th in self.board.inbox(role, seen=seen):
             for m in th.get("msgs", []):
@@ -158,6 +166,7 @@ class Mesh:
         nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"),
                    "at": now.isoformat(timespec="seconds"), "review": snap,
                    "msg": mid, "view": _first_sentence(view["rationale"])})
+        nb["log"] = (nb.get("log", []) + [[now.strftime("%H:%M"), stance, view["conviction"], snap]])[-RECORD_KEPT:]
         if view.get("hypotheses") is not None:
             nb["hyp"] = [[h["text"], h["kill_ref"]] for h in view["hypotheses"]]
         self.board.save_notebook(role, nb, now)
@@ -168,6 +177,32 @@ class Mesh:
             except (ThreadLimit, KeyError) as exc:
                 self.board.reject(role, f"post dropped: {exc}", now)
         return mid
+
+    def record(self, role: str, nb: dict | None = None) -> dict | None:
+        """MY_RECORD: the agent's last calls today with the record features then, and now. No score:
+        the agent judges its own record (run5: price was BULL and right 9 times, every time LOW,
+        because it never saw what followed its calls)."""
+        nb = nb if nb is not None else self.board.notebook(role)
+        if not nb.get("log") or not self.snapshots or not self.snapshots.latest:
+            return None
+        feats = RECORD_FEATURES.get(role, RECORD_FEATURES[None])
+
+        def at(sid):
+            snap = self.snapshots.get(sid) if sid else None
+            return [_round(_scalar(snap["v"].get(f))) if snap else None for f in feats]
+        latest = self.snapshots.latest
+        return {"COLS": ["t", "stance", "c", *feats],
+                "CALLS": [[t, stance, c, *at(sid)] for t, stance, c, sid in nb["log"]],
+                "NOW": [latest["t"].strftime("%H:%M"), *at(latest["id"])]}
+
+    def calls(self) -> dict[str, list]:
+        """Every agent's calls today with the record features then, for the DESK_LOG."""
+        out = {}
+        for role, nb in sorted(self.board.notebooks().items()):
+            rec = self.record(role, nb)
+            if rec:
+                out[role] = {"cols": rec["COLS"], "calls": rec["CALLS"]}
+        return out
 
     def record_abstain(self, role: str, reason: str, now: datetime) -> None:
         nb = self.board.notebook(role)

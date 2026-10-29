@@ -232,7 +232,7 @@ class Office:
         packet = json.loads(user.split("\n\nYour previous reply")[0])
         if "desk lead (chief of staff)" in system:
             self.calls.append(("lead", packet))
-            return json.dumps({"desk_so_far": "Quiet.", "threads": [], "brief": "Nothing new.", "escalate": None,
+            return json.dumps({"desk_plan": {"story": "Quiet.", "items": []}, "threads": [], "brief": "Nothing new.", "escalate": None,
                                "chase": []})
         if "Role: strategist" in system:
             self.calls.append(("strategist", packet))
@@ -434,7 +434,7 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
                               "trigger": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}]}}
             return json.dumps(reply)
         if "desk lead (chief of staff)" in system:
-            return json.dumps({"desk_so_far": "Up day.", "threads": [], "brief": "Desk leans up.", "escalate": None,
+            return json.dumps({"desk_plan": {"story": "Up day.", "items": []}, "threads": [], "brief": "Desk leans up.", "escalate": None,
                                "chase": []})
         return base(system, user, schema)
 
