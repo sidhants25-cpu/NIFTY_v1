@@ -78,6 +78,7 @@ class MeshConfig:
     stop: time = time(15, 15)
     heartbeat_open_min: int = 15
     heartbeat_min: int = 30
+    strategist_heartbeat_min: int = 30
     opus_every_min: int = 30
     opus_gap_min: int = 5
     refresh_older_min: int = 10
@@ -280,6 +281,11 @@ class Conductor:
         out = []
         if opening:
             out.append("OPENING: the desk's first reads and the plan; propose an idea if a setup is clear")
+        tried = self.board.get("tried", {}).get(STRATEGIST)
+        at = self.board.notebook(STRATEGIST).get("at")
+        last = max((datetime.fromisoformat(x) for x in (at, tried) if x), default=None)
+        if not opening and (last is None or now - last >= timedelta(minutes=self.cfg.strategist_heartbeat_min)):
+            out.append("HEARTBEAT")
         threads = {i.thread for i in self.ideas.live() if i.by == STRATEGIST and i.thread}
         for m in self.board.messages(after=seen):
             if m["f"] == STRATEGIST:
@@ -406,8 +412,16 @@ class Conductor:
         with self._run_lock:
             if older_than is not None:
                 nbs = self.board.notebooks()
-                wakes = {s: r for s, r in wakes.items() if not nbs.get(s, {}).get("paused")
-                         and (not nbs.get(s, {}).get("at") or now - datetime.fromisoformat(nbs[s]["at"]) >= older_than)}
+                tried = self.board.get("tried", {})
+                def needs_refresh(s):
+                    nb = nbs.get(s, {})
+                    if nb.get("paused"):
+                        return False
+                    if nb.get("failure"):
+                        last = tried.get(s) or nb["failure"].get("at")
+                        return not last or now - datetime.fromisoformat(last) >= older_than
+                    return not nb.get("at") or now - datetime.fromisoformat(nb["at"]) >= older_than
+                wakes = {s: r for s, r in wakes.items() if needs_refresh(s)}
             return self._run_locked(wakes, market, now)
 
     def _run_locked(self, wakes: dict[str, list[str]], market: dict, now: datetime) -> dict[str, dict | str]:
@@ -480,7 +494,7 @@ class Conductor:
             nb = notebooks.get(s, {})
             at = datetime.fromisoformat(nb["at"]) if nb.get("at") else None
             tape[s] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
-            if at is None or now - at > stale_after:
+            if nb.get("failure") or at is None or now - at > stale_after:
                 stale.append(s)
         threads = []
         for th in self.board.threads()[-LEAD_THREADS:]:
@@ -496,6 +510,7 @@ class Conductor:
             # The desk tape: what the lead's notes and chases may cite besides messages.
             "MARKET": {f: v for f, v in self._values(market).items() if f in LEAD_TAPE},
             "DATA_STATUS": (market.get("DATA") or {}).get("STATUS"), "TAPE": tape, "STALE": stale,
+            "FAILURES": {s: notebooks[s]["failure"] for s in SPECIALISTS if notebooks.get(s, {}).get("failure")},
             "THREADS": threads, "DESK_SO_FAR": self.board.desk_so_far(),
             "MANDATES": {s: notebooks.get(s, {}).get("mandate") for s in SPECIALISTS if notebooks.get(s, {}).get("mandate")},
             "SCENARIOS": self.day.scenario_status() if self.day else {},
@@ -600,8 +615,8 @@ class Conductor:
     def coverage(self, now: datetime) -> int:
         """Specialists with a non-abstained read less than `fresh_min` minutes old."""
         fresh = timedelta(minutes=self.cfg.fresh_min)
-        return sum(1 for s in SPECIALISTS if (at := self.board.notebook(s).get("at"))
-                   and now - datetime.fromisoformat(at) <= fresh)
+        return sum(1 for s in SPECIALISTS if not (nb := self.board.notebook(s)).get("failure")
+                   and (at := nb.get("at")) and now - datetime.fromisoformat(at) <= fresh)
 
     def fits_off(self, decision: TraderDecision) -> str | None:
         """The scenario an ENTER's idea was offered under, if it is no longer ACTIVE."""
@@ -668,7 +683,7 @@ class Conductor:
                 self.challenge = None
             self.pending = [r for r in self.pending if r not in trigger.reasons
                             and not r.startswith(("FIRST", "HEARTBEAT"))]
-        views: dict[str, dict | str] = {s: nb for s, nb in self.board.notebooks().items() if s in SPECIALISTS}
+        views: dict[str, dict | str] = {s: nb for s, nb in self.board.notebooks().items() if s in SPECIALISTS and nb.get("stance")}
         if devil is not None:
             views["devil"] = devil
         result = CycleResult(now, views, decision, overridden, {"trader": packet_hash(packet)})
@@ -717,7 +732,8 @@ class Conductor:
             desk[s] = {"stance": nb.get("stance"), "c": nb.get("c"), "t": nb.get("t"),
                        "changed": nb.get("msg") != seen.get(s), "view": nb.get("view"),
                        **({"mandate": nb["mandate"]} if nb.get("mandate") else {}),
-                       **({"paused": True} if nb.get("paused") else {})}
+                       **({"paused": True} if nb.get("paused") else {}),
+                       **({"failure": nb["failure"]} if nb.get("failure") else {})}
         strategist = notebooks.get(STRATEGIST, {})
         if strategist.get("t"):
             desk[STRATEGIST] = {"c": strategist.get("c"), "t": strategist.get("t"), "view": strategist.get("view"),

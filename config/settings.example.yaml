@@ -34,6 +34,7 @@ feed:
 mesh:                          # the agent mesh (desk.agents.conductor): who is woken when
   heartbeat_min: 30              # a specialist reviews at least this often (15 until settle_until)
   heartbeat_open_min: 15
+  strategist_heartbeat_min: 30   # retry a strategist read after this interval, including abstentions
   settle_until: "10:15"
   opus_every_min: 30             # the head trader is asked at least this often
   opus_gap_min: 5                # and at most this often, except for position events
