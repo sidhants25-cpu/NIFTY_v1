@@ -30,7 +30,7 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
-from desk.card import SESSION_MIN_PER_YEAR
+from desk.card import SESSION_MIN_PER_YEAR, manage
 from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, own_target, profit_level
 from desk.ideas import build as build_idea
 from desk.ideas import menu as idea_menu
@@ -234,7 +234,7 @@ class Desk:
         if self.shadow:
             flat = self.gate.must_be_flat(now)
             moved = {t.id for t in self.shadow.update(now, built.flat,
-                                                      lambda p: self.exit_reason(p, now, built.spot, flat), flat)}
+                                                      lambda p: self.exit_action(p, now, built.spot, flat), flat)}
             for t in self.shadow.all():
                 if t.src == "IDEA" and (not t.closed or t.id in moved):
                     self.ideas.update(t.ref, shadow=t.summary())
@@ -246,7 +246,8 @@ class Desk:
         own = own_target(cand.strategy, idea.spec)
         level = profit_level(cand)[1] if cand.strategy in DEBIT_SPREADS and not idea.spec["target"] else None
         t = self.shadow.open("IDEA", idea.id, cand, now, inval=frozen_conditions(idea.spec["invalidation"], idea.frozen),
-                             target=frozen_conditions(idea.spec["target"], idea.frozen), own_target=own, target_pnl=level)
+                             target=frozen_conditions(idea.spec["target"], idea.frozen), own_target=own, target_pnl=level,
+                             card=cand.card)
         if t:
             self.ideas.update(idea.id, shadow=t.summary())
 
@@ -572,7 +573,7 @@ class Desk:
         return pos.last_mtm
 
     def _manage_exits(self, now: datetime, spot: float | None) -> list[Position]:
-        closed = []
+        closed, changed = [], False
         self.state.unrealized = sum(self._mark(p) for p in self.broker.open)
         was_halted = self.state.halted_reason
         halted = self.gate.update_kill_switch(self.state)
@@ -584,21 +585,55 @@ class Desk:
                     continue
                 log.error("%s: forced exit pending usable quotes; position remains unresolved", pos.cand.candidate_id)
                 continue
-            reason = self.exit_reason(pos, now, spot, flat)
+            action = self.exit_action(pos, now, spot, flat)
             if halted and flat:
-                reason = f"kill switch: {halted}"
-            if reason:
+                action = ("CLOSE", f"kill switch: {halted}")
+            if action is None:
+                continue
+            kind, reason = action
+            if kind == "CLOSE":
                 closed.append(self._close(pos, now, reason))
-        if closed or halted != was_halted:
+            elif kind == "BOOK":
+                self._book(pos, math.ceil(pos.lots / 2), now, reason)
+                changed = True
+            else:                                   # T1 on one lot: the stop is at breakeven
+                self.state.release_stop(pos.cand.candidate_id)
+                if pos.idea and self.ideas:
+                    self.ideas.note(pos.idea, reason, now)
+                changed = True
+        if closed or changed or halted != was_halted:
             self._save(now)
         self.state.unrealized = sum(self._mark(p) for p in self.broker.open)
         return closed
 
+    def exit_action(self, pos: Position, now: datetime, spot: float | None, flat: bool) -> tuple[str, str] | None:
+        """What to do with one position (real or shadow) now: ("CLOSE" | "BOOK" | "T1", reason) or
+        None. A position with a Trade Card is managed by it (desk.card.manage: the thesis stop, the
+        backstop, T1, the trail, T2, the time limit); one without (the grid's) by the playbook."""
+        if pos.card:
+            if flat:
+                return "CLOSE", "time: forced flat"
+            return manage(pos.card, pos.lots, pos.mtm(self.quote), spot, (now - pos.opened_at).total_seconds() / 60)
+        reason = self.exit_reason(pos, now, spot, flat)
+        return ("CLOSE", reason) if reason else None
+
     def exit_reason(self, pos: Position, now: datetime, spot: float | None, flat: bool) -> str | None:
-        """The playbook's exit rules for one position (real or shadow), or None to hold."""
+        """The playbook's exit rules for a position without a Trade Card, or None to hold."""
         short_delta = self._short_delta(pos, now, spot) if pos.cand.strategy == "S1" else None
         return exit_signal(pos, self.quote, now, force_flat=flat, short_strike_delta=short_delta,
                            trend_invalidated=self._trend_invalidated(pos), spot=spot)
+
+    def _book(self, pos: Position, lots: int, now: datetime, reason: str) -> Position:
+        """Book part of a position at T1: realised now, the rest runs with its stop at breakeven."""
+        part = self.broker.reduce(pos, lots, now, reason)
+        self.state.record_partial(pos.cand.candidate_id, part.pnl, pos.lots / (pos.lots + lots))
+        pos.card["lots"] = pos.lots
+        if pos.idea and self.ideas:
+            self.ideas.note(pos.idea, f"{reason}: booked {lots} lots, net {part.pnl:.2f}; {pos.lots} run", now)
+        log.info("BOOK %s x%d (%s) net %.0f, %d lots run", pos.cand.candidate_id, lots, reason, part.pnl, pos.lots)
+        if self.journal_dir:
+            self._journal_trade(part)
+        return part
 
     def _short_delta(self, pos: Position, now: datetime, spot: float | None) -> float | None:
         """Largest |delta| of the short legs, solved locally from the live quote."""

@@ -154,11 +154,10 @@ fails on the MENU fails as an idea too: do not propose it.
 An idea (field "idea", at most one per reply):
 - thesis (BREAKOUT_UP, BREAKOUT_DOWN, FADE_UP, FADE_DOWN, PIN, VOL_UP, VOL_DOWN), family and
   direction. S6 long call or put (BULL: BUY one CE; BEAR: BUY one PE; within 2 strikes of
-  OC.ATM_STRIKE): the most per Nifty point for a fast move, but it pays full time decay; its
-  exits are fixed: 35% of the premium lost, 30 minutes without profit, or the trend label
-  turning against it. S3/S7 debit spread (BULL: BUY and SELL calls; BEAR: puts).
+  OC.ATM_STRIKE): the most per Nifty point for a fast move, but it pays full time decay, so its
+  card gives it 30 minutes. S3/S7 debit spread (BULL: BUY and SELL calls; BEAR: puts).
   S4 credit spread (BULL: SELL and BUY puts; BEAR: calls). S1 iron condor or S2 iron fly
-  (NEUTRAL; a condor's credit at least a quarter of its widest wing). S5 long straddle or
+  (NEUTRAL). S5 long straddle or
   strangle (LONG_VOL: BUY a call and a put).
   Python prices every idea per lot with a Trade Card: the stop (your invalidation where it is a
   PX.SPOT level, else the normal move), what a lot loses there, T1 and T2, and the win rate the
@@ -174,8 +173,8 @@ An idea (field "idea", at most one per reply):
   is fixed at its strike on the idea's first build (IDEAS walls).
 - trigger (0 to 3 conditions; all holding for 2 minutes puts the idea to the head trader; empty
   = at once), invalidation (1 to 3; all holding for 2 minutes kills it, and after an entry puts
-  an exit review to the head trader), target (0 to 3; all holding takes the profit; empty = the
-  family's rule: S3/S7 the P&L after a one-SD move, S6 half the premium gained).
+  an exit review to the head trader), target (0 to 3; all holding takes the profit). A PX.SPOT
+  level in the invalidation becomes the card's stop and one in the target its T1.
   A condition is {feature, op (< or >), threshold}: threshold a feature id of the same kind (a
   price level against a price level, PX.SPOT > PX.VWAP; a % against a %), or a number copied
   from the packet. Python drops a feature-vs-feature condition whose two values are more than 3
@@ -250,10 +249,13 @@ What the packet holds (all Python's):
   `today`: PNL_PER_PT (rupees per Nifty point), P&L at the flat with spot unchanged (time
   decay and costs) and SD_PTS up or down, POP_PCT (chance of a profit at the flat), and
   TARGET / STOP in rupees with the spot move each needs (null: out of reach today). max_loss
-  is the expiry worst case per lot (capped, for a stop that cannot be executed). After an entry the idea's invalidation is
-  watched (an exit review comes to you) and its target takes the profit; for S3/S7 without a
-  target the profit level is today.PNL_UP_1SD (BULL) or PNL_DOWN_1SD (BEAR); for S6 (one
-  bought call or put) without a target it is today.TARGET, and today.STOP is its premium stop.
+  is the expiry worst case per lot (capped, for a stop that cannot be executed).
+  After an entry Python runs the card at once, every 10 seconds: spot through the stop closes
+  it (a loss of 1.5 times the planned one too); at T1 it books half the lots (rounded up) and
+  moves the stop to breakeven; the rest closes at T2, at breakeven, or when it gives back 40%
+  of its peak; not in profit by the time limit, it closes. The idea's invalidation conditions
+  put an exit review to you, and its target conditions take the profit. BOOK.OPEN shows what
+  each open trade still risks at its stop.
 - MARKET: every feature of the minute (cite by id, e.g. PX.SPOT; inval conditions use them).
 - WATCHES: live and proposed tripwires [id, owner, feature, op, threshold, status, note].
 - DAY_CONTEXT: the morning's guidance, written before the open: recent sessions, positioning

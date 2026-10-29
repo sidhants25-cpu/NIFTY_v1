@@ -470,16 +470,33 @@ def test_shadow_book_fills_like_the_broker_and_exits_on_the_ideas_conditions(tmp
                                                        else quotes[l.instrument_key][0] - slip) for l in cand.legs}
     assert sb.open("IDEA", "i1", cand, at("10:01")) is None                      # one open trade per idea
     grid = sb.open("GRID", cand.candidate_id, cand, at("10:01"))
-    hold = lambda p: None                                                          # no playbook exit fires
+    hold = lambda p: None                                                          # no exit fires
     below = {"PX.SPOT": 25400.0, "PX.VWAP": 25480.0}
     assert sb.update(at("10:02"), below, hold, flat=False) == []
     [closed] = sb.update(at("10:03"), below, hold, flat=False)
     assert closed.id == t.id and closed.reason == "idea invalidation holds" and closed.pnl < 0
-    [flat] = sb.update(at("15:15"), below, lambda p: "time: forced flat", flat=True)
+    [flat] = sb.update(at("15:15"), below, lambda p: ("CLOSE", "time: forced flat"), flat=True)
     assert flat.id == grid.id and flat.reason == "time: forced flat"
     lines = sb.summary({"i1": {"thesis": "BREAKOUT_UP"}})
     assert lines[0].startswith("BREAKOUT_UP i1 armed 10:00, shadow -") and lines[1].startswith("grid S3 10:01")
     assert lines[-1].startswith("ideas net -") and "grid net" in lines[-1]
+
+
+def test_a_shadow_trade_books_at_t1_like_a_position(tmp_path, costs):
+    chain = synthetic_chain()
+    quotes = {r.instrument_key: (r.bid, r.ask) for r in chain.itertuples()}
+    sb = ShadowBook(tmp_path / "desk.db", NOW.date(), costs, lambda k: quotes[k])
+    cand, _ = build(spec(), chain, VALUES, ctx(), costs, "2026-11-03")
+    t = sb.open("IDEA", "i1", cand.resized(3, costs), at("10:00"), card=cand.card)
+    actions = iter([("BOOK", "T1: book 2 of 3 lots"), ("CLOSE", "trail")])
+    sb.update(at("10:01"), {}, lambda p: next(actions), flat=False)
+    [t] = sb.open_trades()
+    assert t.lots == 1 and t.booked != 0 and t.card["direction"] == "BULL"
+    [closed] = sb.update(at("10:02"), {}, lambda p: next(actions), flat=False)
+    # At unchanged quotes each part loses the spread and its charges: the trade's P&L is the
+    # booked part's plus the last lot's, so it is below the booked part alone.
+    assert closed.reason == "trail" and closed.booked < 0 and closed.pnl < closed.booked
+    assert closed.pnl - closed.booked == pytest.approx(closed.booked / 2, rel=0.25)     # 1 lot vs 2 lots
 
 
 def test_own_target_replaces_the_out_of_reach_expiry_target(costs):

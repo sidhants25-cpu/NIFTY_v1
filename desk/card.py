@@ -181,3 +181,58 @@ def price(card: TradeCard, cand: Candidate, ctx: Context, costs: dict, per_lot_l
         card.win_rate_needed = round(100 * card.loss_at_stop / (card.loss_at_stop + card.gain_t1), 1)
     card.issues = issues
     return card
+
+
+# --- managing a live trade by its card ---------------------------------------------------
+
+TRAIL_GIVEBACK = 0.40      # after T1, the rest closes when it gives back this share of its peak profit
+BACKSTOP_MULT = 1.5        # closed at once if a loss reaches this many times the planned loss at the stop
+
+
+def _crossed(spot: float | None, level: float | None, up: bool) -> bool:
+    return spot is not None and level is not None and (spot >= level if up else spot <= level)
+
+
+def manage(card: dict, lots: int, pnl: float, spot: float | None, minutes_open: float) -> tuple[str, str] | None:
+    """What the card says to do with a live trade now, Python's automatic exits:
+      ("CLOSE", reason)  the thesis stop, the backstop, T2, the breakeven stop or the trail after
+                         T1, or the time limit without a profit;
+      ("BOOK", reason)   T1 with 2 or more lots: book half (rounded up), the rest runs;
+      ("T1", reason)     T1 with 1 lot: nothing to book, the stop moves to breakeven;
+      None               hold.
+    `pnl` is the net MTM of the `lots` held; the card's rupees are per lot. The live state
+    (peak, whether T1 was reached) is kept in card["live"]."""
+    live = card.setdefault("live", {"peak": None, "t1": False})
+    live["peak"] = pnl if live["peak"] is None else max(live["peak"], pnl)
+    d = card.get("direction")
+    below, above = card.get("stop_below"), card.get("stop_above")
+    if _crossed(spot, below, up=False) or _crossed(spot, above, up=True):
+        level = below if _crossed(spot, below, up=False) else above
+        return "CLOSE", f"stop: spot {spot:g} through {level:g} ({(card.get('src') or {}).get('stop', 'card')})"
+    planned = card.get("loss_at_stop")
+    if planned and pnl <= -BACKSTOP_MULT * planned * lots:
+        return "CLOSE", f"backstop: loss {pnl:.0f} is over {BACKSTOP_MULT:g} times the planned {planned * lots:.0f}"
+    up = d != "BEAR"
+    if d in DIRECTIONAL:
+        t1_hit, t2_hit = _crossed(spot, card.get("t1"), up), _crossed(spot, card.get("t2"), up)
+    else:
+        t1_hit = card.get("t1_pnl") is not None and pnl >= card["t1_pnl"] * lots
+        t2_hit = card.get("t2_pnl") is not None and pnl >= card["t2_pnl"] * lots
+    if not live["t1"]:
+        if t1_hit:
+            live["t1"], live["peak"] = True, None          # the trail starts from the rest's own peak
+            if lots >= 2:
+                return "BOOK", f"T1: book {math.ceil(lots / 2)} of {lots} lots, stop to breakeven"
+            return "T1", "T1: stop to breakeven"
+        tl = card.get("time_limit_min")
+        if tl and minutes_open >= tl and pnl <= 0:
+            return "CLOSE", f"time limit: {tl} min without a profit"
+        return None
+    if t2_hit:
+        return "CLOSE", "T2"
+    if pnl <= 0:
+        return "CLOSE", "breakeven stop after T1"
+    peak = live["peak"]
+    if peak and peak > 0 and pnl <= peak * (1 - TRAIL_GIVEBACK):
+        return "CLOSE", f"trail: gave back {TRAIL_GIVEBACK:.0%} of the peak {peak:.0f}"
+    return None

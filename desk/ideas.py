@@ -427,6 +427,14 @@ class IdeaBook:
 
     # --- the board ------------------------------------------------------------------------
 
+    def note(self, iid: str, text: str, now: datetime) -> None:
+        """A line from Python on the idea's thread (e.g. part of its position booked at T1)."""
+        with self._lock:
+            idea = self.get(iid)
+            idea.history.append([hhmm(now), idea.status, text])
+            self._note(idea, text, now)
+            self.save(idea)
+
     def _note(self, idea: Idea, text: str, now: datetime) -> None:
         if self.board is not None and idea.thread:
             self.board.post("python", "OBS", f"{idea.id} {text}", now, re=idea.thread)

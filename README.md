@@ -205,7 +205,10 @@ waiting on any model; the model calls then run whenever the previous ones have f
   lot after 2 losses in a row); each lot may lose at most `risk.loss_per_lot_at_stop` at its Trade
   Card's stop, the open trades' losses at their stops must fit the daily stop, and a structure that
   is already open is never offered again ([docs/RISK_DESIGN.md](docs/RISK_DESIGN.md)).
-  Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
+  Once entered, Python manages the trade by its card every 10 seconds: the thesis stop, a
+  backstop, half booked at T1 with the stop to breakeven, a trail, T2 and the time limit. Grid
+  trades (shadow book only) keep the playbook exits; trend exits read the per-minute regime and
+  need two minutes in a row against them.
 
 ## Trade ideas
 

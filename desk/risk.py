@@ -36,6 +36,22 @@ class RiskState:
     halted_reason: str | None = None
     day_peak: float = 0.0    # the day's best P&L (realised + open), for the profit lock
 
+    def record_partial(self, candidate_id: str, pnl: float, remaining: float) -> None:
+        """Part of an open trade was booked at T1: its P&L is realised, the rest's stop is at
+        breakeven (nothing more at risk at the stop) and its worst case and capital shrink to the
+        `remaining` share. Booking a profit does not end a losing streak or extend one."""
+        self.realized_today += pnl
+        self.realized_week += pnl
+        for o in self.open:
+            if o.candidate_id == candidate_id:
+                o.at_stop, o.max_loss, o.capital = 0.0, o.max_loss * remaining, o.capital * remaining
+
+    def release_stop(self, candidate_id: str) -> None:
+        """T1 reached on one lot: the stop is at breakeven, nothing is at risk at the stop."""
+        for o in self.open:
+            if o.candidate_id == candidate_id:
+                o.at_stop = 0.0
+
     def record_close(self, candidate_id: str, pnl: float) -> None:
         i = next((i for i, o in enumerate(self.open) if o.candidate_id == candidate_id), None)
         if i is not None:

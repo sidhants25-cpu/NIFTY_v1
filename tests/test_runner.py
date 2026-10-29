@@ -1,6 +1,6 @@
 import json
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -371,3 +371,35 @@ def test_prepare_flattens_the_finished_packet_once(inputs, tmp_path):
     desk.day = _ctx(tmp_path, {**PLAN, "for": inputs.now.date().isoformat()})
     built = desk.prepare(inputs)
     assert built.flat == flatten(built.market) and "PLAN_LEVELS.LEVELS" in built.flat
+
+
+def test_t1_books_part_of_the_trade_and_the_rest_runs_from_breakeven(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("THREE"))
+    out = ask(desk, inputs, set(book))
+    pos = out.entered
+    card, cid = pos.card, pos.cand.candidate_id
+    assert pos.lots == 3 and card["lots"] == 3 and desk.state.open[0].at_stop > 0
+    t = datetime(2026, 10, 28, 11, 5)
+    assert desk.manage_exits(t, spot=out.built.spot) == []                    # between the stop and T1
+    # Spot reaches T1: Python books 2 of the 3 lots at once and the stop moves to breakeven.
+    assert desk.manage_exits(t, spot=card["t1"] + 1) == []
+    assert pos.lots == 1 and pos.card["lots"] == 1 and len(desk.broker.closed) == 1
+    booked = desk.broker.closed[0]
+    assert booked.lots == 2 and booked.exit_reason == "T1: book 2 of 3 lots, stop to breakeven"
+    risk = desk.state.open[0]
+    assert risk.at_stop == 0.0 and desk.state.realized_today == pytest.approx(booked.pnl)
+    assert any("booked 2 lots" in h[2] for h in desk.ideas.get("i1").history)
+    # The rest is at breakeven: unchanged quotes leave it under water (the spread), so it closes.
+    [rest] = desk.manage_exits(t + timedelta(seconds=10), spot=card["t1"] + 1)
+    assert rest.exit_reason == "breakeven stop after T1" and not desk.broker.open
+    assert desk.ideas.get("i1").status == "CLOSED"
+
+
+def test_the_thesis_stop_closes_the_whole_trade(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("TWO"))
+    out = ask(desk, inputs, set(book))
+    stop = out.entered.card["stop_below"]
+    [closed] = desk.manage_exits(datetime(2026, 10, 28, 11, 5), spot=stop - 1)
+    assert closed.lots == 2 and closed.exit_reason.startswith(f"stop: spot {stop - 1:g} through {stop:g}")

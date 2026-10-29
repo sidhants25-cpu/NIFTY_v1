@@ -95,6 +95,22 @@ prompt contradicted the shared rules.
 | ST4 | MENU: the standard shapes at the money (S6, S3, S4 each way; S5) priced every minute exactly as an idea is built (`desk.ideas.menu`), with the numbers or the reason it would be rejected | built |
 | ST5 | Packet ordered slowest-changing first (plan levels, the day's plan with its live parts last, head trader, market, ideas, desk); prompt rewritten around its one job (read the desk, then: an idea, a setup to wait for with a watch, or nothing), MENU-first | built |
 
+## Risk and position management (29 Oct, docs/RISK_DESIGN.md)
+
+Supersedes R1-R7 and O1-O8 below with Sidhant's agreed design: a Trade Card per trade (thesis
+stop, T1, T2, time limit), 1/2/3 lots by conviction, Rs 3,000 a lot at the stop, Rs 20,000
+daily stop on stop-losses, Rs 36,000 expiry cap, Rs 1,20,000 capital in use, losing streak and
+profit lock, and two agents (Risk Officer, Trade Manager).
+
+| # | Step | Status |
+|---|---|---|
+| RK1a | Trade Card and pricer (`desk/card.py`): P&L at any spot level, loss at the stop, gains at T1/T2, win rate needed, checks; Python drafts a card from the idea | built |
+| RK1b | 1/2/3-lot sizing replaces FULL/HALF; new gate limits; the arbitrary filters (R:R >= 1.5 at expiry, condor credit, POP floor, reachable target) removed | built |
+| RK1c | Exits by the card every 10 s: thesis stop, backstop (1.5x the planned loss), T1 books half and moves the stop to breakeven, trail (40% giveback), T2, time limit; partial booking in the paper broker and the shadow book | built |
+| RK2 | Risk Officer agent: writes each idea's card | next |
+| RK3 | Trade Manager agent: recommends hold / tighten / book / exit to the head trader | planned |
+| RK4 | Book view: direction and exposure of all open trades | planned |
+
 ## Proposed: model calls, caching and speed
 
 run5, 171 calls: average input 5,371 tokens (**38% already cache hits**: DeepSeek's automatic

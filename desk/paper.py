@@ -118,6 +118,20 @@ class PaperBroker:
         self.open.append(pos)
         return pos
 
+    def reduce(self, pos: Position, lots: int, now: datetime, reason: str) -> Position:
+        """Close `lots` of an open position (booking part of it): the booked part is a closed
+        Position of its own, with its share of the entry charges; `pos` keeps the rest."""
+        if not 0 < lots < pos.lots:
+            raise ValueError(f"cannot book {lots} of {pos.lots} lots")
+        share = lots / pos.lots
+        part = Position(pos.cand, lots, pos.opened_at, dict(pos.entry), pos.entry_costs * share, pos.costs,
+                        {k: v * share for k, v in pos.charges.items()}, idea=pos.idea)
+        pos.entry_costs -= part.entry_costs
+        pos.charges = {k: v - part.charges[k] for k, v in pos.charges.items()}
+        pos.lots -= lots
+        self.open.append(part)
+        return self.exit(part, now, reason)
+
     def exit(self, pos: Position, now: datetime, reason: str) -> Position:
         exit_ch: dict[str, float] = {}
         quotes = {l.instrument_key: self.quote(l.instrument_key) for l in pos.cand.legs}
