@@ -64,7 +64,7 @@ def test_pending_shows_the_desk_view(desk_dir, capsys):
 
 def test_decide_with_invalidation_conditions(desk_dir, capsys):
     mesh_request(desk_dir)
-    args = ["decide", "r1", "--action", "ENTER", "--idea", IID, "--size", "FULL", "--thesis", "Puts hold.",
+    args = ["decide", "r1", "--action", "ENTER", "--idea", IID, "--size", "ONE", "--thesis", "Puts hold.",
             "--invalidation", "Spot under the put wall."]
     assert tr.main(args + ["--inval", "PX.SPOT < 25300"]) == 1                 # not a number in the packet
     assert "REJECTED" in capsys.readouterr().out

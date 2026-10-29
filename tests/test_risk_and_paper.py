@@ -21,21 +21,23 @@ def costs():
     return load_costs()
 
 
-def condor(costs, limit=10000):
+def condor(costs, limit=36000):
     chain = synthetic_chain(iv=0.2)  # richer premium so a 1-lot condor passes every engine filter
     for c in gen_iron_condor(chain, "e", 50):
-        evaluate(c, ctx(max_loss_per_trade=limit), costs)
+        evaluate(c, ctx(max_loss_per_trade=limit, max_lots=1), costs)
         if not c.rejected:
             return c, chain
     raise AssertionError("no tradeable condor in synthetic chain")
 
 
-def check(gate, c, st, now=NOON, expiry=False, ages=(0.5,), margin=30000, used=0):
-    return gate.check(c, st, now, expiry, list(ages), margin, used)
+def check(gate, c, st, now=NOON, expiry=False, ages=(0.5,), at_stop=2000.0):
+    """`at_stop`: what a lot of `c` loses at its card's stop."""
+    return gate.check(c, st, now, expiry, list(ages), at_stop)
 
 
 def test_limits_derived_from_capital(gate):
-    assert (gate.daily_limit, gate.trade_limit) == (20000, 10000)
+    assert (gate.daily_limit, gate.per_lot_at_stop, gate.expiry_cap, gate.capital_cap, gate.max_lots) == \
+        (20000, 3000, 36000, 120000, 3)
 
 
 def test_accepts_clean_trade(gate, costs):
@@ -55,13 +57,38 @@ def test_entry_window(gate, costs, now, expiry, ok):
     assert check(gate, c, RiskState(), now=now, expiry=expiry).ok is ok
 
 
-def test_worst_case_of_all_positions_must_fit_daily_stop(gate, costs):
+def test_losses_at_the_stops_must_fit_the_daily_stop(gate, costs):
     c, _ = condor(costs)
     st = RiskState(realized_today=-19000)
-    d = check(gate, c, st)
+    d = check(gate, c, st)                                    # 19,000 lost + 2,000 at this stop
     assert not d.ok and any("daily stop" in r for r in d.reasons)
-    st = RiskState(open=[OpenRisk("a", 10000)])
-    assert check(gate, c, st).ok
+    # An open trade counts by its loss at its stop, not its expiry worst case.
+    assert check(gate, c, RiskState(open=[OpenRisk("a", 30000, at_stop=9000)])).ok
+    assert not check(gate, c, RiskState(open=[OpenRisk("a", 30000, at_stop=9000), OpenRisk("b", 30000, at_stop=9500)])).ok
+
+
+def test_a_lot_may_lose_at_most_the_limit_at_its_stop_and_the_expiry_cap_holds(gate, costs):
+    c, _ = condor(costs)
+    assert check(gate, c, RiskState(), at_stop=3000).ok
+    d = check(gate, c, RiskState(), at_stop=3100)
+    assert not d.ok and d.reasons == ["a lot loses 3100 at the stop (max 3000)"]
+    assert check(gate, c, RiskState(), at_stop=None).reasons == ["no trade card: no stop"]
+    big = c.resized(3, costs)
+    big.max_loss = 36500.0
+    assert check(gate, big, RiskState()).reasons == ["expiry worst case 36500 > cap 36000"]
+
+
+def test_capital_in_use_counts_margin_for_short_structures_and_premium_for_long_ones(gate, costs):
+    from desk.risk import capital_in_use
+
+    c, _ = condor(costs)
+    assert capital_in_use(c, 2, 32000) == 64000                                 # a condor sells options
+    long_call = Candidate("l", "S6", "x", "BULL", "e", [Leg("K", 25500, "CE", "BUY", 150.0, 0.5, 13, 1e6, 0.5, 0.4)],
+                          lots=1, lot_size=65, net_premium=150.0)
+    assert capital_in_use(long_call, 3, 32000) == 150.0 * 65 * 3
+    full = RiskState(open=[OpenRisk("a", 30000, at_stop=3000, capital=100000)])
+    d = check(gate, c, full)
+    assert not d.ok and d.reasons == ["capital in use 132000 would exceed 120000"]
 
 
 def test_naked_short_blocked(gate, costs):
@@ -79,18 +106,14 @@ def test_stale_quotes_and_halt(gate, costs):
     assert not check(gate, c, st).ok
 
 
-def test_consecutive_losses_halve_size(costs):
-    cfg = {**load_settings()["risk"], "capital": 10_000_000}   # big book so only lots matter
-    big = RiskGate(cfg)
-    c, _ = condor(costs, limit=1e9)
-    c.max_loss = c.max_loss / c.lots * 4
-    c.lots = 4
-    assert big.check(c, RiskState(), NOON, False, [0.1], 0, 0).lots == 4
-    d = big.check(c, RiskState(consecutive_losses=3), NOON, False, [0.1], 0, 0)
-    assert d.ok and d.lots == 2
-    c.max_loss, c.lots = c.max_loss / 4, 1                     # never below 1 lot
-    d = big.check(c, RiskState(consecutive_losses=3), NOON, False, [0.1], 0, 0)
-    assert d.ok and d.lots == 1
+def test_sizes_are_one_two_or_three_lots_and_one_after_a_losing_streak(gate, costs):
+    c, _ = condor(costs)
+    assert [gate.lots_allowed(RiskState(), n) for n in (1, 2, 3, 4)] == [1, 2, 3, 3]
+    assert gate.lots_allowed(RiskState(consecutive_losses=2), 3) == 1
+    two = c.resized(2, costs)
+    assert check(gate, two, RiskState()).ok
+    d = check(gate, two, RiskState(consecutive_losses=2))
+    assert not d.ok and d.reasons == ["2 lots: at most 1 now"]
 
 
 def test_paper_round_trip_and_exits(costs):
@@ -136,18 +159,19 @@ def test_paper_pnl_is_net_of_every_charge(costs):
     assert closed.charges["stt"] > 0 and closed.charges["gst"] > 0 and closed.charges["brokerage"] == 20 * 8
 
 
-def test_daily_profit_target_stops_new_entries(gate, costs):
+def test_the_profit_lock_halts_the_desk_when_a_good_day_falls_back(gate, costs):
     c, _ = condor(costs)
-    assert gate.profit_target == 10000
-    assert check(gate, c, RiskState(realized_today=9999)).ok
-    d = check(gate, c, RiskState(realized_today=10000))
-    assert not d.ok and any("profit target" in r for r in d.reasons)
-
-
-def test_profit_target_can_be_disabled(costs):
-    risk = {**load_settings()["risk"], "daily_profit_target_pct": None}
-    c, _ = condor(costs)
-    assert check(RiskGate(risk), c, RiskState(realized_today=50000)).ok
+    st = RiskState(realized_today=9000, unrealized=2000)
+    assert gate.update_kill_switch(st) is None and st.day_peak == 11000
+    assert check(gate, c, st).ok                              # a good day keeps trading
+    st.unrealized = -4000                                      # back to +5,000
+    assert gate.update_kill_switch(st).startswith("profit lock: the day reached 11000 and fell back to 5000")
+    assert not check(gate, c, st).ok
+    off = RiskGate({**load_settings()["risk"], "profit_lock_after": None})
+    st = RiskState(realized_today=9000, unrealized=2000)
+    off.update_kill_switch(st)
+    st.unrealized = -4000
+    assert off.update_kill_switch(st) is None
 
 
 def test_an_open_structure_cannot_be_entered_again(gate, costs):
@@ -171,5 +195,6 @@ def test_entry_window_leaves_room_for_the_decision(gate):
     assert gate.account_blocks(st, datetime(2026, 10, 28, 13, 26), True, 300)      # expiry day: 13:30
     assert not gate.done_for_the_day(st, datetime(2026, 10, 28, 14, 26), False)    # exits still matter
     assert gate.done_for_the_day(st, datetime(2026, 10, 28, 14, 31), False)
-    assert gate.done_for_the_day(RiskState(realized_today=10000), NOON, False)     # profit target
+    assert not gate.done_for_the_day(RiskState(realized_today=10000), NOON, False)  # a good day keeps going
+    assert gate.done_for_the_day(RiskState(halted_reason="profit lock"), NOON, False)
     assert gate.done_for_the_day(RiskState(halted_reason="daily loss limit hit"), NOON, False)

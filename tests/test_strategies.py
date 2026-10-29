@@ -56,19 +56,7 @@ def test_sizing_respects_max_loss_per_trade(costs):
         if c.lots >= 1:
             assert c.max_loss <= 6000
         else:
-            assert "1 lot exceeds max loss per trade" in c.rejected
-
-
-def test_half_size_never_goes_below_one_lot(costs):
-    chain = synthetic_chain()
-    [c] = [c for c in gen_debit_spreads(chain, "e", 50, "BULL")][:1]
-    full = evaluate(c, ctx(max_loss_per_trade=1e9, max_lots=1), costs).max_loss
-    evaluate(c, ctx(max_loss_per_trade=full * 1.5, half_size=True), costs)     # one lot fits, not half of it
-    assert c.lots == 1 and not any("lot" in r for r in c.rejected)
-    evaluate(c, ctx(max_loss_per_trade=full * 4.5, half_size=True), costs)     # four lots fit: two
-    assert c.lots == 2
-    evaluate(c, ctx(max_loss_per_trade=full / 2, half_size=True), costs)
-    assert c.lots == 0 and "1 lot exceeds max loss per trade" in c.rejected
+            assert "1 lot's expiry worst case exceeds the per-trade cap" in c.rejected
 
 
 def test_score_is_pop_weighted_reward_risk(costs):

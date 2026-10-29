@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -30,6 +30,7 @@ import pandas as pd
 
 from desk.clock import hhmm
 from desk.db import DeskDB, open_db
+from desk.card import draft
 from desk.strategies import STRATEGY_NAMES, Candidate, Context, Leg, _cid, candidate_from_dict, evaluate, make_leg
 
 if TYPE_CHECKING:
@@ -47,11 +48,9 @@ ANCHOR_GROUPS = ("OC.CALL_WALLS.", "OC.PUT_WALLS.")
 PLAN_LEVEL = re.compile(r"^PLAN_LEVELS\.LEVELS\[(\d+)\]$")
 
 DEBIT_SPREADS = ("S3", "S7")
-MIN_DEBIT_RR = 1.5            # the grid's reward:risk floor for debit spreads (gen_debit_spreads)
-MIN_CONDOR_CREDIT = 0.25      # the grid's condor credit floor, as a share of the widest wing
 S6_MAX_STEPS_FROM_ATM = 2     # an S6 buys a strike at most this many listed strikes from OC.ATM_STRIKE
 
-DEFAULTS = {"max_live": 3, "max_per_day": None, "arm_min": 2, "min_pop_pct": 30.0}
+DEFAULTS = {"max_live": 3, "max_per_day": None, "arm_min": 2}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS idea (day TEXT, id TEXT, data TEXT, PRIMARY KEY (day, id));
@@ -184,36 +183,28 @@ def profit_level(cand: Candidate) -> tuple[str, float | None]:
     return key, (cand.today or {}).get(key)
 
 
-def _floor(cand: Candidate, spec: dict, min_pop: float | None) -> str | None:
-    t = cand.today
-    if not t:
-        return "no intraday numbers for it (after the flat, or no lots)"
-    if min_pop is not None and t["POP_PCT"] < min_pop:
-        return f"today.POP_PCT {t['POP_PCT']} is under the floor {min_pop}"
-    if spec["target"]:
-        return None
-    if cand.strategy in DEBIT_SPREADS:
-        key, level = profit_level(cand)
-        if level is None or level <= 0:
-            return f"no target, and today.{key} {level} is not a profit"
-    elif t.get("TARGET") is not None and t.get("TARGET_MOVE_PTS") is None:
-        return f"no target, and today.TARGET {t['TARGET']} cannot be reached by {t['FLAT_AT']}"
-    return None
-
-
 def _priced(c: Candidate) -> str:
-    t = c.today or {}
+    t, card = c.today or {}, c.card or {}
     keys = ("POP_PCT", "PNL_SPOT_UNCHANGED", "PNL_UP_1SD", "PNL_DOWN_1SD", "SD_PTS")
-    return (f"{c.candidate_id} x{c.lots}, net premium {c.net_premium}, max loss {c.max_loss}, reward:risk "
-            f"{c.reward_risk}; today " + ", ".join(f"{k} {t.get(k)}" for k in keys) + f" by {t.get('FLAT_AT')}")
+    out = (f"{c.candidate_id} per lot: net premium {c.net_premium}, expiry worst case {c.max_loss}; today "
+           + ", ".join(f"{k} {t.get(k)}" for k in keys) + f" by {t.get('FLAT_AT')}")
+    if card:
+        stop = card.get("stop_below", card.get("stop_above"))
+        out += (f"; card: stop {stop} loses {card.get('loss_at_stop')} a lot, T1 {card.get('t1', card.get('t1_pnl'))} "
+                f"gains {card.get('gain_t1')}, needs {card.get('win_rate_needed')}% wins")
+        if card.get("issues"):
+            out += "; card issues: " + "; ".join(card["issues"])
+    return out
 
 
 def build(spec: dict, chain: pd.DataFrame, values: dict, ctx: Context, costs: dict, expiry: str,
-          streamable: set[str] | None = None, min_pop: float | None = None) -> tuple[Candidate | None, str | None]:
+          streamable: set[str] | None = None, per_lot_limit: float | None = None) -> tuple[Candidate | None, str | None]:
     """The idea's candidate now, or why it cannot be built (with Python's numbers).
 
     `values`: the flattened packet of the minute (Built.flat); `ctx`: the desk's pricing context
-    (desk.runner.Desk.context), with half_size set for the regime's half-size cells."""
+    (desk.runner.Desk.context), pricing one lot. The candidate carries its Trade Card (desk.card):
+    Python's draft until the Risk Officer writes one; a card's issues block entry, not the build.
+    `per_lot_limit`: risk.loss_per_lot_at_stop."""
     fam = spec["family"]
     legs = []
     for l in spec["legs"]:
@@ -249,19 +240,12 @@ def build(spec: dict, chain: pd.DataFrame, values: dict, ctx: Context, costs: di
     if len({(l.strike, l.side) for l in legs}) < len(legs):
         return None, "two legs land on the same option"
     cand = Candidate(_cid(fam, expiry, legs), fam, STRATEGY_NAMES[fam], spec["direction"], expiry, legs)
-    evaluate(cand, replace(ctx, half_size=ctx.half_size or fam == "S7"), costs)
-    if fam in DEBIT_SPREADS and cand.reward_risk < MIN_DEBIT_RR:
-        cand.rejected.append(f"reward:risk {cand.reward_risk} below {MIN_DEBIT_RR}")
-    if fam == "S1":
-        credit = -cand.net_premium
-        wing = max(legs[1].strike - legs[0].strike, legs[3].strike - legs[2].strike)
-        if credit < wing * MIN_CONDOR_CREDIT:
-            cand.rejected.append(f"credit {credit} below {MIN_CONDOR_CREDIT:.0%} of the {wing:.0f} wing")
+    evaluate(cand, ctx, costs)
     if cand.rejected:
         return None, "; ".join(cand.rejected) + f" ({_priced(cand)})"
-    err = _floor(cand, spec, min_pop)
-    if err:
-        return None, f"{err} ({_priced(cand)})"
+    if not cand.today:
+        return None, f"no intraday numbers for it (after the flat) ({_priced(cand)})"
+    cand.card = draft(cand, spec, values, ctx, costs, per_lot_limit).row()
     return cand, None
 
 
@@ -280,20 +264,27 @@ MENU_SHAPES = (
 MENU_TODAY = ("POP_PCT", "PNL_PER_PT", "PNL_UP_1SD", "PNL_DOWN_1SD", "TARGET", "TARGET_MOVE_PTS")
 
 
+MENU_CARD = ("stop_below", "stop_above", "loss_at_stop", "t1", "t1_pnl", "gain_t1", "win_rate_needed", "issues")
+
+
 def menu(chain: pd.DataFrame, values: dict, ctx: Context, costs: dict, expiry: str,
-         streamable: set[str] | None = None, min_pop: float | None = None) -> list[dict]:
+         streamable: set[str] | None = None, per_lot_limit: float | None = None) -> list[dict]:
     """MENU rows: each standard shape with its legs as an idea writes them, and either its numbers
-    (`passes`: true, with the family's target) or why Python would reject it now."""
+    per lot (`passes`: true, with its drafted card at the normal move) or why Python would reject it."""
     rows = []
     for fam, direction, legs in MENU_SHAPES:
         spec = {"family": fam, "direction": direction, "target": [],
                 "legs": [{"action": a, "side": s, "at": "OC.ATM_STRIKE", "steps": n} for a, s, n in legs]}
-        cand, why = build(spec, chain, values, ctx, costs, expiry, streamable, min_pop)
-        row = {"family": fam, "direction": direction, "legs": spec["legs"], "passes": True if cand else why}
+        spec["invalidation"] = []
+        cand, why = build(spec, chain, values, ctx, costs, expiry, streamable, per_lot_limit)
+        issues = (cand.card or {}).get("issues") if cand else None
+        row = {"family": fam, "direction": direction, "legs": spec["legs"],
+               "passes": why if cand is None else ("card: " + "; ".join(issues) if issues else True)}
         if cand:
             t = cand.today or {}
-            row.update({"lots": cand.lots, "net_premium": cand.net_premium, "max_loss": cand.max_loss,
-                        **{k: t.get(k) for k in MENU_TODAY}})
+            row.update({"net_premium": cand.net_premium, "max_loss": cand.max_loss,
+                        **{k: t.get(k) for k in MENU_TODAY},
+                        "card": {k: v for k, v in (cand.card or {}).items() if k in MENU_CARD}})
         rows.append(row)
     return rows
 

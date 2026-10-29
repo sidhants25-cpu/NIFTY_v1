@@ -60,11 +60,13 @@ def _book(b: dict | None) -> None:
     if not b:
         return
     print(f"BOOK     day {b['DAY_PNL']} (realised {b['REALISED_TODAY']}, open {b['UNREALISED']})   "
-          f"room to stop {b['ROOM_TO_STOP']} of {b['DAILY_STOP']}   to target {b['TO_TARGET']} of {b['PROFIT_TARGET']}   "
-          f"losses in a row {b['CONSECUTIVE_LOSSES']}   quotes {b.get('QUOTES', 'FEED')}"
+          f"room to stop {b['ROOM_TO_STOP']} of {b['DAILY_STOP']}   risk room {b.get('RISK_ROOM')}   "
+          f"max lots now {b.get('MAX_LOTS_NOW')}   losses in a row {b['CONSECUTIVE_LOSSES']}   "
+          f"quotes {b.get('QUOTES', 'FEED')}"
           + (f"   HALTED: {b['HALTED']}" if b.get("HALTED") else ""))
     for cid, o in (b.get("OPEN") or {}).items():
-        print(f"  open {cid} x{o['LOTS']} since {o['OPENED']}  net {o['NET_MTM']}  worst case {o['WORST_CASE']}"
+        print(f"  open {cid} x{o['LOTS']} since {o['OPENED']}  net {o['NET_MTM']}  at stop {o.get('AT_STOP')}  "
+              f"worst case {o['WORST_CASE']}"
               + ("" if o["QUOTED"] else "  (no two-sided quote)"))
 
 def _mesh_view(r: dict, left: float) -> None:
@@ -326,7 +328,8 @@ def main(argv=None) -> int:
     d.add_argument("--action", required=True, choices=["ENTER", "NO_TRADE", "EXIT_REQUEST"])
     d.add_argument("--candidate", default=None, help="EXIT_REQUEST: the open position's candidate id")
     d.add_argument("--idea", default=None, help="ENTER: the id of an enterable idea, e.g. i3")
-    d.add_argument("--size", default="NONE", choices=["FULL", "HALF", "NONE"])
+    d.add_argument("--size", default="NONE", choices=["ONE", "TWO", "THREE", "NONE"],
+                   help="ENTER: lots by conviction (ONE normal, TWO decent, THREE very confident)")
     d.add_argument("--thesis", required=True)
     d.add_argument("--invalidation", required=True)
     d.add_argument("--view", default=None, help="working view carried to later rounds")

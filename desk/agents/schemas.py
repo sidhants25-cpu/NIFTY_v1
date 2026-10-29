@@ -124,8 +124,9 @@ class BreadthView(AnalystBase):
 
 
 class Size(str, Enum):
-    FULL = "FULL"
-    HALF = "HALF"
+    ONE = "ONE"                # normal conviction: 1 lot
+    TWO = "TWO"                # decent: 2 lots
+    THREE = "THREE"            # very confident: 3 lots
     NONE = "NONE"
 
 
@@ -133,7 +134,7 @@ class VolEventView(AnalystBase):
     """The volatility seat, which also covers scheduled events and size."""
     vol_view: VolStance
     event_flags: list[str] = Field(description="event ids from the packet's EV.* features")
-    recommend_size: Size
+    recommend_size: Size = Field(description="ONE, TWO or THREE lots for new trades by conviction, or NONE")
 
 
 class DevilsAdvocate(AnalystBase):
@@ -286,7 +287,7 @@ class TraderDecision(Strict):
     action: Action
     candidate_id: str | None = Field(default=None, description="EXIT_REQUEST: the open position's candidate id")
     idea_id: str | None = Field(default=None, description="ENTER: the id of an enterable idea in IDEAS, e.g. 'i3'")
-    size_choice: Size
+    size_choice: Size = Field(description="ENTER: ONE, TWO or THREE lots by conviction; NONE otherwise")
     thesis: str = Field(max_length=800, description="why, citing analyst views and feature ids; numbers only if copied")
     invalidation: str = Field(max_length=400, description="what observation would make this trade wrong")
     # Carried to later rounds in TRADER_STATE (desk.agents.daycontext); optional.

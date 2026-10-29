@@ -56,6 +56,7 @@ class Position:
     idea: str | None = None
     own_target: bool = False
     target_pnl: float | None = None
+    card: dict | None = None                   # its Trade Card (desk.card) as entered: per lot, with `lots`
 
     @property
     def qty(self) -> int:

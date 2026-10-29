@@ -1056,10 +1056,10 @@ class Conductor:
                "thread": idea.thread, "support": support, "challenge": challenge, "unanswered": unanswered,
                "devil": idea.devil,
                "cand": None if c is None else {
-                   "candidate_id": c["candidate_id"], "lots": c["lots"], "net_premium": c["net_premium"],
-                   "max_loss": c["max_loss"], "reward_risk": c["reward_risk"], "costs": c["costs"],
+                   "candidate_id": c["candidate_id"], "net_premium": c["net_premium"],
+                   "max_loss": c["max_loss"], "costs": c["costs"],
                    "legs": [f"{l['action']} {l['strike']:.0f}{l['side']} @{l['price']:.2f}" for l in c["legs"]],
-                   "today": c["today"]},
+                   "today": c["today"], "card": c.get("card")},
                "issue": idea.issue, "shadow": idea.shadow,
                # Wall anchors fixed at the strikes the idea was first built on (desk.ideas.freeze).
                "walls": idea.frozen or None}

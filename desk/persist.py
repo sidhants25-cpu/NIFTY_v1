@@ -36,6 +36,7 @@ def _position_from_dict(d: dict, costs: dict) -> Position:
     p.exit, p.exit_costs, p.exit_reason = d["exit"], d["exit_costs"], d["exit_reason"]
     p.gross_pnl, p.pnl = d["gross_pnl"], d["pnl"]
     p.idea, p.own_target, p.target_pnl = d.get("idea"), d.get("own_target", False), d.get("target_pnl")
+    p.card = d.get("card")
     return p
 
 
@@ -45,7 +46,7 @@ def save(path: str | Path, day: date, state: RiskState, open_pos: list[Position]
         "date": day.isoformat(),
         "risk": {"realized_today": state.realized_today, "realized_week": state.realized_week,
                  "consecutive_losses": state.consecutive_losses, "halted_reason": state.halted_reason,
-                 "open": [asdict(o) for o in state.open]},
+                 "day_peak": state.day_peak, "open": [asdict(o) for o in state.open]},
         "open_positions": [_position_to_dict(p) for p in open_pos],
         "closed_positions": [_position_to_dict(p) for p in closed_pos],
     }
@@ -65,7 +66,7 @@ def load(path: str | Path, today: date, costs: dict) -> tuple[RiskState, list[Po
     if saved == today:
         st = RiskState(realized_today=r["realized_today"], realized_week=r["realized_week"],
                        consecutive_losses=r["consecutive_losses"], halted_reason=r["halted_reason"],
-                       open=[OpenRisk(**o) for o in r["open"]])
+                       day_peak=r.get("day_peak", 0.0), open=[OpenRisk(**o) for o in r["open"]])
         return (st, [_position_from_dict(d, costs) for d in data["open_positions"]],
                 [_position_from_dict(d, costs) for d in data["closed_positions"]])
     if saved.isocalendar()[:2] == today.isocalendar()[:2]:

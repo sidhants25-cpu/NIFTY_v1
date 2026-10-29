@@ -103,7 +103,7 @@ VIEWS = {
     "chain": {"bias": "BULL", "conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "Puts defended.",
               "support_strike_ref": "PUT_WALL_1", "resistance_strike_ref": "CALL_WALL_1",
               "positioning": "PUT_SUPPORTED"},
-    "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "FULL", "conviction": "MED",
+    "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "ONE", "conviction": "MED",
             "evidence": ["VOL.VRP"], "rationale": "IV rich."},
     "breadth": {"confirms_trend": "YES", "leaders": ["HDFCBANK"], "conviction": "MED",
                 "evidence": ["BR.PCT_ADVANCING"], "rationale": "Heavyweights lead."},
@@ -130,7 +130,7 @@ def fake_trader(reply):
     return lambda system, user, schema: json.dumps(reply)
 
 
-ENTER = {"action": "ENTER", "idea_id": IID, "size_choice": "FULL",
+ENTER = {"action": "ENTER", "idea_id": IID, "size_choice": "ONE",
          "thesis": "Trend UP with puts defended at PUT_WALL_1; IV rich favours selling.",
          "invalidation": "Spot closes below PUT_WALL_1."}
 

@@ -86,16 +86,18 @@ def test_build_rejections_carry_the_reason_and_pythons_numbers(costs):
         .startswith("a BULL debit spread buys below the strike it sells (BUY 25700 SELL 25500)")
     assert why(spec(legs=[("BUY", "CE", "OC.ATM_STRIKE", 0), ("SELL", "CE", "OC.MAX_PAIN", 0)])) \
         .startswith("a BULL debit spread")                                       # one strike: no spread
-    assert why(spec(legs=[("BUY", "CE", "OC.ATM_STRIKE", 0), ("SELL", "CE", "OC.ATM_STRIKE", 1)])) \
-        .startswith("reward:risk")                                               # the grid's 1.5 floor
-    assert why(spec(), min_pop=60.0).startswith("today.POP_PCT")
-    assert "max loss" in why(spec(), min_pop=60.0)                               # with Python's numbers
-    # A credit spread whose family target cannot be reached by the flat needs a target of its own.
+    assert why(spec(), ctx=ctx(max_loss_per_trade=500)).startswith("1 lot's expiry worst case exceeds the per-trade cap")
+    assert "expiry worst case" in why(spec(), ctx=ctx(max_loss_per_trade=500))  # with Python's numbers
+    # No more fixed filters: a narrow debit spread (reward:risk under 1.5) and a far credit spread
+    # build; their Trade Card says what each risks at its stop and the win rate it needs.
+    narrow, ok = build(spec(legs=[("BUY", "CE", "OC.ATM_STRIKE", 0), ("SELL", "CE", "OC.ATM_STRIKE", 1)]),
+                       chain, VALUES, c, costs, "2026-11-03", per_lot_limit=3000)
+    assert ok is None and narrow.reward_risk < 1.5 and narrow.card["win_rate_needed"] > 0
     far = spec("S4", "BULL", [("SELL", "PE", "OC.PUT_WALLS.PUT_WALL_1", -4), ("BUY", "PE", "OC.PUT_WALLS.PUT_WALL_1", -6)])
-    assert "cannot be reached by 15:15" in why(far, min_pop=None)
-    target = [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_HIGH"}]
-    cand, ok = build({**far, "target": target}, chain, VALUES, c, costs, "2026-11-03", min_pop=None)
-    assert ok is None and cand.strategy == "S4"
+    cand, ok = build(far, chain, VALUES, c, costs, "2026-11-03")
+    assert ok is None and cand.strategy == "S4" and cand.lots == 1
+    # The VWAP stop (20 points away) is inside the noise: the idea builds, its card says why it cannot be entered.
+    assert narrow.card["issues"][0].startswith("stop 25480 is 20.00 points away")
 
 
 def test_the_menu_prices_each_standard_shape_as_its_idea_would_be_built(costs):
@@ -107,9 +109,11 @@ def test_the_menu_prices_each_standard_shape_as_its_idea_would_be_built(costs):
     # A row that passes is exactly the idea built from its legs; one that fails says why.
     cand, why = build(spec("S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)]), chain, VALUES, ctx(), costs, "2026-11-03")
     assert call["passes"] is True and call["max_loss"] == cand.max_loss and call["POP_PCT"] == cand.today["POP_PCT"]
-    assert rows[-1]["passes"].startswith("1 lot exceeds max loss per trade")      # the straddle does not fit
-    strict = menu(chain, VALUES, ctx(), costs, "2026-11-03", min_pop=99.0)
-    assert all(r["passes"].startswith("today.POP_PCT") for r in strict[:-1]) and "lots" not in strict[0]
+    assert call["card"]["loss_at_stop"] > 0 and call["card"]["win_rate_needed"] > 0     # its stop at the normal move
+    strict = menu(chain, VALUES, ctx(), costs, "2026-11-03", per_lot_limit=500)
+    assert strict[0]["passes"].startswith("card: a lot loses") and "net_premium" in strict[0]
+    tiny = menu(chain, VALUES, ctx(max_loss_per_trade=500), costs, "2026-11-03")
+    assert tiny[0]["passes"].startswith("1 lot's expiry worst case exceeds the per-trade cap")
 
 
 def test_spec_shape_is_checked_before_any_strike(costs):
@@ -346,7 +350,7 @@ class Office:
         role = next(r for r in ("price", "chain", "vol", "breadth") if f"Role: {r}" in system.replace("options-chain", "chain")
                     .replace("volatility and event", "vol").replace("price and futures", "price"))
         self.calls.append((role, packet))
-        fields = {"price": {"bias": "BULL"}, "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "FULL"},
+        fields = {"price": {"bias": "BULL"}, "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "ONE"},
                   "chain": {"bias": "BULL", "support_strike_ref": None, "resistance_strike_ref": None, "positioning": "DISAGREE"},
                   "breadth": {"confirms_trend": "YES", "leaders": []}}[role]
         return json.dumps({"conviction": "LOW", "evidence": ["PX.SPOT"], "rationale": "Same.", **fields})
@@ -571,7 +575,8 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
     assert any(r.startswith("IDEA i1 ARMED: BREAKOUT_UP S3") for r in res.trigger.reasons)
     # The idea's invalidation is now the position's POSITION watch.
     [w] = [w for w in c.watches.all() if w.priority == "POSITION"]
-    assert (w.feature, w.op, w.thr_ref, w.position) == ("PX.SPOT", "<", "PX.VWAP", outcome.entered.cand.candidate_id)
+    assert (w.feature, w.op, w.position) == ("PX.SPOT", "<", outcome.entered.cand.candidate_id)
+    assert outcome.entered.card["stop_below"] == w.threshold                   # the card's stop is the wall it froze
 
 
 def test_wall_anchors_are_fixed_at_their_strikes_from_the_first_build(tmp_path):

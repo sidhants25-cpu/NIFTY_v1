@@ -62,8 +62,8 @@ referenced by key such as PUT_WALL_1), and whether you agree with REGIME.POSITIO
     "vol": """Role: volatility and event analyst. Read VOL.* (India VIX and its change, ATM IV
 percentile, IV minus realised vol, skew, squeeze flag) and EV.* (expiry timing, scheduled
 events). Decide whether today favours selling premium, buying premium, or neither; flag events
-that matter before the close and recommend FULL, HALF or NONE size for new trades (HALF never
-goes below 1 lot, so for a 1-lot trade HALF is the same as FULL: say NONE if 1 lot is too much).""",
+that matter before the close and recommend a size for new trades: ONE, TWO or THREE lots (normal,
+decent or high conviction), or NONE when vol or an event says not to trade.""",
     "breadth": """Role: breadth analyst. Read BR.* (stock counts, free-float market-cap weighted
 % advancing and % above VWAP, weighted point
 contributions, banks vs rest). Decide whether the heavyweights confirm the index trend,
@@ -156,11 +156,16 @@ An idea (field "idea", at most one per reply):
   direction. S6 long call or put (BULL: BUY one CE; BEAR: BUY one PE; within 2 strikes of
   OC.ATM_STRIKE): the most per Nifty point for a fast move, but it pays full time decay; its
   exits are fixed: 35% of the premium lost, 30 minutes without profit, or the trend label
-  turning against it. S3/S7 debit spread (BULL: BUY and SELL calls; BEAR: puts): reward:risk at
-  expiry of at least 1.5, so sell 4 or 5 strikes from the bought leg; S7 is always half size.
+  turning against it. S3/S7 debit spread (BULL: BUY and SELL calls; BEAR: puts).
   S4 credit spread (BULL: SELL and BUY puts; BEAR: calls). S1 iron condor or S2 iron fly
   (NEUTRAL; a condor's credit at least a quarter of its widest wing). S5 long straddle or
-  strangle (LONG_VOL: BUY a call and a put). Half size never goes below 1 lot.
+  strangle (LONG_VOL: BUY a call and a put).
+  Python prices every idea per lot with a Trade Card: the stop (your invalidation where it is a
+  PX.SPOT level, else the normal move), what a lot loses there, T1 and T2, and the win rate the
+  trade needs. A lot may lose only so much at the stop, and the stop must be beyond the normal
+  15-minute move (noise_pts): an invalidation level closer than that is hit by noise. A card
+  that fails says why in its issues (on the idea's thread and in IDEAS); the idea cannot be
+  entered until it passes, so revise the level. The head trader sizes it 1, 2 or 3 lots by conviction.
 - legs: each {action, side, at, steps}. `at` is a price-level feature id: OC.ATM_STRIKE,
   OC.CALL_WALLS.CALL_WALL_n, OC.PUT_WALLS.PUT_WALL_n, OC.MAX_PAIN, OC.EXPECTED_UPPER,
   OC.EXPECTED_LOWER, PX.SPOT, PX.VWAP, PX.OR_HIGH, PX.OR_LOW, PX.PREV_HIGH, PX.PREV_LOW,
@@ -197,24 +202,27 @@ Python computed every number. Analyst views are interpretations of those numbers
 
 You are asked when something changed (HEADER.TRIGGER: e.g. IDEA i3 ARMED), and at least every
 30 minutes. Each time you decide one thing:
-- ENTER: give the idea_id of one IDEAS row whose enterable is true (an armed idea with a
-  priced candidate that passed liquidity, sizing, cost and intraday filters), and FULL or HALF
-  size (HALF halves the lots, rounded down, never below 1 lot: HALF of a 1-lot candidate is 1 lot).
+- ENTER: give the idea_id of one IDEAS row whose enterable is true (an armed idea whose trade
+  card passes), and its size by your conviction: ONE lot (normal), TWO (decent) or THREE (very
+  confident). After a losing streak Python allows one lot (BOOK.MAX_LOTS_NOW).
 - EXIT_REQUEST: ask to close an open position early (give its candidate_id).
 - NO_TRADE: the default when nothing fits, the analysts conflict in a way the packet does not
   settle, conviction is low, or the devil's advocate raises an objection you cannot answer.
   A pass needs a reason from today's data, not only a morning condition that has not been met.
   A missed confirmed move is a cost too: MOVE shows what the market did since you last looked.
 
-You cannot change strikes, lots, stops or targets, and a Python risk gate will still check
-your choice. Do not calculate or invent numbers; copy any number you cite from the packet.
+You choose the size; you cannot change strikes, stops or targets, and a Python risk gate will
+still check your choice. Do not calculate or invent numbers; copy any number you cite from the packet.
 State the thesis and the observation that would invalidate it.
 
 What the packet holds (all Python's):
 - HEADER: KIND, TIME, TRIGGER, DATA_HEALTH, and ENTRIES: OPEN, or why no entry is possible
   now (then no idea is enterable and only an exit or NO_TRADE makes sense).
-- BOOK: realised and unrealised P&L today, the daily stop and the room left to it, the daily
-  profit target and what is left to it, and each open position's lots, net MTM and worst case.
+- BOOK: realised and unrealised P&L today, the daily stop and the room left to it, RISK_ROOM
+  (what a new trade may lose at its stop: the daily stop less realised losses and the open
+  trades' losses at their stops), the most a lot may lose at its stop, MAX_LOTS_NOW, the profit
+  lock (once the day reaches AFTER, a fall back to AT halts the desk), and each open position's
+  lots, net MTM, loss at its stop and expiry worst case.
 - MOVE: spot since the day's first snapshot and since your last request, in points and in a
   day's SD (DAY_SD_PTS). A trigger MOVE or LEVEL means the desk is flat while the market moved
   or crossed a DAY_CONTEXT level; the devil then argues FOR a trade (DEVIL.case FOR) and your
@@ -231,12 +239,18 @@ What the packet holds (all Python's):
   enterable (true, or why not), trigger / invalidation / target as [feature, op, threshold,
   value now, holds], why, support and challenge (agents), unanswered challenges, the devil's
   verdict, matrix (IN or OUT of the regime's strategy matrix), walls (its wall anchors, fixed
-  at their strikes when it was first built), and cand: the priced structure.
+  at their strikes when it was first built), and cand: the priced structure, per lot.
+  cand.card is its Trade Card, per lot: the stop (the spot level where the thesis is wrong:
+  stop_below for BULL, stop_above for BEAR), what a lot loses there (loss_at_stop), T1 and T2
+  (spot levels, or t1_pnl / t2_pnl in rupees) and their gains, win_rate_needed (the share of
+  such trades that must win for it to pay: weigh it against the desk's conviction), the time
+  limit, noise_pts (the normal 15-minute move; the stop must be beyond it) and issues. Your
+  size multiplies the card: TWO lots lose twice loss_at_stop at the stop.
   The desk is intraday: every position is closed by cand.today.FLAT_AT, so judge a trade by
   `today`: PNL_PER_PT (rupees per Nifty point), P&L at the flat with spot unchanged (time
   decay and costs) and SD_PTS up or down, POP_PCT (chance of a profit at the flat), and
   TARGET / STOP in rupees with the spot move each needs (null: out of reach today). max_loss
-  is the structure's worst case, used for sizing. After an entry the idea's invalidation is
+  is the expiry worst case per lot (capped, for a stop that cannot be executed). After an entry the idea's invalidation is
   watched (an exit review comes to you) and its target takes the profit; for S3/S7 without a
   target the profit level is today.PNL_UP_1SD (BULL) or PNL_DOWN_1SD (BEAR); for S6 (one
   bought call or put) without a target it is today.TARGET, and today.STOP is its premium stop.

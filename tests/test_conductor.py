@@ -24,7 +24,7 @@ MARKERS = {"price": "price and futures analyst", "chain": "options-chain analyst
 FIELDS = {"price": {"bias": "BULL"},
           "chain": {"bias": "BULL", "support_strike_ref": "PUT_WALL_1", "resistance_strike_ref": None,
                     "positioning": "PUT_SUPPORTED"},
-          "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "FULL"},
+          "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "ONE"},
           "breadth": {"confirms_trend": "YES", "leaders": ["HDFCBANK"]}}
 
 
@@ -134,7 +134,7 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     assert c.watches.get("w1").status == "LIVE" and c.board.notebook("chain")["mandate"].startswith("Watch")
     assert r.trigger.kind == "DECISION" and r.trigger.reasons[0] == "IDEA i1 ARMED: FADE_DOWN S4"
     assert "FIRST: opening range complete" in r.trigger.reasons
-    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "FULL", "thesis": "Puts defended.",
+    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "ONE", "thesis": "Puts defended.",
                   "invalidation": "Spot below PUT_WALL_1.",
                   "inval": [{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}]}
     res = c.decide(r.trigger, MARKET, offers(c.ideas), set(), at("09:30"))
@@ -206,7 +206,7 @@ def test_trader_cannot_trade_at_the_opening_and_held_requests_return(tmp_path):
     minute(c, snaps, day, "09:20")
     r = minute(c, snaps, day, "09:25")
     armed(c.ideas, at("09:22"))
-    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "FULL", "thesis": "Early.", "invalidation": "n/a"}
+    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "ONE", "thesis": "Early.", "invalidation": "n/a"}
     res = c.decide(r.trigger, MARKET, offers(c.ideas), set(), at("09:25"))
     assert res.decision.action.value == "NO_TRADE"
     r = minute(c, snaps, day, "09:30")
@@ -268,7 +268,7 @@ def test_position_invalidation_reaches_the_head_trader_without_waiting_for_the_m
     c, d, snaps, day = make(tmp_path)
     minute(c, snaps, day, "09:20")
     c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, {}, set(), at("09:25"))
-    enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="FULL", thesis="t", invalidation="i",
+    enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="ONE", thesis="t", invalidation="i",
                            inval=[{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}])
     c.position_watches(enter, CID, MARKET, at("09:31"))
     broken = json.loads(json.dumps(MARKET))

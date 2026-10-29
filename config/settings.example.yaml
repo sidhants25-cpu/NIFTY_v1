@@ -51,27 +51,28 @@ ideas:                         # trade ideas (desk.ideas, docs/TRADE_IDEAS_DESIG
   max_live: 3                    # ideas proposed, tracked or armed at once; a new one over this must replace one
   max_per_day: null              # proposals per day, rejected ones included; null: no daily cap
   arm_min: 2                     # snapshots in a row a trigger / invalidation / target must hold
-  min_pop_pct: 30.0              # intraday floor on today.POP_PCT (zero-drift, so directional ideas sit low;
-                                 # 29 Oct candidates ran 36.8-46.5). Sidhant's to set; null switches it off
 
 storage:
   dir: data
   flush_every_s: 10
 
-risk:                          # set by Sidhant 2026-10-28: Rs 2L capital, 10% daily stop, intraday only
+risk:                          # docs/RISK_DESIGN.md, agreed with Sidhant 2026-10-29: Rs 2L capital, intraday only
   capital: 200000
   intraday_only: true
-  max_daily_loss_pct: 10.0
-  daily_profit_target_pct: 5.0     # Rs 10,000; once realised P&L reaches it, no new entries today
-  max_loss_per_trade_pct: 5.0      # Rs 10,000; two full losses = daily stop
+  max_daily_loss_pct: 10.0         # Rs 20,000: realised losses + every open trade's loss at its stop must fit
   max_weekly_loss_pct: 20.0
+  loss_per_lot_at_stop: 3000       # Rs a lot may lose at its Trade Card's stop (sizes are 1, 2 or 3 lots)
+  max_expiry_loss_per_trade: 36000 # catastrophe cap if a stop cannot be executed (3 ATM lots ~ Rs 34,000)
+  max_capital_in_use: 120000       # premiums paid + margin blocked, all open trades
+  spread_margin_per_lot: 32000     # estimate of the margin a hedged short structure blocks a lot (lot 65)
   max_open_structures: 2
-  max_lots_per_structure: 4
-  max_margin_utilisation_pct: 60
+  max_lots_per_structure: 3        # ONE, TWO or THREE lots by conviction
+  losing_streak_one_lot: 2         # after this many losing trades in a row, 1 lot until a winner
+  profit_lock_after: 10000         # once the day reaches +Rs 10,000 ...
+  profit_lock_at: 5000             # ... a fall back to +Rs 5,000 halts the desk (null switches the lock off)
   no_entry_before: "09:30"
   no_entry_after: "14:30"
   no_entry_after_expiry_day: "13:30"
   force_flat: "15:15"
   max_tick_age_s: 5
-  consecutive_losses_halve_size: 3
   reprice_tolerance_pct: 10        # an ENTER is refused if the net premium moved more than this since it was offered

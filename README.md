@@ -191,19 +191,20 @@ waiting on any model; the model calls then run whenever the previous ones have f
   most likely to be taken (one the head trader challenged, else the latest armed one, else the
   tracked one closest to arming).
 - `scripts.trader pending` shows the desk view: trigger, data health, what changed since the last
-  request, the book (day P&L, room to the daily stop, distance to the profit target, each open
-  position's MTM and worst case), one line per specialist (changed or not), coverage, the lead's
+  request, the book (day P&L, room to the daily stop, the risk room for a new trade's stop, the
+  profit lock, each open position's MTM, loss at its stop and worst case), one line per specialist (changed or not), coverage, the lead's
   brief, the devil, watches, and the IDEAS table with the scenario each fits. An idea can be
-  entered only when it is armed and an entry is possible: not when halted, at the profit target,
-  at the open-structure limit, or when a decision taking the full deadline would land after the
+  entered only when it is armed, its Trade Card passes and an entry is possible: not when halted
+  (daily stop or profit lock), at the open-structure limit, or when a decision taking the full deadline would land after the
   entry cutoff.
   With nothing open and no entry possible for the rest of the day, the agents stand down. `show`, `order`, `approve`/`drop` and
   `decide --inval` are listed in `scripts/trader.py`.
 - Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30
   minutes old, is re-priced from live quotes (refused if the net premium moved more than
-  `risk.reprice_tolerance_pct`), and is refused if the scenario it fitted went OFF. HALF halves the
-  lots, never below 1 lot (so does half size for S7 and the regime's half-size cells, and the
-  halving after consecutive losses), and a structure that is already open is never offered again.
+  `risk.reprice_tolerance_pct`). The head trader sizes it ONE, TWO or THREE lots by conviction (one
+  lot after 2 losses in a row); each lot may lose at most `risk.loss_per_lot_at_stop` at its Trade
+  Card's stop, the open trades' losses at their stops must fit the daily stop, and a structure that
+  is already open is never offered again ([docs/RISK_DESIGN.md](docs/RISK_DESIGN.md)).
   Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
 
 ## Trade ideas
@@ -216,9 +217,10 @@ What the head trader can enter comes from the desk's own reasoning, not a delta 
   (`OC.CALL_WALLS.CALL_WALL_1`, `OC.ATM_STRIKE`, `PX.OR_HIGH`, `PLAN_LEVELS.LEVELS[0]`, …) plus a
   few listed strikes up or down, and trigger, invalidation and target conditions. It wakes at
   09:20, on a stance or scenario change, when its idea is rejected or dies, and on an order
-  (`order strategist --idea "..."`). At most 3 ideas are live and 8 proposed a day (`ideas` in the settings).
+  (`order strategist --idea "..."`). At most 3 ideas are live at once (`ideas` in the settings).
 - **Python** builds each idea the next minute (listed strikes with two-sided quotes on the feed,
-  the family's strike order, price, size, the grid's structure filters and an intraday floor),
+  the family's strike order, price per lot, liquidity, and its Trade Card: stop, targets, the loss
+  at the stop and the win rate it needs),
   re-prices it every minute, and arms it once its trigger has held for 2 snapshots; its
   invalidation kills it the same way. A rejection is posted on the idea's thread with the
   numbers, and the strategist may revise once. Specialists SUPPORT or CHALLENGE ideas on their

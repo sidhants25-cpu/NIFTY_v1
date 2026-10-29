@@ -29,9 +29,6 @@ selection:
   DOWN:        {CHEAP: [S3, S6], FAIR: [S3, S4, S6], RICH: [S4], EXPANDING: []}
   RANGE:       {CHEAP: [S5], FAIR: [S1], RICH: [S1, S2], EXPANDING: []}
 short_premium: [S1, S2, S4]
-half_size_cells:             # (trend, vol) cells traded at half size
-  - [STRONG_UP, EXPANDING]
-  - [STRONG_DOWN, EXPANDING]
 
 # Local option pricing (Black-76 on the put-call-parity forward). IV and greeks are
 # always solved from the latest prices; Upstox's values are kept only for comparison.

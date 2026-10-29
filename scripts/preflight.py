@@ -30,10 +30,10 @@ def check(day: date, smoke: bool = False, trader_smoke: bool = False) -> tuple[l
         risk = cfg.get('risk', {})
         if risk.get('capital') != 200000:
             fail('Expected paper risk.capital of Rs 200000; review config/settings.yaml')
-        for key in ('capital', 'max_daily_loss_pct', 'daily_profit_target_pct',
-                    'max_loss_per_trade_pct', 'max_weekly_loss_pct', 'max_open_structures',
-                    'max_lots_per_structure', 'max_margin_utilisation_pct', 'max_tick_age_s',
-                    'consecutive_losses_halve_size', 'reprice_tolerance_pct'):
+        for key in ('capital', 'max_daily_loss_pct', 'max_weekly_loss_pct', 'loss_per_lot_at_stop',
+                    'max_expiry_loss_per_trade', 'max_capital_in_use', 'spread_margin_per_lot',
+                    'max_open_structures', 'max_lots_per_structure', 'losing_streak_one_lot',
+                    'max_tick_age_s', 'reprice_tolerance_pct'):
             value = risk.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 fail(f'risk.{key} must be a finite positive number')

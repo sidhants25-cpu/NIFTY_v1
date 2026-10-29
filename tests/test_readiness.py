@@ -54,5 +54,5 @@ def test_entry_reserves_weekly_risk(cfg):
     cand, _ = condor(load_costs())
     gate = RiskGate(cfg['risk'])
     result = gate.check(cand, RiskState(realized_week=-39999), datetime(2026, 10, 29, 12),
-                        False, [0.5] * len(cand.legs), 10000, 0)
+                        False, [0.5] * len(cand.legs), 2000)
     assert not result.ok and any('weekly stop' in r for r in result.reasons)

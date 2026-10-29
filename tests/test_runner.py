@@ -25,7 +25,7 @@ from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 S3_IDEA = {"thesis": "BREAKOUT_UP", "family": "S3", "direction": "BULL",
            "legs": [{"action": "BUY", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 0},
                     {"action": "SELL", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 3}],
-           "trigger": [], "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}],
+           "trigger": [], "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}],
            "target": [], "why": "Trend up with fresh longs.", "refs": ["PX.FUT_BUILDUP"],
            "revises": None, "replaces": None}
 
@@ -35,7 +35,7 @@ def picking_trader(action="ENTER"):
         packet = json.loads(user.split("\n\nYour previous reply")[0])
         ideas = [i for i in packet["IDEAS"] if i.get("enterable") is True]
         if action == "ENTER" and ideas:
-            return json.dumps({"action": "ENTER", "idea_id": ideas[0]["id"], "size_choice": "FULL",
+            return json.dumps({"action": "ENTER", "idea_id": ideas[0]["id"], "size_choice": "ONE",
                                "thesis": "Analysts aligned with the regime.", "invalidation": "Regime flips."})
         return json.dumps({"action": "NO_TRADE", "candidate_id": None, "size_choice": "NONE",
                            "thesis": "Nothing compelling.", "invalidation": "n/a"})
@@ -50,7 +50,7 @@ def lenient_analyst():
 ROLE_FIELDS = {"price": {"bias": "NEUTRAL"},
                "chain": {"bias": "NEUTRAL", "support_strike_ref": None, "resistance_strike_ref": None,
                          "positioning": "DISAGREE"},
-               "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "HALF"},
+               "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "TWO"},
                "breadth": {"confirms_trend": "MIXED", "leaders": []}}
 
 
@@ -296,35 +296,33 @@ def test_an_open_structure_is_not_offered_again(inputs):
     assert [o.candidate_id for o in desk.state.open].count(held) == 1
 
 
-def test_half_size_rescales_the_trade_it_enters(inputs):
-    inputs.events = []
-
-    def half(system, user, schema):
+def sized(size):
+    def trader(system, user, schema):
         out = json.loads(picking_trader()(system, user, schema))
-        return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
+        return json.dumps({**out, "size_choice": size} if out["action"] == "ENTER" else out)
+    return trader
 
-    desk, book = make_desk(inputs, half)
+
+def test_the_head_trader_sizes_by_conviction_and_the_card_scales(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("THREE"))
     out = ask(desk, inputs, set(book))
     offered = out.offered["i1"]
-    assert offered.lots == 3 and out.entered.lots == 1
-    one = out.entered.cand
-    assert one.lots == 1 and one.max_profit < offered.max_profit / 2 and one.max_loss < offered.max_loss / 2
-    # The idea's one-SD profit level is scaled to the 1 lot held.
-    assert out.entered.target_pnl == pytest.approx(offered.today["PNL_UP_1SD"] / 3, abs=0.01)
-    assert desk.state.open[0].max_loss == one.max_loss
+    assert offered.lots == 1 and out.entered.lots == 3                 # ideas are priced per lot
+    three = out.entered.cand
+    assert three.max_profit > 2.5 * offered.max_profit and three.max_loss > 2.5 * offered.max_loss
+    # The idea's one-SD profit level is scaled to the 3 lots held.
+    assert out.entered.target_pnl == pytest.approx(offered.today["PNL_UP_1SD"] * 3, abs=0.01)
+    risk = desk.state.open[0]
+    assert risk.max_loss == three.max_loss and risk.at_stop == pytest.approx(3 * out.entered.card["loss_at_stop"])
+    assert out.entered.card["lots"] == 3 and risk.capital > 0                # a spread blocks margin
 
 
-def test_half_of_one_lot_is_one_lot(inputs):
+def test_after_a_losing_streak_the_desk_enters_one_lot(inputs):
     inputs.events = []
-
-    def half(system, user, schema):
-        out = json.loads(picking_trader()(system, user, schema))
-        return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
-
-    desk, book = make_desk(inputs, half)
-    desk.gate.trade_limit = 3500                            # room for one lot only
+    desk, book = make_desk(inputs, sized("THREE"))
+    desk.state.consecutive_losses = desk.gate.streak_one_lot
     out = ask(desk, inputs, set(book))
-    assert out.offered["i1"].lots == 1
     assert out.blocked is None and out.entered is not None and out.entered.lots == 1
 
 
@@ -358,7 +356,10 @@ def test_head_trader_sees_the_book(inputs):
     assert b["REALISED_TODAY"] == -1500.0 and b["OPEN"][held]["LOTS"] == out.entered.lots
     assert b["DAY_PNL"] == pytest.approx(-1500.0 + b["UNREALISED"], abs=0.01)
     assert b["ROOM_TO_STOP"] == pytest.approx(20000 + b["DAY_PNL"], abs=0.01)
-    assert b["TO_TARGET"] == 11500.0 and b["OPEN"][held]["WORST_CASE"] == desk.state.open[0].max_loss
+    assert b["OPEN"][held]["WORST_CASE"] == desk.state.open[0].max_loss
+    assert b["OPEN"][held]["AT_STOP"] == desk.state.open[0].at_stop
+    assert b["RISK_ROOM"] == pytest.approx(20000 - 1500 - desk.state.open[0].at_stop, abs=0.01)
+    assert b["MAX_LOTS_NOW"] == 3 and b["PROFIT_LOCK"]["AFTER"] == 10000
     assert seen[-1]["HEADER"]["ENTRIES"] == "OPEN"
 
 
