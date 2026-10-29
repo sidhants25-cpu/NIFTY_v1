@@ -156,7 +156,7 @@ PROPOSED ──built ok──▶ TRACKED ──trigger holds 2 min──▶ ARME
 - **ARMED**: the trigger has held for 2 snapshots and the idea has a built candidate. The conductor puts `IDEA i3 ARMED: BREAKOUT_UP` at the front of the pending head-trader reasons. The 5-minute gap applies. Passing on an armed idea (NO_TRADE) leaves it armed and enterable in later requests without asking again; it goes back to TRACKED when its trigger has failed for 2 snapshots.
 - **ENTERED**: the head trader answers ENTER with the idea's id, FULL or HALF. Execution is unchanged: re-price tolerance, coverage, risk gate. The idea's invalidation becomes the position's POSITION watches (with any `--inval` the trader adds), and its target becomes an exit.
 - **DEAD**: the invalidation held for 2 snapshots, the entry cutoff passed (`no_entry_after`, 13:30 on expiry day), the head trader or strategist killed it, or it was replaced. A dead idea keeps its record and its shadow result, and its thread is settled so it leaves the inboxes.
-- **Caps**: at most 3 ideas PROPOSED, TRACKED or ARMED at once (`ideas.max_live`), and at most 8 proposed per day (`ideas.max_per_day`), rejected ones included. A new idea over the live cap must name the one it replaces.
+- **Caps**: at most 3 ideas PROPOSED, TRACKED or ARMED at once (`ideas.max_live`), and no daily cap on proposals by default (`ideas.max_per_day: null`; a number caps proposals per day, rejected ones included). A new idea over the live cap must name the one it replaces.
 
 ## Who does what
 

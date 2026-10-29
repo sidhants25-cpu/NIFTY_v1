@@ -179,7 +179,7 @@ def test_a_rejected_idea_may_be_revised_once_and_caps_hold(tmp_path):
     assert book.check_new(IDEA, "strategist") is None
     book.propose("strategist", IDEA, at("10:05"))
     assert book.check_new(IDEA, "strategist").startswith("4 ideas proposed today")
-    book.max_per_day = 8
+    book.max_per_day = None                                                      # no daily cap
     assert book.check_new(IDEA, "strategist").startswith("2 ideas are live (max 2): name the one")
     assert book.check_new(IDEA, "strategist", kills=["i3"]) is None             # a kill in the same reply frees a slot
     new = book.propose("strategist", {**IDEA, "replaces": "i3"}, at("10:06"))
@@ -278,7 +278,7 @@ def test_the_strategist_proposes_is_bounced_over_the_cap_and_is_woken_by_a_rejec
     assert msg["say"].startswith("i1 FADE_DOWN S4 BULL: SELL PE @OC.PUT_WALLS.PUT_WALL_1 -1")
     assert msg["refs"]["OC.PUT_WALLS.PUT_WALL_1"] == 25400.0
     packet = o.called("strategist")[0]
-    assert packet["IDEAS"] == {"LIVE": [], "DONE": [], "SLOTS": 3, "LEFT_TODAY": 8} and packet["DESK"]["WAKE"] == ["TASK m1 from opus"]
+    assert packet["IDEAS"] == {"LIVE": [], "DONE": [], "SLOTS": 3} and packet["DESK"]["WAKE"] == ["TASK m1 from opus"]
     # Its idea reaches every specialist's inbox.
     assert c.board.inbox("chain")[0]["thread"] == idea.thread
 

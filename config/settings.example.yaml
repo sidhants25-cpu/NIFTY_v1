@@ -49,7 +49,7 @@ mesh:                          # the agent mesh (desk.agents.conductor): who is 
 
 ideas:                         # trade ideas (desk.ideas, docs/TRADE_IDEAS_DESIGN.md)
   max_live: 3                    # ideas proposed, tracked or armed at once; a new one over this must replace one
-  max_per_day: 8                 # proposals per day, rejected ones included
+  max_per_day: null              # proposals per day, rejected ones included; null: no daily cap
   arm_min: 2                     # snapshots in a row a trigger / invalidation / target must hold
   min_pop_pct: 30.0              # intraday floor on today.POP_PCT (zero-drift, so directional ideas sit low;
                                  # 29 Oct candidates ran 36.8-46.5). Sidhant's to set; null switches it off

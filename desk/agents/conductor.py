@@ -1010,9 +1010,11 @@ class Conductor:
         done = [{"id": i.id, "status": i.status, "thesis": i.spec["thesis"], "family": i.spec["family"],
                  "note": i.reject or (i.history[-1][2] if i.history else None)}
                 for i in ideas if i.status not in LIVE and i.status != "ENTERED"][-5:]
-        return {"LIVE": [self._idea_row(i) for i in ideas if i.status in (*LIVE, "ENTERED")], "DONE": done,
-                "SLOTS": max(self.ideas.max_live - len(live), 0),
-                "LEFT_TODAY": max(self.ideas.max_per_day - len(ideas), 0)}
+        out = {"LIVE": [self._idea_row(i) for i in ideas if i.status in (*LIVE, "ENTERED")], "DONE": done,
+               "SLOTS": max(self.ideas.max_live - len(live), 0)}
+        if self.ideas.max_per_day is not None:
+            out["LEFT_TODAY"] = max(self.ideas.max_per_day - len(ideas), 0)
+        return out
 
     def _lead_ideas(self) -> list[dict]:
         if self.ideas is None:

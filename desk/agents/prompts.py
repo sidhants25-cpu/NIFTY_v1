@@ -134,7 +134,7 @@ Read DESK.TAPE (each specialist's stance and view), DESK.DESK_PLAN (the lead's w
 DAY_CONTEXT (the morning's guidance: levels, positioning, what to watch, each live feature's
 range today), HEAD_TRADER (its view and what it said to watch), your INBOX (orders, questions,
 challenges to your ideas) and IDEAS (your ideas: status, conditions now, the priced candidate
-and its `today` block, why one was rejected; SLOTS free and LEFT_TODAY). The morning's
+and its `today` block, why one was rejected; SLOTS free, and LEFT_TODAY if proposals are capped). The morning's
 guidance is not a rule: build ideas from today's data.
 
 An idea (field "idea", at most one per reply) is:

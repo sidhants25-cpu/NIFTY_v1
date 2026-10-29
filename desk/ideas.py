@@ -50,7 +50,7 @@ DEBIT_SPREADS = ("S3", "S7")
 MIN_DEBIT_RR = 1.5            # the grid's reward:risk floor for debit spreads (gen_debit_spreads)
 MIN_CONDOR_CREDIT = 0.25      # the grid's condor credit floor, as a share of the widest wing
 
-DEFAULTS = {"max_live": 3, "max_per_day": 8, "arm_min": 2, "min_pop_pct": 30.0}
+DEFAULTS = {"max_live": 3, "max_per_day": None, "arm_min": 2, "min_pop_pct": 30.0}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS idea (day TEXT, id TEXT, data TEXT, PRIMARY KEY (day, id));
@@ -330,7 +330,7 @@ class Idea:
 
 class IdeaBook:
     def __init__(self, db: str | Path | DeskDB, day: date, board: Board | None = None, max_live: int = 3,
-                 max_per_day: int = 8, arm_min: int = 2):
+                 max_per_day: int | None = None, arm_min: int = 2):
         self._dbh, self._owned = open_db(db)
         self.day = day.isoformat()
         self._db, self._lock = self._dbh.conn, self._dbh.lock
@@ -398,7 +398,7 @@ class IdeaBook:
     def check_new(self, spec: dict, by: str, kills: list[str] = ()) -> str | None:
         """Why a new idea from `by` cannot be accepted (caps, revises, replaces), or None."""
         ideas = self.all()
-        if len(ideas) >= self.max_per_day:
+        if self.max_per_day is not None and len(ideas) >= self.max_per_day:
             return f"{len(ideas)} ideas proposed today (max {self.max_per_day}); no more today"
         live = [i for i in ideas if i.status in LIVE and i.id not in kills]
         rep = spec.get("replaces")
