@@ -88,7 +88,9 @@ def resolve(fid: str, keys: set[str]) -> str | None:
     hits = []
     if "." in fid:
         head, rest = fid.split(".", 1)
-        hits = [k for k in keys if "." in k and k.split(".", 1)[0].startswith(head) and k.split(".", 1)[1] == rest]
+        # BR.X for BR_SUMMARY.X, OC.X for HIST_OC.X
+        hits = [k for k in keys if "." in k and k.split(".", 1)[1] == rest
+                and (k.split(".", 1)[0].startswith(head) or k.split(".", 1)[0].endswith("_" + head))]
     hits = hits or [k for k in keys if k.endswith("." + fid)]
     return min(hits, key=lambda k: (k.count("."), k)) if hits else None
 
@@ -114,7 +116,9 @@ def _trim(text: str, limit: int) -> str:
 
 def _repair(data: Any, exc: ValidationError) -> bool:
     """Fix in place what costs a whole read for nothing: an over-long string (trimmed at a
-    sentence end) and an extra key set to null. True only if every error was one of those."""
+    sentence end), an extra key set to null, and an extra key inside a post, watch or
+    hypothesis (dropped). A top-level extra with a value is still an error (it may carry an
+    invented number). True only if every error was one of those."""
     fixes = []
     for err in exc.errors():
         *path, last = err["loc"]
@@ -127,7 +131,8 @@ def _repair(data: Any, exc: ValidationError) -> bool:
         if err["type"] == "string_too_long" and isinstance(parent[last], str):
             limit = err["ctx"]["max_length"]
             fixes.append(lambda p=parent, k=last, n=limit: p.__setitem__(k, _trim(p[k], n)))
-        elif err["type"] == "extra_forbidden" and err["input"] is None:
+        elif err["type"] == "extra_forbidden" and (err["input"] is None or path):
+            # Agents copy fields they see on the board (a post's "c"); nothing reads them.
             fixes.append(lambda p=parent, k=last: p.pop(k))
         else:
             return False

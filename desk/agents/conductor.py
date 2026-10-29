@@ -54,6 +54,9 @@ log = logging.getLogger(__name__)
 OPUS_LABELS = ("REGIME.TREND", "REGIME.VOL")
 ON_FIRE = {OnFire.OWNER.value: "owner", OnFire.OWNER_LEAD.value: "owner+lead"}
 LEAD_THREADS = 8
+LEAD_TAPE = ("PX.SPOT", "PX.VWAP", "PX.OR_HIGH", "PX.OR_LOW", "PX.ADX_15M", "PX.FUT_BUILDUP", "OC.PCR_OI",
+             "OC.MAX_PAIN", "OC.CALL_WALLS", "OC.PUT_WALLS", "OC.ATM_IV", "VOL.VIX", "VOL.VRP",
+             "BR.PCT_ADVANCING", "BR.PCT_ABOVE_VWAP")
 
 
 @dataclass
@@ -404,6 +407,8 @@ class Conductor:
                             "msgs": [[m["id"], m["t"][11:16], m["f"], m["to"], m["k"], m["say"]] for m in msgs[-3:]]})
         packet = round_floats({
             "TIME": _hhmm(now), "WAKE": reasons or ["after reviews"], "REGIME": market.get("REGIME"),
+            # The desk tape: what the lead's notes and chases may cite besides messages.
+            "MARKET": {f: v for f, v in self._values(market).items() if f in LEAD_TAPE},
             "DATA_STATUS": (market.get("DATA") or {}).get("STATUS"), "TAPE": tape, "STALE": stale,
             "THREADS": threads, "DESK_SO_FAR": self.board.desk_so_far(),
             "MANDATES": {s: notebooks.get(s, {}).get("mandate") for s in SPECIALISTS if notebooks.get(s, {}).get("mandate")},

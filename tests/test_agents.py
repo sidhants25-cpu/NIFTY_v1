@@ -253,3 +253,16 @@ def test_a_ref_copied_from_the_desk_view_resolves_to_the_feature():
     from desk.agents.validator import resolve
     keys = set(flatten({**MARKET, "DESK": {"INBOX": [{"msgs": [{"refs": {"OC.PCR_OI": 1.18}}]}]}}))
     assert resolve("DESK.INBOX[0].msgs[0].refs.OC.PCR_OI", keys) == "OC.PCR_OI"
+
+
+def test_a_history_feature_cited_under_its_section_name_resolves():
+    from desk.agents.validator import resolve
+    keys = set(flatten({**MARKET, "HIST_OC": {"WALL_OI": {"PUT_WALL_1": {"OI_CHG_DAY": 1.0}}}}))
+    assert resolve("OC.WALL_OI.PUT_WALL_1.OI_CHG_DAY", keys) == "HIST_OC.WALL_OI.PUT_WALL_1.OI_CHG_DAY"
+
+
+def test_an_extra_field_copied_from_the_board_is_dropped_not_fatal():
+    reply = _view(rationale="x " * 400, post=[{"k": "OBS", "to": None, "re": None, "refs": ["PX.SPOT"], "say": "ok",
+                                               "c": "LOW"}])
+    v = validate(reply, PriceView, MARKET)
+    assert len(v.rationale) <= 600 and v.post[0].say == "ok"
