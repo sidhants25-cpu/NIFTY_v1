@@ -19,7 +19,7 @@ PLAN = {"for": "2026-10-28", "asof": "2026-10-27", "lean": "MIXED", "conv": "LOW
 
 
 def _ctx(tmp_path, plan=PLAN):
-    return DayContext(tmp_path / "trader_state" / "2026-10-28.json", DAY, plan)
+    return DayContext(tmp_path / "trader_state" / "2026-10-28.json", DAY, plan, confirm_min=1)
 
 
 def _states(ctx):
@@ -105,3 +105,18 @@ def test_desk_request_carries_plan_and_notes(inputs, tmp_path):
         assert out.entered.cand.candidate_id in desk.day.state["pos"]
     ask(desk, inputs, set(book))
     assert seen[-1]["TRADER_STATE"]["recent"][0]["view"] == "range day"
+
+
+def test_a_scenario_flickering_on_its_trigger_does_not_flip():
+    ctx = DayContext(__import__("pathlib").Path("unused.json"), DAY, PLAN, confirm_min=3)
+    t = lambda m: datetime(2026, 10, 28, 11, m)
+    for m, spot in enumerate([22450, 22450, 22500, 22450, 22450, 22450]):   # one minute back above
+        ctx.update_scenarios({"PX": {"SPOT": spot}, "VOL": {"VIX": 16}}, t(m))
+        if m == 1:
+            assert ctx.scenario_status()["DOWN"] == "ARMED"                    # not yet confirmed
+    assert ctx.scenario_status()["DOWN"] == "ACTIVE"
+    for m, spot in enumerate([22600, 22450, 22600, 22600], start=10):
+        ctx.update_scenarios({"PX": {"SPOT": spot}, "VOL": {"VIX": 16}}, t(m))
+    assert ctx.scenario_status()["DOWN"] == "ACTIVE"                           # two out of a row is not three
+    ctx.update_scenarios({"PX": {"SPOT": 22600}, "VOL": {"VIX": 16}}, t(14))
+    assert ctx.scenario_status()["DOWN"] == "OFF"

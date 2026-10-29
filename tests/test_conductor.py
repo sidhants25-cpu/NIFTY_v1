@@ -65,7 +65,7 @@ class Desk:
 def make(tmp_path):
     board = Board(tmp_path / "desk.db", DAY.date())
     snaps = SnapshotLog()
-    day = DayContext(tmp_path / "state.json", DAY.date(), PLAN)
+    day = DayContext(tmp_path / "state.json", DAY.date(), PLAN, confirm_min=1)
     d = Desk()
     c = Conductor(board, Mesh(board, snaps), Watches(tmp_path / "desk.db", DAY.date()), d.analyst, d.trader,
                   day, MeshConfig())
@@ -148,9 +148,11 @@ def test_questions_changes_gap_and_heartbeat(tmp_path):
     turned = json.loads(json.dumps(MARKET))
     turned["REGIME"]["TREND"] = "RANGE"
     r = minute(c, snaps, day, "09:33", turned)
-    assert set(r.woken) == {"price", "chain"} and r.trigger is None               # held: last request 09:30
+    assert r.woken == {} and r.trigger is None                                    # a label counts once it holds
+    minute(c, snaps, day, "09:34", turned)
     r = minute(c, snaps, day, "09:35", turned)
-    assert r.trigger and "REGIME.TREND UP -> RANGE" in r.trigger.reasons and r.woken == {}
+    assert set(r.woken) == {"price", "chain"}
+    assert r.trigger and "REGIME.TREND UP -> RANGE" in r.trigger.reasons
 
     d.abstain.add("vol")
     n = len(d.calls)

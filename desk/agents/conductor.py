@@ -37,7 +37,7 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
-from desk.agents.daycontext import DayContext
+from desk.agents.daycontext import CONFIRM_MIN, DayContext
 from desk.clock import hhmm as _hhmm
 from desk.agents.desk import CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
 from desk.agents.llm import Transport
@@ -124,6 +124,7 @@ class Conductor:
         self._flat: tuple[dict, dict] | None = None
         # Bookkeeping that must survive a restart lives on the board (kv); the rest is per process.
         self.labels: dict[str, Any] = {}
+        self._label_pend: dict[str, tuple[Any, int]] = {}      # label -> (new value, minutes held)
         self.pending: list[str] = []                 # head-trader reasons held back by the gap
         self.position_reasons: list[str] = []
         self.challenge: tuple[str, datetime] | None = None
@@ -273,7 +274,21 @@ class Conductor:
         return Trigger("DECISION", reasons, position=True)
 
     def _label_changes(self, values: dict) -> dict[str, tuple[Any, Any]]:
-        now = {fid: values.get(fid) for fid in LABELS}
+        """Labels that changed. A regime label counts once it has held for CONFIRM_MIN minutes
+        (it flickered UP/RANGE on a borderline score); scenarios are confirmed by the DayContext."""
+        raw = {fid: values.get(fid) for fid in LABELS}
+        now = dict(self.labels) if self.labels else dict(raw)
+        for fid, v in raw.items():
+            if v == now.get(fid):
+                self._label_pend.pop(fid, None)
+                continue
+            cand, n = self._label_pend.get(fid, (v, 0))
+            n = n + 1 if cand == v else 1
+            if n >= CONFIRM_MIN:
+                now[fid] = v
+                self._label_pend.pop(fid, None)
+            else:
+                self._label_pend[fid] = (v, n)
         if self.day:
             now.update({f"SC.{k}": v for k, v in self.day.scenario_status().items()})
         prev, self.labels = self.labels, now
