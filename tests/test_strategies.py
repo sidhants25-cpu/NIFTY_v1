@@ -130,3 +130,27 @@ def test_resized_matches_a_fresh_evaluation_at_that_size(costs):
     for f in ("max_loss", "max_profit", "costs", "reward_risk"):
         assert getattr(half, f) == pytest.approx(getattr(two, f), abs=0.02), f
     assert big.resized(4, costs) is big
+
+
+def test_intraday_block_says_what_the_trade_does_by_the_flat(costs):
+    chain = synthetic_chain(t=5 / 365)
+    c = gen_debit_spreads(chain, "e", 50, "BULL")[0]
+    # three hours to the flat: 5 days to expiry now, a little less then
+    evaluate(c, ctx(t_years=5 / 365, max_loss_per_trade=1e9, forward=SPOT, t_at_flat=(5 - 3 / 24) / 365,
+                    session_left=180 / (375 * 252), flat_at="15:15"), costs)
+    d = c.today
+    assert d["FLAT_AT"] == "15:15" and d["SD_PTS"] > 0
+    assert d["PNL_PER_PT"] == pytest.approx(c.net_delta * c.lots)
+    assert d["PNL_DOWN_1SD"] < d["PNL_SPOT_UNCHANGED"] < 0 < d["PNL_UP_1SD"]   # decay and costs cost when flat
+    assert 0 < d["POP_PCT"] < 50
+    assert d["STOP"] < 0 and d["STOP_MOVE_PTS"] < 0
+    # the debit target is a share of the at-expiry max profit: a long way off in one afternoon
+    assert d["TARGET_MOVE_PTS"] is None or d["TARGET_MOVE_PTS"] > d["SD_PTS"]
+    row = c.table_row()
+    assert "expiry_pop_pct" in row and "pop_pct" not in row and row["today"] == d
+
+
+def test_no_intraday_block_without_the_flat(costs):
+    c = gen_debit_spreads(synthetic_chain(), "e", 50, "BULL")[0]
+    evaluate(c, ctx(max_loss_per_trade=1e9), costs)
+    assert c.today is None

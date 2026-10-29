@@ -58,12 +58,26 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
     for _ in range(retries + 1):
         prompt = user if err is None else f"{user}\n\nYour previous reply was rejected: {err}. Fix it."
         try:
-            return validate(transport(system, prompt, json_schema), schema, packet, candidate_ids, message_ids)
+            reply = transport(system, prompt, json_schema)
+            _log_usage(transport, schema, system, prompt)
+            return validate(reply, schema, packet, candidate_ids, message_ids)
         except AgentOutputError as exc:
             err = str(exc)
+            log.info("llm %s reply rejected: %s", schema.__name__, err)
         except Exception as exc:  # network/API failure: no retry storm, abstain
             raise AgentOutputError(f"transport: {exc}") from exc
     raise AgentOutputError(err or "unknown")
+
+
+def _log_usage(transport: Transport, schema: type[BaseModel], system: str, prompt: str) -> None:
+    """One line per model call, so the size of each agent's context can be followed through the day."""
+    u = transport.usage() if hasattr(transport, "usage") else None
+    if not u:
+        log.info("llm %s chars=%d", schema.__name__, len(system) + len(prompt))
+        return
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", u.get("prompt_cache_hit_tokens"))
+    log.info("llm %s chars=%d prompt=%s cached=%s completion=%s", schema.__name__, len(system) + len(prompt),
+             u.get("prompt_tokens"), cached, u.get("completion_tokens"))
 
 
 def guard(decision: TraderDecision, cand_ids: set[str], open_ids: set[str],

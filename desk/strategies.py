@@ -13,6 +13,11 @@ to come from the desk's read.
 
 Max loss is the structure's worst case at expiry, and sizing uses it. Intraday
 stops usually exit earlier, but gaps and fast markets can blow through stops.
+
+The desk is intraday: every position is closed by the force-flat time. Breakevens, POP and
+max profit describe the structure at expiry; `today` says what the trade does by the flat
+(`intraday`): P&L per Nifty point, P&L at the flat for spot unchanged and one standard
+deviation up or down, the chance of a profit at the flat, and the spot each exit rule needs.
 """
 from __future__ import annotations
 
@@ -24,7 +29,7 @@ import numpy as np
 import pandas as pd
 
 from desk.costs import load_costs, order_charges, slippage  # noqa: F401  (load_costs re-exported)
-from desk.features.options import atm_strike
+from desk.features.options import atm_strike, black76
 
 STRATEGY_NAMES = {
     "S1": "Iron condor",
@@ -76,11 +81,15 @@ class Candidate:
     min_reward_risk: float = 0.0
     score: float = 0.0
     rejected: list[str] = field(default_factory=list)
+    today: dict | None = None            # by the force-flat time (`intraday`); None after it
 
     def table_row(self) -> dict:
-        """Flat row for the head-trader packet."""
+        """Flat row for the head-trader packet. Expiry-only figures carry an expiry_ prefix so no
+        reader mistakes them for what an intraday position earns; `today` holds that."""
         d = asdict(self)
         d["legs"] = [f"{l['action']} {l['strike']:.0f}{l['side']} @{l['price']:.2f}" for l in d["legs"]]
+        for k in ("breakevens", "pop_pct", "max_profit"):
+            d[f"expiry_{k}"] = d.pop(k)
         return d
 
     def resized(self, lots: int, costs: dict) -> "Candidate":
@@ -191,6 +200,13 @@ class Context:
     tick_size: float = 0.05
     min_oi: float = 50_000
     half_size: bool = False
+    # Intraday: the forward the IVs were solved on, years to expiry at the force-flat time,
+    # trading-session fraction of a year left until it (for the spot distribution), its HH:MM.
+    forward: float | None = None
+    rate: float = 0.0
+    t_at_flat: float | None = None
+    session_left: float | None = None
+    flat_at: str | None = None
 
 
 def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
@@ -243,10 +259,68 @@ def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
     if cand.max_profit is not None and cand.max_profit <= 0:
         cand.rejected.append("no profit after costs")
 
+    if ctx.forward and ctx.t_at_flat is not None and ctx.session_left and lots >= 1:
+        cand.today = intraday(cand, ctx)
+
     # Probability-weighted payoff per rupee risked, penalised for wide spreads and extra legs.
     rr = min(cand.reward_risk, MAX_SCORED_RR) if cand.max_loss > 0 else 0.0
     cand.score = round(cand.pop_pct / 100 * rr - 0.01 * min(worst_spread, 10) - 0.005 * len(legs), 4)
     return cand
+
+
+def _exit_values(legs: list[Leg], fwds: np.ndarray, t: float, r: float) -> np.ndarray:
+    """Per-unit value of closing every leg at the flat across forwards: Black-76 at each leg's
+    IV now (sticky strike), less half the leg's spread for crossing it on the way out."""
+    out = np.zeros_like(fwds, dtype=float)
+    for l in legs:
+        px = np.array([black76(f, l.strike, t, l.iv / 100, r, l.side) for f in fwds])
+        out += l.sign * (np.maximum(px - l.spread_abs / 2, 0.0) if l.sign > 0 else px + l.spread_abs / 2)
+    return out
+
+
+def _spot_for(pnl: np.ndarray, moves: np.ndarray, level: float) -> float | None:
+    """The smallest move (in points, either way) at which the P&L curve reaches `level`."""
+    hit = np.where(pnl >= level)[0] if level >= 0 else np.where(pnl <= level)[0]
+    if hit.size == 0:
+        return None
+    return float(moves[hit[np.argmin(np.abs(moves[hit]))]])
+
+
+def intraday(cand: Candidate, ctx: Context) -> dict:
+    """What the trade does by the force-flat time, at its sized lots, net of round-trip costs.
+
+    Spot moves are drawn from a lognormal with sigma = ATM IV over the trading time left
+    (index vol accrues in market hours), exits are priced with Black-76 on calendar time to
+    expiry. TARGET/STOP are the exit rules (desk.paper.EXIT_RULES) in rupees, with the spot
+    move that reaches each at the flat (null: not within three standard deviations).
+    """
+    from desk.paper import EXIT_RULES          # paper imports this module
+
+    qty = cand.lots * cand.lot_size
+    sd_pts = ctx.spot * ctx.atm_iv * math.sqrt(ctx.session_left)
+    moves = np.linspace(-3 * sd_pts, 3 * sd_pts, 241)
+    entry = sum(l.sign * l.price for l in cand.legs)
+    pnl = (_exit_values(cand.legs, ctx.forward + moves, ctx.t_at_flat, ctx.rate) - entry) * qty - cand.costs
+    z = moves / sd_pts
+    w = np.exp(-0.5 * z * z)
+    w /= w.sum()
+    at = lambda m: round(float(np.interp(m, moves, pnl)), 2)
+    out = {"FLAT_AT": ctx.flat_at, "PNL_PER_PT": round(cand.net_delta * cand.lots, 2), "SD_PTS": round(sd_pts, 2),
+           "PNL_SPOT_UNCHANGED": at(0.0), "PNL_UP_1SD": at(sd_pts), "PNL_DOWN_1SD": at(-sd_pts),
+           "POP_PCT": round(float(w[pnl > 0].sum() * 100), 1)}
+    rules = EXIT_RULES.get(cand.strategy)
+    if rules:
+        basis = abs(entry) * qty
+        if "target_of_max" in rules:
+            target = rules["target_of_max"] * (cand.max_profit or 0.0)
+        else:
+            target = rules["target"] * basis
+        stop = -rules["stop"] * basis
+        out.update({"TARGET": round(target, 2), "TARGET_MOVE_PTS": _spot_for(pnl, moves, target),
+                    "STOP": round(stop, 2), "STOP_MOVE_PTS": _spot_for(pnl, moves, stop)})
+        for k in ("TARGET_MOVE_PTS", "STOP_MOVE_PTS"):
+            out[k] = None if out[k] is None else round(out[k], 2)
+    return out
 
 
 # --- generators -----------------------------------------------------------------

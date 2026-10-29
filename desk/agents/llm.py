@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import uuid
 from typing import Callable
 
@@ -50,6 +51,7 @@ class ChatCompletionsTransport:
             raise ValueError(f"reasoning_effort {reasoning_effort!r} not in {sorted(REASONING_EFFORTS)}")
         self.reasoning_effort = reasoning_effort
         self._json_mode = True
+        self._local = threading.local()      # the calling thread's last token usage (calls run in parallel)
         # OpenCode Go rejects calls without a session id (400 MissingSessionID); one per transport.
         self._http = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout,
                                   headers={"Authorization": f"Bearer {api_key}",
@@ -76,7 +78,13 @@ class ChatCompletionsTransport:
             self.reasoning_effort = None
             return self(system, user, schema)
         resp.raise_for_status()
-        return _strip_fences(resp.json()["choices"][0]["message"]["content"])
+        data = resp.json()
+        self._local.usage = data.get("usage")
+        return _strip_fences(data["choices"][0]["message"]["content"])
+
+    def usage(self) -> dict | None:
+        """Token usage the gateway reported for this thread's last call, if any."""
+        return getattr(self._local, "usage", None)
 
 
 def _strip_fences(text: str) -> str:

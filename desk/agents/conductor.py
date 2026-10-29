@@ -47,7 +47,7 @@ from desk.agents.roles import DOMAIN, LABELS, SECTIONS, SPECIALISTS
 from desk.agents.schemas import ANALYST_SCHEMAS, Action, LeadReport, OnFire, Size, TraderDecision
 from desk.agents.validator import AgentOutputError, flatten
 from desk.board import Board, ThreadLimit
-from desk.watches import Watch, Watches
+from desk.watches import MAX_LIVE_PER_AGENT, Watch, Watches
 
 log = logging.getLogger(__name__)
 
@@ -177,7 +177,7 @@ class Conductor:
             self._note_since(line)
             self.board.post("python", "OBS", f"Watch {w.describe()} fired. {w.note}".strip(), now,
                             snap=self.mesh.snap(), to=w.owner if w.owner in SPECIALISTS else None,
-                            refs={f: values.get(f) for f in (w.feature, w.thr_ref) if f})
+                            refs={f: round_floats(values.get(f)) for f in (w.feature, w.thr_ref) if f})
             if w.priority == "POSITION":
                 with self._lock:
                     self.position_reasons.append(f"POSITION {w.position}: invalidation {w.describe()} holds")
@@ -338,6 +338,10 @@ class Conductor:
             p = round_floats(section_packet(market, r))
             p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market),
                                                     seen=read_upto.get(r, 0)))
+            mine = [[w.id, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note]
+                    for w in self.watches.all(owner=r) if w.status in ("LIVE", "PROPOSED") and w.priority == "NORMAL"]
+            if mine:
+                p["DESK"]["MY_WATCHES"] = mine
             packets[r] = p
 
         def run(role: str):
@@ -361,7 +365,18 @@ class Conductor:
             for w in views[r].get("watches") or []:
                 on_fire = ON_FIRE.get(w["on_fire"], f"ask:{w['ask']}")
                 try:
-                    self.watches.add(r, w["feature"], w["op"], values, now, thr_ref=w["threshold_ref"],
+                    num = float(w["threshold_ref"])
+                    thr: dict[str, Any] = {"threshold": num}
+                except ValueError:
+                    thr = {"thr_ref": w["threshold_ref"]}
+                live = [x for x in self.watches.all("LIVE", r) if x.priority == "NORMAL"]
+                if not before_opening and len(live) >= MAX_LIVE_PER_AGENT:
+                    # The agent's newest tripwire replaces its oldest; it sees its own in DESK.MY_WATCHES.
+                    oldest = min(live, key=lambda x: x.created)
+                    self.watches.set_status(oldest.id, "DROPPED")
+                    self.board.reject(r, f"watch {oldest.id} replaced by a new one", now)
+                try:
+                    self.watches.add(r, w["feature"], w["op"], values, now, **thr,
                                      on_fire=on_fire, note=w["note"],
                                      status="PROPOSED" if before_opening else "LIVE")
                 except ValueError as exc:

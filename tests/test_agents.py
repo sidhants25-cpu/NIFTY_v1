@@ -7,7 +7,7 @@ from desk.agents.conductor import Conductor, MeshConfig, Trigger
 from desk.agents.llm import api_schema
 from desk.agents.mesh import Mesh
 from desk.agents.schemas import PriceView, TraderDecision
-from desk.agents.validator import AgentOutputError, foreign_numbers, packet_numbers, validate
+from desk.agents.validator import AgentOutputError, flatten, foreign_numbers, packet_numbers, validate
 from desk.board import Board
 from desk.watches import Watches
 
@@ -229,3 +229,27 @@ def test_evidence_may_cite_a_nested_key_by_its_tail():
     assert validate(json.dumps(view), PriceView, packet).bias.value == "NEUTRAL"
     with pytest.raises(AgentOutputError, match="unknown feature"):
         validate(json.dumps({**view, "evidence": ["PX.MADE_UP"]}), PriceView, packet)
+
+
+def _view(**kw):
+    return json.dumps({"conviction": "LOW", "evidence": ["PX.SPOT"], "rationale": "ok", "bias": "BULL", **kw})
+
+
+def test_watch_threshold_is_a_packet_number_or_a_feature_on_the_same_scale():
+    from desk.agents.schemas import PriceView
+    w = lambda f, op, thr: _view(watches=[{"feature": f, "op": op, "threshold_ref": thr}])
+    ok = validate(w("OC.PCR_OI", "<", "1.18"), PriceView, MARKET)
+    assert ok.watches[0].threshold_ref == "1.18"
+    assert validate(w("PX.SPOT", "<", "PX.VWAP"), PriceView, MARKET).watches[0].threshold_ref == "PX.VWAP"
+    with pytest.raises(AgentOutputError, match="not a number in the packet"):
+        validate(w("OC.PCR_OI", "<", "1.25"), PriceView, MARKET)
+    with pytest.raises(AgentOutputError, match="same scale"):
+        validate(w("OC.PCR_OI", ">", "VOL.VIX"), PriceView, MARKET)
+    with pytest.raises(AgentOutputError, match="moves_by needs a number"):
+        validate(w("OC.PCR_OI", "moves_by", "VOL.VRP"), PriceView, MARKET)
+
+
+def test_a_ref_copied_from_the_desk_view_resolves_to_the_feature():
+    from desk.agents.validator import resolve
+    keys = set(flatten({**MARKET, "DESK": {"INBOX": [{"msgs": [{"refs": {"OC.PCR_OI": 1.18}}]}]}}))
+    assert resolve("DESK.INBOX[0].msgs[0].refs.OC.PCR_OI", keys) == "OC.PCR_OI"

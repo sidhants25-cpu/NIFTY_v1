@@ -80,6 +80,9 @@ def resolve(fid: str, keys: set[str]) -> str | None:
     """The full packet path for a feature id, or None. Exact match first; then a section cited
     by a short name (BR.PCT_ADVANCING for BR_SUMMARY.PCT_ADVANCING); then a nested key cited by
     its tail (BR.PCT_ADVANCING inside REGIME.TREND_VOTES). Among several, the shallowest."""
+    # A ref copied out of the DESK view keeps its path (DESK.INBOX[2].msgs[0].refs.OC.PCR_OI): cite the feature.
+    if ".refs." in fid:
+        fid = fid.rsplit(".refs.", 1)[1]
     if fid in keys:
         return fid
     hits = []
@@ -166,7 +169,7 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
         if t.thread not in (message_ids or set()):
             raise AgentOutputError(f"unknown thread {t.thread!r}")
     if isinstance(getattr(obj, "watches", None), list) and obj.watches:
-        update["watches"] = [_check_watch(w, keys, values) for w in obj.watches]
+        update["watches"] = [_check_watch(w, keys, values, packet_numbers(packet)) for w in obj.watches]
     if getattr(obj, "inval", None):
         update["inval"] = [_check_inval(c, keys, values, packet_numbers(packet)) for c in obj.inval]
     for ref_field in ("support_strike_ref", "resistance_strike_ref", "strongest_objection_ref"):
@@ -214,11 +217,29 @@ def _numeric_feature(fid: str, keys: set[str], values: dict[str, Any], what: str
     return sid
 
 
-def _check_watch(w, keys: set[str], values: dict[str, Any]):
+def _check_watch(w, keys: set[str], values: dict[str, Any], allowed: set[float]):
+    """The threshold is a number copied from the packet, or a feature on the same scale as the
+    watched one: first live runs produced OC.MAX_PAIN_DIST_PCT > OC.SKEW_25D and OC.PCR_OI
+    moves_by OC.MAX_PAIN_DIST_PCT, which can fire but mean nothing."""
     if w.on_fire == OnFire.ASK and w.ask not in AGENTS:
         raise AgentOutputError(f"watch on_fire ASK needs a known agent in ask, got {w.ask!r}")
-    return w.model_copy(update={"feature": _numeric_feature(w.feature, keys, values, "watch feature"),
-                                "threshold_ref": _numeric_feature(w.threshold_ref, keys, values, "watch threshold")})
+    feature = _numeric_feature(w.feature, keys, values, "watch feature")
+    try:
+        num = float(w.threshold_ref.replace(",", ""))
+    except ValueError:
+        num = None
+    if num is not None:
+        if round(num, 6) not in allowed and round(abs(num), 6) not in allowed:
+            raise AgentOutputError(f"watch threshold {w.threshold_ref} is not a number in the packet")
+        return w.model_copy(update={"feature": feature, "threshold_ref": w.threshold_ref.replace(",", "")})
+    if w.op.value == "moves_by":
+        raise AgentOutputError("moves_by needs a number from the packet as the size of the move, not a feature id")
+    thr = _numeric_feature(w.threshold_ref, keys, values, "watch threshold")
+    a, b = values.get(resolve(w.feature, keys)), values.get(resolve(w.threshold_ref, keys))
+    if a and b and not (1 / 3 <= abs(a / b) <= 3):
+        raise AgentOutputError(f"watch compares {feature} with {thr}, which are not on the same scale; "
+                               f"use a number from the packet as the threshold")
+    return w.model_copy(update={"feature": feature, "threshold_ref": thr})
 
 
 def _check_inval(c, keys: set[str], values: dict[str, Any], allowed: set[float]):

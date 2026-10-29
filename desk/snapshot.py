@@ -77,6 +77,19 @@ def _before_today(df: pd.DataFrame, now: datetime) -> pd.DataFrame:
     return df[ts.dt.date < now.date()]
 
 
+def _session_basis(fut_today: pd.DataFrame, spot_today: pd.DataFrame, live: float) -> float:
+    """Volume-weighted futures-minus-spot basis over today's bars, the shift that turns the
+    futures VWAP into spot terms. The live basis (last trade vs index) jitters by 10+ points
+    minute to minute and made PX.VWAP jump with it; `live` is the fallback with no overlap."""
+    f = fut_today[["ts", "close", "volume"]].assign(ts=pd.to_datetime(fut_today["ts"]))
+    s = spot_today[["ts", "close"]].assign(ts=pd.to_datetime(spot_today["ts"]))
+    m = f.merge(s, on="ts", suffixes=("_f", "_s"))
+    vol = m["volume"].where(m["volume"] > 0, 1.0)
+    if m.empty or float(vol.sum()) <= 0:
+        return live
+    return float(((m["close_f"] - m["close_s"]) * vol).sum() / vol.sum())
+
+
 def build(x: Inputs, regime_cfg: dict) -> Built:
     now = x.now
     spot_today = _today(x.spot_5m, now)
@@ -89,7 +102,7 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     ema9, ema21, ema50 = (float(ind.ema(closes, n).iloc[-1]) for n in (9, 21, 50))
     adx15 = float(ind.adx(resample(x.spot_5m, 15)).iloc[-1])
     fut_vwap = float(ind.session_vwap(fut_today).iloc[-1])
-    vwap = fut_vwap - (fut - spot)            # futures VWAP shifted by the live basis
+    vwap = fut_vwap - _session_basis(fut_today, spot_today, fut - spot)
     or_high, or_low = ind.opening_range(spot_today, minutes=15)
     # Before the first 15 minutes are over the range is still forming (opening reviews from 09:16).
     session_start = pd.Timestamp(spot_today["ts"].iloc[0]).tz_localize(None)

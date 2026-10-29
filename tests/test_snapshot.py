@@ -123,3 +123,12 @@ def test_brief_and_desk_share_the_session_numbers(inputs):
     market = build(inputs, load_regime_config()).market
     assert last["LAST"]["RV_20D"] == market["VOL"]["RV_20D"] == base.rv20 * 100
     assert last["NEXT_SESSION_CPR"]["PIVOT"] == market["PX"]["CPR_PIVOT"] == base.cpr["pivot"]
+
+
+def test_vwap_is_shifted_by_the_session_basis_not_the_live_one():
+    from desk.snapshot import _session_basis
+    ts = pd.date_range("2026-10-29 09:15", periods=4, freq="5min")
+    spot = pd.DataFrame({"ts": ts, "close": [100.0, 101.0, 102.0, 103.0]})
+    fut = pd.DataFrame({"ts": ts, "close": [180.0, 181.0, 182.0, 183.0], "volume": [10, 10, 10, 10]})
+    assert _session_basis(fut, spot, live=95.0) == pytest.approx(80.0)        # a noisy last trade does not move it
+    assert _session_basis(fut.iloc[:0], spot, live=95.0) == 95.0
