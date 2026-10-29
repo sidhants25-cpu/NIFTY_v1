@@ -27,7 +27,7 @@ MAX_ASKS_PER_HOUR = 3
 THREAD_STATUS = ("OPEN", "SETTLED", "UNRESOLVED", "ESCALATED")
 INBOX_MESSAGES = 6
 TOPIC_CHARS = 80
-DESK_WIDE = ("OBS", "ASK")      # kinds that, sent to nobody in particular, reach every inbox
+DESK_WIDE = ("OBS", "ASK", "IDEA")   # kinds that, sent to nobody in particular, reach every inbox
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS msg (

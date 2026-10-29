@@ -2,7 +2,10 @@
 
 A reply is rejected if it fails its schema, cites a feature id or candidate id
 that is not in the packet, or contains a number in free text that does not
-appear in the packet it was given. A feature id given in short form (its tail, or
+appear in the packet it was given. A trade idea (the strategist's) is also
+rejected if a leg is anchored to something that is not a price level, its legs
+do not have its family's shape, or a condition compares features that are not
+on the same scale. A feature id given in short form (its tail, or
 under a section's short name: BR.PCT_ADVANCING for BR_SUMMARY.PCT_ADVANCING) is
 resolved to its full path rather than rejected.
 """
@@ -16,12 +19,14 @@ from pydantic import BaseModel, ValidationError
 
 from desk.agents.roles import AGENTS
 from desk.agents.schemas import ANALYST_KINDS, Kind, OnFire
+from desk.ideas import ANCHORS, PLAN_LEVEL, anchor_value, is_anchor, spec_error
 
 NUM = re.compile(r"(?<![A-Za-z_])[-+]?\d[\d,]*(?:\.\d+)?")
 # Small integers are allowed as ordinary words ("two analysts", "top 3 walls").
 FREE_INTEGERS = set(range(0, 11))
 # Sections a watch cannot use: they are not in the per-minute snapshot Python checks.
-NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "TRADER_STATE", "DAY_PLAN", "VIEW")
+NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "IDEAS", "TRADER_STATE", "DAY_PLAN",
+                 "VIEW", "HEAD_TRADER")
 
 
 class AgentOutputError(ValueError):
@@ -73,6 +78,8 @@ def _free_text_fields(obj: BaseModel) -> list[str]:
     texts += [h["text"] for h in d.get("hypotheses") or []]
     texts += [w["note"] for w in d.get("watches") or [] if isinstance(w, dict)]
     texts += [t["state"] for t in d.get("threads") or []]
+    if d.get("idea"):
+        texts.append(d["idea"]["why"])
     return texts
 
 
@@ -177,11 +184,13 @@ def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
         update["watches"] = [_check_watch(w, keys, values, packet_numbers(packet)) for w in obj.watches]
     if getattr(obj, "inval", None):
         update["inval"] = [_check_inval(c, keys, values, packet_numbers(packet)) for c in obj.inval]
+    if getattr(obj, "idea", None):
+        update["idea"] = _check_idea(obj.idea, keys, values, packet_numbers(packet))
     for ref_field in ("support_strike_ref", "resistance_strike_ref", "strongest_objection_ref"):
         ref = dumped.get(ref_field)
         if ref and resolve(ref, keys) is None and ref not in (candidate_ids or set()):
             raise AgentOutputError(f"unknown reference {ref!r} in {ref_field}")
-    for cid_field in ("candidate_id", "target_candidate_id"):
+    for cid_field in ("candidate_id", "idea_id", "target_candidate_id"):
         cid = dumped.get(cid_field)
         if cid and candidate_ids is not None and cid not in candidate_ids:
             raise AgentOutputError(f"unknown candidate id {cid!r}")
@@ -257,3 +266,45 @@ def _check_inval(c, keys: set[str], values: dict[str, Any], allowed: set[float])
     if round(num, 6) not in allowed and round(abs(num), 6) not in allowed:
         raise AgentOutputError(f"invalidation threshold {c.threshold} is not a number in the packet")
     return c.model_copy(update={"feature": feature, "threshold": c.threshold.replace(",", "")})
+
+
+def _check_condition(c, keys: set[str], values: dict[str, Any], allowed: set[float], what: str):
+    """An idea's condition: a numeric feature against a number copied from the packet, or against a
+    feature on the same scale (the watches' rule: a % against a ratio fires but means nothing)."""
+    c = _check_inval(c, keys, values, allowed)
+    try:
+        float(c.threshold)
+        return c
+    except ValueError:
+        pass
+    a, b = values.get(resolve(c.feature, keys)), values.get(resolve(c.threshold, keys))
+    if a and b and not (1 / 3 <= abs(a / b) <= 3):
+        raise AgentOutputError(f"{what} compares {c.feature} with {c.threshold}, which are not on the same scale; "
+                               f"use a number from the packet as the threshold")
+    return c
+
+
+def _anchor(fid: str, keys: set[str], values: dict[str, Any]) -> str:
+    """The full id of a leg's anchor, which must be a price level (desk.ideas.ANCHORS)."""
+    m = PLAN_LEVEL.match(fid)
+    if m:
+        if anchor_value(fid, {k: values[k] for k in ("PLAN_LEVELS.LEVELS",) if k in values}) is None:
+            raise AgentOutputError(f"anchor {fid}: no such plan level in PLAN_LEVELS.LEVELS")
+        return fid
+    full = resolve(fid, {k for k in keys if is_anchor(k)})
+    if full is None or not isinstance(values.get(full), (int, float)) or isinstance(values.get(full), bool):
+        raise AgentOutputError(f"anchor {fid} is not a price level; use one of {', '.join(ANCHORS)}, "
+                               f"OC.CALL_WALLS.*, OC.PUT_WALLS.* or PLAN_LEVELS.LEVELS[i]")
+    return full
+
+
+def _check_idea(idea, keys: set[str], values: dict[str, Any], allowed: set[float]):
+    legs = [l.model_copy(update={"at": _anchor(l.at, keys, values)}) for l in idea.legs]
+    update = {"legs": legs, "refs": _resolve_all(idea.refs, keys, "ref")}
+    for part in ("trigger", "invalidation", "target"):
+        update[part] = [_check_condition(c, keys, values, allowed, part) for c in getattr(idea, part)]
+    checked = idea.model_copy(update=update)
+    err = spec_error(checked.model_dump(mode="json"))
+    if err:
+        raise AgentOutputError(f"idea: {err}")
+    return checked

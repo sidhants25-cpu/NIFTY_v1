@@ -5,8 +5,9 @@ Needs .env (UPSTOX_ACCESS_TOKEN, OpenCode Go settings). With the default
 DESK_TRADER_BACKEND=interactive, keep a Claude Code session open in this folder
 running `/loop 1m /desk-round` so each head-trader request gets a decision.
 
-Every minute: a snapshot, then the mesh's Python side (orders, watches, wakes; never waits on
-a model), then its model calls whenever the previous ones have finished. Every 10 seconds:
+Every minute: a snapshot, then the trade ideas (built, re-priced and checked; the shadow book),
+then the mesh's Python side (orders, watches, wakes; never waits on a model), then its model
+calls whenever the previous ones have finished. Every 10 seconds:
 marks, stops, targets and kill switches. The feed is supervised: restarted if it dies, and
 while it is down the open legs are marked from REST quotes.
 """
@@ -31,10 +32,12 @@ from desk.board import Board
 from desk.db import DeskDB
 from desk.features.baseline import daily_baseline
 from desk.history import SnapshotLog, history_sections
+from desk.ideas import IdeaBook
 from desk.marketdata import (ChainCache, QuoteBook, candles, data_health, intraday_5m, overlay_live,
                              previous_5m, seed_today, stale_limits)
 from desk.regime import load_regime_config
 from desk.runner import Desk
+from desk.shadow import ShadowBook
 from desk.snapshot import Inputs
 from desk.store import MarketState, TickLog
 from desk.strategies import load_costs
@@ -127,15 +130,20 @@ async def main() -> None:
     trader = trader_transport_from_env()
     decide_within = float(getattr(trader, "deadline_s", None) or getattr(trader, "timeout_s", None)
                           or os.environ.get("DESK_TRADER_DEADLINE_S", "300"))
-    desk = Desk(cfg, regime_cfg, load_costs(), analyst_transport_from_env(), trader,
+    # The strategist's trade ideas and the shadow book live in the same database.
+    ideas = IdeaBook.from_cfg(db, now.date(), cfg, board=board)
+    costs = load_costs()
+    shadow = ShadowBook(db, now.date(), costs, quotes, arm_min=ideas.arm_min)
+    desk = Desk(cfg, regime_cfg, costs, analyst_transport_from_env(), trader,
                 quote=quotes, tick_age=state.age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
                 journal_dir=str(store / "journal"), state_path=str(store / "desk" / "state.json"), day=day,
-                extra_sections=history, mesh=Mesh(board, snapshots), decide_within_s=decide_within)
+                extra_sections=history, mesh=Mesh(board, snapshots), decide_within_s=decide_within,
+                ideas=ideas, shadow=shadow)
     desk.quote_source = quotes.source
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")
     conductor = Conductor(board, desk.mesh, Watches(db, now.date()), desk.analyst,
-                          desk.trader, day, MeshConfig.from_cfg(cfg), journal_dir=store / "journal")
+                          desk.trader, day, MeshConfig.from_cfg(cfg), journal_dir=store / "journal", ideas=ideas)
 
     def open_legs() -> set[str]:
         """Legs of open positions stay on the feed even after the strike window re-centres."""
@@ -227,6 +235,12 @@ async def main() -> None:
         except Exception as exc:
             log.warning("snapshot %s skipped: %s", now.strftime("%H:%M"), exc)
             return
+        try:
+            events = await asyncio.to_thread(desk.track_ideas, built, x, lot_size, feed.subs.all_keys())
+            for idea, ev in events:
+                log.info("idea %s %s (%s %s)", idea.id, ev, idea.spec["thesis"], idea.spec["family"])
+        except Exception:
+            log.exception("ideas %s: tracking failed", now.strftime("%H:%M"))
         # Nothing open and no entry possible for the rest of today: the agents stand down.
         quiet = desk.done_for_the_day(now) and not desk.open_ids()
         try:
@@ -305,7 +319,10 @@ async def main() -> None:
         await asyncio.sleep(EXIT_CHECK_S)
 
     ticks.flush()
-    day.close_day(desk.status(now_ist())["closed"])
+    summary = desk.ideas_day(store / "desk" / "ideas", now_ist())
+    for line in summary:
+        log.info("ideas: %s", line)
+    day.close_day(desk.status(now_ist())["closed"], ideas=summary)
     pnl = sum(p.pnl for p in desk.broker.closed)
     log.info("session done: %d trades, realised P&L %.0f", len(desk.broker.closed), pnl)
 

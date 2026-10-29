@@ -108,6 +108,9 @@ class Candidate:
                        reward_risk=self.reward_risk if max_profit is None else round(max_profit / max_loss, 3))
 
 
+def candidate_from_dict(d: dict) -> Candidate:
+    """A Candidate back from asdict() (desk state on disk, the idea store)."""
+    return Candidate(**{**d, "legs": [Leg(**l) for l in d["legs"]]})
 
 
 # --- leg selection helpers -------------------------------------------------------

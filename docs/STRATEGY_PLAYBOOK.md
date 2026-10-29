@@ -91,6 +91,7 @@ All strategies are **defined-risk**. No naked short options, ever. Strikes are c
 - **Build:** buy ~ATM/0.55Δ, sell next wall strike or ~0.25Δ. Use the next weekly expiry rather than the expiring one on expiry day, so gamma doesn't swing the spread.
 - **Filter:** reward:risk ≥ 1.5 to the short strike.
 - **Exit:** target 60–75% of max value; stop on 50% of debit lost OR trend label flips to opposite / `RANGE` for 15 consecutive minutes; time stop after 60 minutes without progress; flat by 15:15.
+- **Entered from a trade idea** (docs/TRADE_IDEAS_DESIGN.md): the idea's target conditions, or without any its one-SD profit level (`today.PNL_UP_1SD` / `PNL_DOWN_1SD`), replace the max-value target, which an intraday position cannot reach. Stops are unchanged.
 
 ### S4. Directional credit spread (trend, rich vol)
 - **When:** Trend `UP/DOWN` but Vol `RICH` (premium is expensive, so sell it rather than buy it).

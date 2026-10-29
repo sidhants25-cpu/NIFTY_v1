@@ -9,7 +9,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
@@ -51,7 +51,9 @@ class CycleResult:
 
 
 def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel],
-         candidate_ids: set[str] | None, retries: int = 1, message_ids: set[str] | None = None) -> BaseModel:
+         candidate_ids: set[str] | None, retries: int = 1, message_ids: set[str] | None = None,
+         check: Callable[[BaseModel], None] | None = None) -> BaseModel:
+    """`check`: a further test of the validated reply (raises AgentOutputError), e.g. the idea caps."""
     user = json.dumps(packet, default=str)
     json_schema = schema.model_json_schema()
     err = None
@@ -60,7 +62,10 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
         try:
             reply = transport(system, prompt, json_schema)
             _log_usage(transport, schema, system, prompt)
-            return validate(reply, schema, packet, candidate_ids, message_ids)
+            obj = validate(reply, schema, packet, candidate_ids, message_ids)
+            if check:
+                check(obj)
+            return obj
         except AgentOutputError as exc:
             err = str(exc)
             log.info("llm %s reply rejected: %s", schema.__name__, err)
@@ -80,11 +85,12 @@ def _log_usage(transport: Transport, schema: type[BaseModel], system: str, promp
              u.get("prompt_tokens"), cached, u.get("completion_tokens"))
 
 
-def guard(decision: TraderDecision, cand_ids: set[str], open_ids: set[str],
+def guard(decision: TraderDecision, idea_ids: set[str], open_ids: set[str],
           overridden: str | None = None) -> tuple[TraderDecision, str | None]:
-    """Turn a decision Python cannot carry out into NO_TRADE, with the reason."""
-    if decision.action == Action.ENTER and decision.candidate_id not in cand_ids:
-        overridden = "ENTER on a non-tradeable candidate"
+    """Turn a decision Python cannot carry out into NO_TRADE, with the reason. `idea_ids`: the
+    ideas that can be entered now."""
+    if decision.action == Action.ENTER and decision.idea_id not in idea_ids:
+        overridden = "ENTER on an idea that cannot be entered"
     if decision.action == Action.EXIT_REQUEST and decision.candidate_id not in open_ids:
         overridden = "EXIT_REQUEST on a position that is not open"
     if decision.action == Action.ENTER and decision.size_choice == Size.NONE:

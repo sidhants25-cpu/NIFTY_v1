@@ -1,0 +1,461 @@
+"""Trade ideas (desk.ideas): building from anchors, rejections, the lifecycle and caps, the
+strategist's seat in the conductor, the shadow book and the exits of a position entered from one."""
+import json
+from datetime import datetime
+
+import pytest
+
+from desk.agents.conductor import Conductor, MeshConfig
+from desk.agents.mesh import Mesh
+from desk.agents.schemas import StrategistReply
+from desk.agents.validator import AgentOutputError, flatten, validate
+from desk.board import Board
+from desk.ideas import IdeaBook, build, conditions, spec_error
+from desk.paper import Position, exit_signal
+from desk.shadow import ShadowBook
+from desk.strategies import Context, candidate_from_dict, load_costs, make_leg
+from desk.watches import Watches
+from tests.test_agents import CAND, IDEA, MARKET, armed
+from tests.test_snapshot import inputs  # noqa: F401  (fixture)
+from tests.test_strategies import SPOT, T, synthetic_chain
+
+NOW = datetime(2026, 10, 28, 11, 0)
+VALUES = {"OC.ATM_STRIKE": 25500.0, "OC.CALL_WALLS.CALL_WALL_1": 25700.0, "OC.PUT_WALLS.PUT_WALL_1": 25300.0,
+          "OC.MAX_PAIN": 25500.0, "PX.SPOT": SPOT, "PX.VWAP": 25480.0, "PX.OR_HIGH": 25540.0,
+          "PLAN_LEVELS.LEVELS": [["R1", 25640.0], ["S1", 25360.0]]}
+
+
+def at(hhmm: str) -> datetime:
+    h, m = map(int, hhmm.split(":"))
+    return NOW.replace(hour=h, minute=m)
+
+
+@pytest.fixture
+def costs():
+    return load_costs()
+
+
+def ctx(**kw) -> Context:
+    """The desk's pricing context at 11:00 with four hours to the flat (today's numbers included)."""
+    base = dict(spot=SPOT, t_years=T, atm_iv=0.13, lot_size=75, max_loss_per_trade=10000, max_lots=4,
+                forward=SPOT, rate=0.0, t_at_flat=T - 4.25 / 24 / 365, session_left=255 / (375 * 252), flat_at="15:15")
+    return Context(**{**base, **kw})
+
+
+def spec(family="S3", direction="BULL", legs=None, **kw):
+    legs = legs or [("BUY", "CE", "OC.ATM_STRIKE", 0), ("SELL", "CE", "OC.CALL_WALLS.CALL_WALL_1", 0)]
+    out = {"thesis": "BREAKOUT_UP", "family": family, "direction": direction,
+           "legs": [{"action": a, "side": s, "at": f, "steps": n} for a, s, f, n in legs],
+           "trigger": [], "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}],
+           "target": [], "why": "w", "refs": [], "revises": None, "replaces": None}
+    return {**out, **kw}
+
+
+# --- building ---------------------------------------------------------------------------
+
+def test_build_snaps_anchors_to_listed_strikes_and_prices_like_the_grid(costs):
+    chain = synthetic_chain()
+    cand, why = build(spec(), chain, VALUES, ctx(), costs, "2026-11-03")
+    assert why is None and cand.candidate_id == "S3:2026-11-03:B25500CE/S25700CE"
+    assert cand.lots >= 1 and cand.today["FLAT_AT"] == "15:15" and cand.max_loss <= 10000
+    # Priced from the same quotes the grid uses: asks for buys, bids for sells.
+    assert [l.price for l in cand.legs] == [make_leg(chain, 25500, "CE", "BUY").price,
+                                            make_leg(chain, 25700, "CE", "SELL").price]
+    # steps move along the listed strikes; a plan level is an anchor too; legs come in the grid's order.
+    moved, _ = build(spec(legs=[("SELL", "CE", "PLAN_LEVELS.LEVELS[0]", 1), ("BUY", "CE", "OC.ATM_STRIKE", -1)]),
+                     chain, VALUES, ctx(), costs, "2026-11-03")
+    assert moved.candidate_id == "S3:2026-11-03:B25450CE/S25700CE"
+
+
+def test_build_rejections_carry_the_reason_and_pythons_numbers(costs):
+    chain = synthetic_chain()
+    c = ctx()
+
+    def why(s, **kw):
+        cand, reason = build(s, kw.pop("chain", chain), kw.pop("values", VALUES), kw.pop("ctx", c), costs,
+                             "2026-11-03", **kw)
+        assert cand is None
+        return reason
+    assert why(spec(legs=[("BUY", "CE", "PX.PREV_HIGH", 0), ("SELL", "CE", "OC.ATM_STRIKE", 4)])) \
+        == "anchor PX.PREV_HIGH has no value now"
+    assert "off the quoted chain" in why(spec(legs=[("BUY", "CE", "OC.ATM_STRIKE", 0),
+                                                    ("SELL", "CE", "OC.CALL_WALLS.CALL_WALL_1", 5)]),
+                                         values={**VALUES, "OC.CALL_WALLS.CALL_WALL_1": 26500.0})
+    assert why(spec(), streamable={"K25500CE"}) == "25700CE is not on the live feed"
+    assert why(spec(legs=[("BUY", "CE", "OC.CALL_WALLS.CALL_WALL_1", 0), ("SELL", "CE", "OC.ATM_STRIKE", 0)])) \
+        .startswith("a BULL debit spread buys below the strike it sells (BUY 25700 SELL 25500)")
+    assert why(spec(legs=[("BUY", "CE", "OC.ATM_STRIKE", 0), ("SELL", "CE", "OC.MAX_PAIN", 0)])) \
+        .startswith("a BULL debit spread")                                       # one strike: no spread
+    assert why(spec(legs=[("BUY", "CE", "OC.ATM_STRIKE", 0), ("SELL", "CE", "OC.ATM_STRIKE", 1)])) \
+        .startswith("reward:risk")                                               # the grid's 1.5 floor
+    assert why(spec(), min_pop=60.0).startswith("today.POP_PCT")
+    assert "max loss" in why(spec(), min_pop=60.0)                               # with Python's numbers
+    # A credit spread whose family target cannot be reached by the flat needs a target of its own.
+    far = spec("S4", "BULL", [("SELL", "PE", "OC.PUT_WALLS.PUT_WALL_1", -4), ("BUY", "PE", "OC.PUT_WALLS.PUT_WALL_1", -6)])
+    assert "cannot be reached by 15:15" in why(far, min_pop=None)
+    target = [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_HIGH"}]
+    cand, ok = build({**far, "target": target}, chain, VALUES, c, costs, "2026-11-03", min_pop=None)
+    assert ok is None and cand.strategy == "S4"
+
+
+def test_spec_shape_is_checked_before_any_strike(costs):
+    assert spec_error(spec()) is None
+    assert spec_error(spec(direction="NEUTRAL")) == "S3 takes direction BULL or BEAR, not NEUTRAL"
+    assert "both PE" in spec_error(spec(direction="BEAR"))                       # a bear debit spread is puts
+    condor = spec("S1", "NEUTRAL", [("BUY", "PE", "OC.PUT_WALLS.PUT_WALL_1", -2), ("SELL", "PE", "OC.PUT_WALLS.PUT_WALL_1", 0),
+                                    ("SELL", "CE", "OC.CALL_WALLS.CALL_WALL_1", 0), ("BUY", "CE", "OC.CALL_WALLS.CALL_WALL_1", 2)])
+    assert spec_error(condor) is None
+    assert spec_error({**condor, "legs": condor["legs"][:3]}).startswith("S1 is a bought and a sold put")
+    assert spec_error(spec("S5", "LONG_VOL", [("BUY", "CE", "OC.ATM_STRIKE", 0), ("SELL", "PE", "OC.ATM_STRIKE", 0)])) \
+        == "S5 buys one call and one put"
+
+
+def test_the_strategists_reply_is_validated_like_every_reply():
+    packet = {**MARKET, "PLAN_LEVELS": {"LEVELS": [["S1", 25400.0]]}}
+    reply = {"conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "Writers defend PUT_WALL_1.",
+             "idea": {**IDEA, "legs": [{**IDEA["legs"][0], "at": "PUT_WALL_1"}, {**IDEA["legs"][1], "at": "PLAN_LEVELS.LEVELS[0]"}]}}
+    out = validate(reply, StrategistReply, packet)
+    assert out.idea.legs[0].at == "OC.PUT_WALLS.PUT_WALL_1"                     # short form resolved
+    leg = {**IDEA["legs"][0], "at": "OC.PCR_OI"}
+    for bad, err in (({"legs": [leg, IDEA["legs"][1]]}, "not a price level"),
+                     ({"legs": [{**leg, "at": "PLAN_LEVELS.LEVELS[3]"}, IDEA["legs"][1]]}, "no such plan level"),
+                     ({"direction": "BEAR"}, "both CE"),
+                     ({"why": "Spot to 25800 by the close."}, "numbers not present"),
+                     ({"trigger": [{"feature": "OC.PCR_OI", "op": ">", "threshold": "VOL.VIX"}]}, "same scale"),
+                     ({"trigger": [{"feature": "OC.PCR_OI", "op": ">", "threshold": "1.31"}]}, "not a number in the packet"),
+                     ({"invalidation": []}, "schema")):
+        with pytest.raises(AgentOutputError, match=err):
+            validate({**reply, "idea": {**reply["idea"], **bad}}, StrategistReply, packet)
+
+
+def test_conditions_and_missing_values():
+    conds = [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}, {"feature": "VOL.VIX", "op": "<", "threshold": "14.5"}]
+    holds, rows = conditions(conds, {"PX.SPOT": 25512.35, "PX.VWAP": 25480.1, "VOL.VIX": 13.2})
+    assert holds is True and rows[0] == ["PX.SPOT", ">", "PX.VWAP", 25512.35, True]
+    assert conditions(conds, {"PX.SPOT": 25400.0, "PX.VWAP": 25480.1})[0] is False   # one false is enough
+    assert conditions(conds, {"PX.SPOT": 25512.35, "PX.VWAP": 25480.1})[0] is None   # VIX missing: no change
+    assert conditions([], {})[0] is True                                             # no trigger: arms at once
+
+
+# --- the lifecycle and the caps ------------------------------------------------------------
+
+def book_with_board(tmp_path, **kw):
+    b = Board(tmp_path / "desk.db", NOW.date())
+    return IdeaBook(tmp_path / "desk.db", NOW.date(), board=b, **kw), b
+
+
+def test_lifecycle_arms_lapses_dies_and_posts_on_its_thread(tmp_path):
+    book, b = book_with_board(tmp_path)
+    idea = book.propose("strategist", IDEA, at("10:00"))
+    book.update(idea.id, thread=b.post("strategist", "IDEA", "i1 ...", at("10:00")))
+    book.built(idea.id, candidate_from_dict(CAND), None, at("10:01"))
+    assert book.get("i1").status == "TRACKED" and "built: S4:2026-11-03" in b.messages()[-1]["say"]
+    up, down = flatten(MARKET), {**flatten(MARKET), "PX.SPOT": 25450.0}
+    assert book.evaluate(up, at("10:01")) == []                                  # one snapshot is not enough
+    [(i, ev)] = book.evaluate(up, at("10:02"))
+    assert ev == "ARMED" and i.trig[0] == ["PX.SPOT", ">", "PX.VWAP", 25512.35, True]
+    book.evaluate(down, at("10:03"))
+    [(i, ev)] = book.evaluate(down, at("10:04"))                                 # the trigger failed twice
+    assert ev == "LAPSED" and i.status == "TRACKED"
+    broken = {**flatten(MARKET), "PX.SPOT": 25390.0}                             # below PUT_WALL_1
+    book.evaluate(broken, at("10:05"))
+    [(i, ev)] = book.evaluate(broken, at("10:06"))
+    assert ev == "DEAD" and i.history[-1][2].startswith("invalidation holds: PX.SPOT < OC.PUT_WALLS.PUT_WALL_1")
+    assert b.threads()[0]["status"] == "SETTLED"                                 # leaves the inboxes
+    assert [x.id for x in book.untold("strategist")] == ["i1"] and book.untold("strategist") == []
+
+
+def test_a_rejected_idea_may_be_revised_once_and_caps_hold(tmp_path):
+    book, _ = book_with_board(tmp_path, max_live=2, max_per_day=4)
+    book.propose("strategist", IDEA, at("10:00"))
+    book.built("i1", None, "today.POP_PCT 28.1 is under the floor 30.0", at("10:01"))
+    assert book.get("i1").status == "REJECTED" and book.get("i1").reject.startswith("today.POP_PCT")
+    assert book.check_new({**IDEA, "revises": "i9"}, "strategist") == "revises i9: not a rejected idea of yours"
+    book.propose("strategist", {**IDEA, "revises": "i1"}, at("10:02"))
+    book.built("i2", None, "still too thin", at("10:03"))
+    assert book.untold("strategist") == [book.get("i1")]                          # a failed revision does not wake it again
+    assert "revised once" in book.check_new({**IDEA, "revises": "i1"}, "strategist")
+    book.propose("strategist", IDEA, at("10:04"))
+    assert book.check_new(IDEA, "strategist") is None
+    book.propose("strategist", IDEA, at("10:05"))
+    assert book.check_new(IDEA, "strategist").startswith("4 ideas proposed today")
+    book.max_per_day = 8
+    assert book.check_new(IDEA, "strategist").startswith("2 ideas are live (max 2): name the one")
+    assert book.check_new(IDEA, "strategist", kills=["i3"]) is None             # a kill in the same reply frees a slot
+    new = book.propose("strategist", {**IDEA, "replaces": "i3"}, at("10:06"))
+    assert book.get("i3").status == "DEAD" and book.get("i3").history[-1][2] == f"replaced by {new.id}"
+
+
+def test_head_trader_arm_lasts_one_decision_and_the_window_closes(tmp_path):
+    book, _ = book_with_board(tmp_path)
+    book.propose("strategist", {**IDEA, "trigger": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_HIGH"}]}, at("10:00"))
+    with pytest.raises(ValueError, match="not tracked or armed"):
+        book.arm("i1", at("10:00"))                                              # not built yet
+    book.built("i1", candidate_from_dict(CAND), None, at("10:01"))
+    book.built("i1", None, "no two-sided quote at 25350PE", at("10:01"))
+    with pytest.raises(ValueError, match="no candidate now: no two-sided quote"):
+        book.arm("i1", at("10:01"))
+    book.built("i1", candidate_from_dict(CAND), None, at("10:02"))
+    book.arm("i1", at("10:02"))
+    assert book.get("i1").status == "ARMED" and book.get("i1").manual
+    book.evaluate({**flatten(MARKET), "PX.OR_HIGH": 25600.0}, at("10:03"))
+    book.evaluate({**flatten(MARKET), "PX.OR_HIGH": 25600.0}, at("10:04"))
+    assert book.get("i1").status == "ARMED"                                      # a manual arm does not lapse
+    book.after_decision(at("10:05"))
+    assert book.get("i1").status == "TRACKED"
+    book.close_window(at("14:31"))
+    assert book.get("i1").status == "DEAD" and book.get("i1").told
+
+
+def test_an_entered_ideas_target_is_an_event(tmp_path):
+    book, _ = book_with_board(tmp_path)
+    tgt = [{"feature": "PX.SPOT", "op": ">", "threshold": "OC.CALL_WALLS.CALL_WALL_1"}]
+    i = armed(book, at("10:00"), spec={**IDEA, "target": tgt})
+    book.enter(i.id, CAND["candidate_id"], at("10:01"))
+    hit = {**flatten(MARKET), "PX.SPOT": 25720.0}
+    book.evaluate(hit, at("10:02"))
+    [(idea, ev)] = book.evaluate(hit, at("10:03"))
+    assert ev == "TARGET" and idea.target_hit and book.evaluate(hit, at("10:04")) == []   # once
+
+
+# --- the strategist and the head trader ------------------------------------------------------
+
+class Office:
+    """Scripted strategist, specialists, lead and head trader."""
+
+    def __init__(self):
+        self.replies: list[dict] = []
+        self.calls: list[tuple[str, dict]] = []
+        self.decision = {"action": "NO_TRADE", "size_choice": "NONE", "thesis": "Wait.", "invalidation": "n/a"}
+
+    def analyst(self, system, user, schema):
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        if "desk lead (chief of staff)" in system:
+            self.calls.append(("lead", packet))
+            return json.dumps({"desk_so_far": "Quiet.", "threads": [], "brief": "Nothing new.", "escalate": None,
+                               "chase": []})
+        if "Role: strategist" in system:
+            self.calls.append(("strategist", packet))
+            reply = self.replies.pop(0) if self.replies else {}
+            return json.dumps({"conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "Read.", "idea": None, **reply})
+        if "devil's advocate" in system:
+            self.calls.append(("devil", packet))
+            return json.dumps({"conviction": "HIGH", "evidence": ["PX.VWAP"], "rationale": "Thin.",
+                               "target_candidate_id": packet["TOP_CANDIDATE"]["id"],
+                               "strongest_objection_ref": "TOP_CANDIDATE.cand.max_loss"})
+        role = next(r for r in ("price", "chain", "vol", "breadth") if f"Role: {r}" in system.replace("options-chain", "chain")
+                    .replace("volatility and event", "vol").replace("price and futures", "price"))
+        self.calls.append((role, packet))
+        fields = {"price": {"bias": "BULL"}, "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "FULL"},
+                  "chain": {"bias": "BULL", "support_strike_ref": None, "resistance_strike_ref": None, "positioning": "DISAGREE"},
+                  "breadth": {"confirms_trend": "YES", "leaders": []}}[role]
+        return json.dumps({"conviction": "LOW", "evidence": ["PX.SPOT"], "rationale": "Same.", **fields})
+
+    def trader(self, system, user, schema):
+        self.calls.append(("opus", json.loads(user.split("\n\nYour previous reply")[0])))
+        return json.dumps(self.decision)
+
+    def called(self, who):
+        return [p for r, p in self.calls if r == who]
+
+
+def office(tmp_path):
+    b = Board(tmp_path / "desk.db", NOW.date())
+    book = IdeaBook(tmp_path / "desk.db", NOW.date(), board=b)
+    o = Office()
+    c = Conductor(b, Mesh(b), Watches(tmp_path / "desk.db", NOW.date()), o.analyst, o.trader, None, MeshConfig(),
+                  ideas=book)
+    return c, o
+
+
+def test_the_strategist_proposes_is_bounced_over_the_cap_and_is_woken_by_a_rejection(tmp_path):
+    c, o = office(tmp_path)
+    o.replies = [{"idea": IDEA}]
+    rep = c._run_strategist(MARKET, at("10:00"), ["TASK m1 from opus"])
+    [idea] = c.ideas.all()
+    msg = c.board.message(idea.thread)
+    assert rep["idea"]["legs"][0]["at"] == "OC.PUT_WALLS.PUT_WALL_1" and msg["k"] == "IDEA" and msg["to"] is None
+    assert msg["say"].startswith("i1 FADE_DOWN S4 BULL: SELL PE @OC.PUT_WALLS.PUT_WALL_1 -1")
+    assert msg["refs"]["OC.PUT_WALLS.PUT_WALL_1"] == 25400.0
+    packet = o.called("strategist")[0]
+    assert packet["IDEAS"] == {"LIVE": [], "DONE": [], "SLOTS": 3, "LEFT_TODAY": 8} and packet["DESK"]["WAKE"] == ["TASK m1 from opus"]
+    # Its idea reaches every specialist's inbox.
+    assert c.board.inbox("chain")[0]["thread"] == idea.thread
+
+    c.ideas.max_live = 1
+    o.replies = [{"idea": IDEA}, {"idea": {**IDEA, "replaces": "i1"}}]          # bounced once, then fixed
+    c._run_strategist(MARKET, at("10:05"), ["STANCE price BULL -> NEUTRAL"])
+    assert len(o.called("strategist")) == 3 and c.ideas.get("i2").spec["replaces"] == "i1"
+    assert c.ideas.get("i1").status == "DEAD" and c.ideas.get("i2").status == "PROPOSED"
+
+    c.ideas.built("i2", None, "today.POP_PCT 21.4 is under the floor 30.0", at("10:06"))
+    c.board.put("opening_reads", at("09:20").isoformat())
+    obs = c.observe(MARKET, at("10:07"))
+    assert obs.woken["strategist"] == ["IDEA_REJECTED i2: today.POP_PCT 21.4 is under the floor 30.0"]
+    assert c.ideas.untold("strategist") == []                                    # told once
+    c.ideas.built("i2", None, "x", at("10:08"))
+    assert c._strategist_wakes(at("14:31"), True, {"SC.UP": ("ARMED", "ACTIVE")}, 0, False) == []   # never after the cutoff
+
+
+def test_an_armed_idea_goes_first_and_names_an_unanswered_challenge(tmp_path):
+    c, o = office(tmp_path)
+    for k in ("opening_opus", "first_decision", "last_opus"):
+        c.board.put(k, at("10:00").isoformat())
+    c.board.put("pending", ["HEARTBEAT: 30 minutes without a request"])
+    i = c.ideas.propose("strategist", IDEA, at("10:01"))
+    c.ideas.update(i.id, thread=c.board.post("strategist", "IDEA", "i1 ...", at("10:01")))
+    c.board.post("price", "CHALLENGE", "Spot is only just above VWAP.", at("10:02"), re=c.ideas.get("i1").thread)
+    c.ideas.built("i1", candidate_from_dict(CAND), None, at("10:02"))
+    c.ideas.evaluate(flatten(MARKET), at("10:02"))
+    c.ideas.evaluate(flatten(MARKET), at("10:03"))
+    trig = c._trigger(at("10:06"), {}, None)
+    assert trig.reasons == ["IDEA i1 ARMED: FADE_DOWN S4 (unanswered CHALLENGE m2 from price)",
+                            "HEARTBEAT: 30 minutes without a request"]
+    assert c._trigger(at("10:07"), {}, None) is None                             # announced once
+    c.ideas.kill("i1", at("10:08"), "opus")
+    c.board.put("pending", ["IDEA i1 ARMED: FADE_DOWN S4"])
+    assert c._trigger(at("10:09"), {}, None) is None                             # a stale idea reason is dropped
+
+
+def test_orders_kill_and_arm_reach_the_ideas(tmp_path):
+    c, o = office(tmp_path)
+    armed(c.ideas, at("10:00"))
+    c.ideas.propose("strategist", {**IDEA, "why": "Second."}, at("10:00"))
+    c.ideas.built("i2", candidate_from_dict(CAND), None, at("10:01"))
+    c.board.post("opus", "ORDER", "KILL: i1", at("10:02"))
+    c.board.post("opus", "ORDER", "ARM: i2 i9", at("10:02"))
+    c._apply_orders(at("10:03"))
+    assert c.ideas.get("i1").status == "DEAD" and c.ideas.get("i2").status == "ARMED" and c.ideas.get("i2").manual
+    assert "i9 is not tracked or armed" in c.board.rejects()[0]["error"]
+
+
+def test_the_lead_sees_ideas_and_who_backs_them(tmp_path):
+    c, o = office(tmp_path)
+    i = armed(c.ideas, at("10:00"))
+    c.ideas.update(i.id, thread=c.board.post("strategist", "IDEA", "i1 ...", at("10:00")))
+    c.board.post("chain", "SUPPORT", "Writers add at the wall.", at("10:01"), re=c.ideas.get("i1").thread)
+    c.board.post("breadth", "CHALLENGE", "Banks lag.", at("10:02"), re=c.ideas.get("i1").thread)
+    c._run_lead(MARKET, at("10:03"), ["after reviews"])
+    ideas = o.called("lead")[0]["IDEAS"]
+    assert ideas == [{"id": "i1", "thesis": "FADE_DOWN", "family": "S4", "status": "ARMED", "thread": "m1",
+                      "support": ["chain"], "challenge": ["breadth"], "unanswered": ["m3 breadth"]}]
+
+
+# --- the shadow book and a real position's idea exits -----------------------------------------------
+
+def test_shadow_book_fills_like_the_broker_and_exits_on_the_ideas_conditions(tmp_path, costs):
+    chain = synthetic_chain()
+    quotes = {r.instrument_key: (r.bid, r.ask) for r in chain.itertuples()}
+    sb = ShadowBook(tmp_path / "desk.db", NOW.date(), costs, lambda k: quotes[k])
+    cand, _ = build(spec(), chain, VALUES, ctx(), costs, "2026-11-03")
+    inval = [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}]
+    t = sb.open("IDEA", "i1", cand, at("10:00"), inval=inval, own_target=True, target_pnl=cand.today["PNL_UP_1SD"])
+    slip = costs["extra_slippage_ticks"] * costs["tick_size"]
+    assert t.entry == {l.instrument_key: pytest.approx(quotes[l.instrument_key][1] + slip if l.action == "BUY"
+                                                       else quotes[l.instrument_key][0] - slip) for l in cand.legs}
+    assert sb.open("IDEA", "i1", cand, at("10:01")) is None                      # one open trade per idea
+    grid = sb.open("GRID", cand.candidate_id, cand, at("10:01"))
+    hold = lambda p: None                                                          # no playbook exit fires
+    below = {"PX.SPOT": 25400.0, "PX.VWAP": 25480.0}
+    assert sb.update(at("10:02"), below, hold, flat=False) == []
+    [closed] = sb.update(at("10:03"), below, hold, flat=False)
+    assert closed.id == t.id and closed.reason == "idea invalidation holds" and closed.pnl < 0
+    [flat] = sb.update(at("15:15"), below, lambda p: "time: forced flat", flat=True)
+    assert flat.id == grid.id and flat.reason == "time: forced flat"
+    lines = sb.summary({"i1": {"thesis": "BREAKOUT_UP"}})
+    assert lines[0].startswith("BREAKOUT_UP i1 armed 10:00, shadow -") and lines[1].startswith("grid S3 10:01")
+    assert lines[-1].startswith("ideas net -") and "grid net" in lines[-1]
+
+
+def test_own_target_replaces_the_out_of_reach_expiry_target(costs):
+    chain = synthetic_chain()
+    cand, _ = build(spec(), chain, VALUES, ctx(), costs, "2026-11-03")
+    quotes = {r.instrument_key: (r.bid, r.ask) for r in chain.itertuples()}
+    pos = Position(cand, cand.lots, NOW, {l.instrument_key: l.price for l in cand.legs}, 0.0)
+    up = {k: (b * 2, a * 2) if k == cand.legs[0].instrument_key else (b, a) for k, (b, a) in quotes.items()}
+    pnl = pos.mtm(lambda k: up[k])
+    assert pnl > 0 and exit_signal(pos, lambda k: up[k], NOW, False) is None    # far from 65% of the expiry max
+    pos.own_target, pos.target_pnl = True, pnl - 1
+    assert exit_signal(pos, lambda k: up[k], NOW, False) == "target: idea profit level"
+    pos.target_pnl = None                                                         # the idea's conditions take it instead
+    assert exit_signal(pos, lambda k: up[k], NOW, False) is None
+
+
+def test_desk_closes_a_position_when_its_ideas_target_holds_and_writes_the_day(inputs, tmp_path):
+    from tests.test_runner import S3_IDEA, ask, make_desk, picking_trader
+
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader())
+    target = [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}]          # holds on the synthetic tape
+    out = ask(desk, inputs, set(book), idea={**S3_IDEA, "target": target})
+    pos = out.entered
+    assert pos and pos.own_target and pos.target_pnl is None                      # the conditions are its target
+    built = desk.prepare(inputs)
+    desk.track_ideas(built, inputs, 65, set(book))
+    assert desk.broker.open                                                       # one snapshot is not enough
+    desk.track_ideas(built, inputs, 65, set(book))
+    assert not desk.broker.open and desk.broker.closed[0].exit_reason == "target: idea i1 conditions hold"
+    assert desk.ideas.get("i1").status == "CLOSED"
+    summary = desk.ideas_day(tmp_path / "ideas", inputs.now)
+    saved = json.loads((tmp_path / "ideas" / "2026-10-28.json").read_text())
+    assert saved["summary"] == summary and saved["ideas"][0]["id"] == "i1" and len(saved["shadow"]) == 2
+    assert summary[0].startswith("BREAKOUT_UP i1 armed 11:00, shadow") and summary[-1].startswith("entered: i1 net")
+
+
+def test_the_regime_matrix_is_shown_and_event_risk_blocks_short_premium(inputs):
+    from tests.test_runner import ask, make_desk, picking_trader
+
+    desk, book = make_desk(inputs, picking_trader("NO_TRADE"))
+    credit = {"thesis": "FADE_DOWN", "family": "S4", "direction": "BULL",
+              "legs": [{"action": "SELL", "side": "PE", "at": "PX.VWAP", "steps": -2},
+                       {"action": "BUY", "side": "PE", "at": "PX.VWAP", "steps": -4}],
+              "trigger": [], "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}],
+              "target": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_HIGH"}], "why": "Puts hold.",
+              "refs": [], "revises": None, "replaces": None}
+    ask(desk, inputs, set(book), idea=credit)                                      # the fixture has an RBI event at 14:00
+    row = desk.conductor.offered[0]
+    assert row["enterable"] == "EVENT_RISK: no short-premium entry (playbook)" and row["matrix"] == "OUT"
+
+
+def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
+    """The real packet end to end: the strategist's reply is validated against the built market,
+    Python builds and arms the idea, the conductor asks the head trader, who enters it."""
+    from datetime import timedelta
+
+    from tests.test_runner import S3_IDEA, ask, make_desk, picking_trader, reading_analyst
+
+    inputs.events = []
+    base = reading_analyst()
+
+    def analyst(system, user, schema):
+        if "Role: strategist" in system:
+            reply = {"conviction": "MED", "evidence": ["PX.FUT_BUILDUP"], "rationale": "Trend up with fresh longs.",
+                     "idea": {**S3_IDEA, "legs": [{**S3_IDEA["legs"][0], "at": "ATM_STRIKE"}, S3_IDEA["legs"][1]],
+                              "trigger": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}]}}
+            return json.dumps(reply)
+        if "desk lead (chief of staff)" in system:
+            return json.dumps({"desk_so_far": "Up day.", "threads": [], "brief": "Desk leans up.", "escalate": None,
+                               "chase": []})
+        return base(system, user, schema)
+
+    desk, quotes = make_desk(inputs, picking_trader(), analyst=analyst)
+    ask(desk, inputs, set(quotes), kind="OPENING", idea=None)    # the books, and the opening request: no trade
+    c = desk.conductor
+    outcome = None
+    for minute in range(6):
+        inputs.now = datetime(2026, 10, 28, 11, 1) + timedelta(minutes=minute)
+        built = desk.prepare(inputs)
+        desk.track_ideas(built, inputs, 65, set(quotes))
+        c.observe(built.market, inputs.now, desk.open_ids(), values=built.flat)
+        res = c.work(built.market, inputs.now)
+        if res.trigger:
+            outcome = desk.request(c, res.trigger, built, inputs, 65, set(quotes))
+            if outcome.entered:
+                break
+    idea = desk.ideas.get("i1")
+    assert idea.spec["legs"][0]["at"] == "OC.ATM_STRIKE" and idea.status == "ENTERED"
+    assert outcome.agents.decision.idea_id == "i1" and outcome.entered.idea == "i1"
+    assert any(r.startswith("IDEA i1 ARMED: BREAKOUT_UP S3") for r in res.trigger.reasons)
+    # The idea's invalidation is now the position's POSITION watch.
+    [w] = [w for w in c.watches.all() if w.priority == "POSITION"]
+    assert (w.feature, w.op, w.thr_ref, w.position) == ("PX.SPOT", "<", "PX.VWAP", outcome.entered.cand.candidate_id)

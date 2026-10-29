@@ -40,6 +40,13 @@ mesh:                          # the agent mesh (desk.agents.conductor): who is 
   refresh_older_min: 10          # before a request, specialists older than this review again
   fresh_min: 30                  # an ENTER needs 3 of 4 specialist reads younger than this
 
+ideas:                         # trade ideas (desk.ideas, docs/TRADE_IDEAS_DESIGN.md)
+  max_live: 3                    # ideas proposed, tracked or armed at once; a new one over this must replace one
+  max_per_day: 8                 # proposals per day, rejected ones included
+  arm_min: 2                     # snapshots in a row a trigger / invalidation / target must hold
+  min_pop_pct: 30.0              # intraday floor on today.POP_PCT (zero-drift, so directional ideas sit low;
+                                 # 29 Oct candidates ran 36.8-46.5). Sidhant's to set; null switches it off
+
 storage:
   dir: data
   flush_every_s: 10
