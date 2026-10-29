@@ -83,6 +83,8 @@ own conviction.
    - T1: book half (with 2 or more lots) and move the stop to breakeven;
    - the rest trails: closed when it gives back 40% of its peak profit since T1, or at T2;
    - the time limit;
+   - the idea's target conditions (held 2 minutes) count as T1 when the trade is in profit;
+     otherwise (T1 done, or not in profit) the trade manager is woken (POSITIONS TARGET_HELD);
    - the daily stop, the profit lock and 15:15.
 
 ## Agents

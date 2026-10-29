@@ -513,25 +513,49 @@ def test_own_target_replaces_the_out_of_reach_expiry_target(costs):
     assert exit_signal(pos, lambda k: up[k], NOW, False) is None
 
 
-def test_desk_closes_a_position_when_its_ideas_target_holds_and_writes_the_day(inputs, tmp_path):
-    from tests.test_runner import S3_IDEA, ask, make_desk, picking_trader
+def test_an_ideas_target_counts_as_t1_when_in_profit_and_writes_the_day(inputs, tmp_path):
+    from tests.test_runner import S3_IDEA, ask, make_desk, sized
 
     inputs.events = []
-    desk, book = make_desk(inputs, picking_trader())
+    desk, book = make_desk(inputs, sized("TWO"))
     target = [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}]          # holds on the synthetic tape
     out = ask(desk, inputs, set(book), idea={**S3_IDEA, "target": target})
     pos = out.entered
-    assert pos and pos.own_target and pos.target_pnl is None                      # the conditions are its target
+    assert pos and pos.lots == 2 and pos.own_target and pos.target_pnl is None
     built = desk.prepare(inputs)
     desk.track_ideas(built, inputs, 65, set(book))
-    assert desk.broker.open                                                       # one snapshot is not enough
+    assert desk.broker.open and not desk.broker.closed                            # one snapshot is not enough
+    for l in pos.cand.legs:                                                        # the spread gains
+        bid, ask_ = book[l.instrument_key]
+        book[l.instrument_key] = (bid + 20, ask_ + 20) if l.action == "BUY" else (bid, ask_)
     desk.track_ideas(built, inputs, 65, set(book))
-    assert not desk.broker.open and desk.broker.closed[0].exit_reason == "target: idea i1 conditions hold"
-    assert desk.ideas.get("i1").status == "CLOSED"
+    # Not a full close: T1, so half is booked, the stop goes to breakeven and the rest runs.
+    [booked] = desk.broker.closed
+    assert booked.lots == 1 and booked.exit_reason.startswith("T1 (idea i1 target holds): book 1 of 2 lots")
+    assert desk.broker.open == [pos] and pos.lots == 1 and pos.card["live"]["t1"]
+    assert desk.state.open[0].at_stop == 0.0 and desk.ideas.get("i1").status == "ENTERED"
     summary = desk.ideas_day(tmp_path / "ideas", inputs.now)
     saved = json.loads((tmp_path / "ideas" / "2026-10-28.json").read_text())
     assert saved["summary"] == summary and saved["ideas"][0]["id"] == "i1" and len(saved["shadow"]) == 2
-    assert summary[0].startswith("BREAKOUT_UP i1 armed 11:00, shadow") and summary[-1].startswith("entered: i1 net")
+    assert summary[0].startswith("BREAKOUT_UP i1 armed 11:00, shadow")
+
+
+def test_an_ideas_target_not_in_profit_closes_nothing_and_tells_the_trade_manager(inputs):
+    from tests.test_runner import S3_IDEA, ask, make_desk, sized
+
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("THREE"))
+    target = [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_LOW"}]         # holds at once
+    out = ask(desk, inputs, set(book), idea={**S3_IDEA, "target": target})
+    cid = out.entered.cand.candidate_id
+    built = desk.prepare(inputs)
+    desk.track_ideas(built, inputs, 65, set(book))
+    desk.track_ideas(built, inputs, 65, set(book))                                # unchanged quotes: a small loss
+    assert not desk.broker.closed and out.entered.lots == 3 and not out.entered.card["live"]["t1"]
+    assert built.market["POSITIONS"][cid]["TARGET_HELD"]
+    assert any("not taken as T1" in h[2] for h in desk.ideas.get("i1").history)
+    wakes = desk.conductor._manager_wakes(built.market, inputs.now, 0, {})
+    assert any(w.startswith(f"TARGET {cid}") for w in wakes)
 
 
 def test_the_regime_matrix_is_shown_and_event_risk_blocks_short_premium(inputs):
