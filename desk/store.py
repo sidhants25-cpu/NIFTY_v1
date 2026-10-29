@@ -20,6 +20,7 @@ class MarketState:
         self.updated_at: dict[str, float] = {}
         self.price_updated_at: dict[str, float] = {}
         self.oi_updated_at: dict[str, float] = {}
+        self.quote_updated_at: dict[str, float] = {}
 
     def apply(self, tick: dict[str, Any]) -> None:
         key = tick["instrument_key"]
@@ -30,6 +31,8 @@ class MarketState:
             self.price_updated_at[key] = self.updated_at[key]
         if tick.get("oi") is not None:
             self.oi_updated_at[key] = self.updated_at[key]
+        if tick.get("bid") is not None and tick.get("ask") is not None:
+            self.quote_updated_at[key] = self.updated_at[key]
 
     def get(self, key: str) -> dict[str, Any] | None:
         return self.latest.get(key)
@@ -40,6 +43,10 @@ class MarketState:
 
     def price_age_s(self, key: str) -> float:
         ts = self.price_updated_at.get(key)
+        return float("inf") if ts is None else time.time() - ts
+
+    def quote_age_s(self, key: str) -> float:
+        ts = self.quote_updated_at.get(key)
         return float("inf") if ts is None else time.time() - ts
 
     def oi_age_s(self, key: str) -> float:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
+from math import isfinite
 
 from desk.clock import parse_hhmm as _t
 from desk.strategies import Candidate
@@ -122,7 +123,7 @@ class RiskGate:
             reasons.append("this structure is already open")
         if not _is_defined_risk(cand):
             reasons.append("naked short option leg")
-        if any(a > self.max_tick_age for a in leg_tick_ages_s):
+        if not leg_tick_ages_s or any(not isfinite(a) or a < 0 or a > self.max_tick_age for a in leg_tick_ages_s):
             reasons.append("stale quotes on a leg")
 
         lots = min(cand.lots, self.max_lots)
@@ -139,6 +140,9 @@ class RiskGate:
         committed = -min(st.realized_today, 0) + sum(o.max_loss for o in st.open)
         if committed + worst > self.daily_limit + 1e-6:
             reasons.append(f"worst case of all positions {committed + worst:.0f} would breach daily stop {self.daily_limit:.0f}")
+        weekly_committed = -min(st.realized_week, 0) + sum(o.max_loss for o in st.open)
+        if weekly_committed + worst > self.weekly_limit + 1e-6:
+            reasons.append("worst case of all positions would breach weekly stop")
 
         margin_needed = margin_required / cand.lots * max(lots, 1) if cand.lots else margin_required
         if (margin_in_use + margin_needed) / self.capital * 100 > self.max_margin_pct:
