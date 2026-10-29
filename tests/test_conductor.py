@@ -331,3 +331,19 @@ def test_pacing_the_lead_runs_at_most_every_few_minutes_and_chases_only_old_ques
     c._run_lead(MARKET, at("09:27"), [])
     assert not [m for m in c.board.messages() if m["f"] == "lead" and m["k"] == "ASK"]
     assert "asked under 5 minutes ago" in c.board.rejects()[-1]["error"]
+
+
+def test_the_strategist_can_answer_a_challenge_that_left_its_inbox(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")                                   # the strategist proposes, starting a thread
+    idea = c.ideas.live()[0]
+    ch = c.board.post("vol", "CHALLENGE", "Short vol at a discount.", at("09:21"), to="strategist", re=idea.thread)
+    for i in range(8):                                               # the desk moves on: m-challenge leaves the inbox
+        c.board.post("price", "OBS", f"Note {chr(65 + i)}.", at("09:22"))
+    d.extra["strategist"] = {"post": [{"k": "ANSWER", "re": ch, "say": "The trade is mostly delta."}]}
+    c._run_strategist(MARKET, at("09:23"), ["HEARTBEAT"])
+    p = [p for r, p in d.calls if r == "strategist"][-1]
+    assert ch not in {m["id"] for th in p["DESK"].get("INBOX", []) for m in th.get("msgs", [])}
+    assert f"{ch} vol" in p["IDEAS"]["LIVE"][0]["unanswered"]
+    assert [m for m in c.board.messages() if m["f"] == "strategist" and m["k"] == "ANSWER" and m["re"] == ch]

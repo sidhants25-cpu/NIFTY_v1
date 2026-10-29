@@ -571,8 +571,7 @@ class Conductor:
         if ideas:
             packet["IDEAS"] = ideas
         ids = {t["thread"] for t in threads} | {m[0] for t in threads for m in t["msgs"]} | \
-              {row[3] for row in tape.values() if row[3]} | {i["thread"] for i in ideas if i.get("thread")} | \
-              {u.split()[0] for i in ideas for u in i.get("unanswered", [])}
+              {row[3] for row in tape.values() if row[3]} | self.mesh.idea_ids(ideas)
         self.board.put("last_lead", now.isoformat(timespec="seconds"))
         self.board.put("lead_due", False)
         try:
@@ -783,7 +782,7 @@ class Conductor:
         try:
             dropped: list[str] = []
             view = _ask(self.analyst, f"{RULES}\n\n{ROLES['devil']}", p, ANALYST_SCHEMAS["devil"],
-                        {target["id"]}, message_ids=self.mesh.visible_ids(p["DESK"]),
+                        {target["id"]}, message_ids=self.mesh.visible_ids(p["DESK"], [target]),
                         dropped=dropped).model_dump(mode="json")
             self._dropped("devil", dropped, now)
         except AgentOutputError as exc:
@@ -963,7 +962,7 @@ class Conductor:
         self.board.put("tried", {**tried, STRATEGIST: now.isoformat(timespec="seconds")})
         try:
             rep = _ask(self.strategist_llm, f"{RULES}\n\n{STRATEGIST_ROLE}", p, StrategistReply, None,
-                       message_ids=self.mesh.visible_ids(p["DESK"]), check=check,
+                       message_ids=self.mesh.visible_ids(p["DESK"], p["IDEAS"]["LIVE"]), check=check,
                        dropped=dropped).model_dump(mode="json")
             self._dropped(STRATEGIST, dropped, now)
         except AgentOutputError as exc:

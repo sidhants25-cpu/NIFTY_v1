@@ -124,12 +124,23 @@ class Mesh:
         return {"FROM": since, **{f: [_round(a), _round(b)] for f, (a, b) in kept}}
 
     @staticmethod
-    def visible_ids(lens: dict) -> set[str]:
-        """Board message ids the agent was shown, the only ones it may reply to."""
-        ids = {m["id"] for th in lens.get("INBOX", []) for m in th.get("msgs", [])}
+    def visible_ids(lens: dict, ideas: list[dict] = ()) -> set[str]:
+        """Board message ids the agent was shown, the only ones it may reply to: its inbox (with
+        the messages those reply to), the tape, and the threads and unanswered challenges of the
+        idea rows in its packet. Run5: the strategist answered vol's challenge on i6 four times,
+        each dropped because the challenge had left its 6-message inbox while its idea row still
+        listed it as unanswered."""
+        ids = {m[k] for th in lens.get("INBOX", []) for m in th.get("msgs", []) for k in ("id", "re") if m.get(k)}
         ids |= {th["thread"] for th in lens.get("INBOX", [])}
         ids |= {row[3] for row in lens.get("TAPE", {}).values() if row[3]}
+        ids |= Mesh.idea_ids(ideas)
         return {i for i in ids if MSG_ID.match(i)}
+
+    @staticmethod
+    def idea_ids(ideas: list[dict]) -> set[str]:
+        """The thread and unanswered challenge ids ("m52 price") of idea rows."""
+        return ({i["thread"] for i in ideas if i.get("thread")} |
+                {u.split()[0] for i in ideas for u in i.get("unanswered", [])})
 
     # --- what the desk keeps -----------------------------------------------------------
 
