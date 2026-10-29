@@ -266,15 +266,14 @@ class IdeaSpec(Strict):
     replaces: str | None = Field(default=None, description="id of your live idea this one replaces")
 
 
-class StrategistReply(Strict):
-    """The strategist: its read, at most one new idea, ideas it kills, and up to 2 posts."""
-    conviction: Conviction
-    evidence: list[str] = Field(description="feature ids from the packet that support the read", min_length=1)
-    rationale: str = Field(max_length=400, description="Plain words. Any number must be copied from the packet.")
+class StrategistReply(AnalystBase):
+    """The strategist: an agent of the mesh like the specialists (bias on the tape, notebook
+    hypotheses, watches that wake it), plus at most one new idea and the ideas it kills."""
+    bias: Bias = Field(description="the way you lean now, your stance on the desk tape")
     idea: IdeaSpec | None = Field(default=None, description="a new idea, or null")
     kill: list[str] = Field(default_factory=list, max_length=3, description="ids of your live ideas to drop")
-    post: list[Note] = Field(default_factory=list, max_length=2,
-                             description="messages: ANSWER a challenge on your idea, ASK an agent, OBS")
+    post: list[Note] = Field(default_factory=list, max_length=3,
+                             description="messages: ANSWER each challenge on your idea, ASK an agent, OBS")
 
 
 class Action(str, Enum):

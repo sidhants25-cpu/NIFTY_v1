@@ -62,7 +62,7 @@ class Desk:
             return json.dumps({**base, "target_candidate_id": packet["TOP_CANDIDATE"]["id"],
                                "strongest_objection_ref": "TOP_CANDIDATE.cand.max_loss"})
         if role == "strategist":
-            return json.dumps({**base, "idea": self.ideas.pop(0) if self.ideas else None,
+            return json.dumps({**base, "bias": "BULL", "idea": self.ideas.pop(0) if self.ideas else None,
                                **self.extra.pop(role, {})})
         return json.dumps({**base, **FIELDS[role], **self.extra.pop(role, {})})
 
@@ -402,3 +402,36 @@ def test_an_objection_to_the_strategists_idea_wakes_it_at_once(tmp_path):
     assert woken["strategist"] == [f"OBJECTION {ch} from vol on your idea: answer it (ANSWER, re {ch})"]
     c.board.post("price", "ASK", "Is the trigger still right?", at("09:22"), to="strategist")
     assert "strategist" not in minute(c, snaps, day, "09:22").woken  # a plain question waits for the gap
+
+
+def test_the_strategist_keeps_a_notebook_sits_on_the_tape_and_is_woken_by_its_watch(tmp_path):
+    """The strategist is an agent of the mesh like the specialists: its bias is its stance on the
+    tape, its hypotheses come back to it, and its watch wakes it when its setup forms."""
+    c, d, snaps, day = make(tmp_path)
+    c.board.put("opening_opus", at("09:25").isoformat())                # watches go live at once
+    hyp = [{"text": "A push through VWAP from below would start the up-leg.", "kill_ref": "PX.ADX_15M"}]
+    d.extra["strategist"] = {"bias": "BEAR", "hypotheses": hyp,
+                             "watches": [{"feature": "PX.SPOT", "op": "<", "threshold_ref": "PX.VWAP",
+                                          "note": "my setup forms"}],
+                             "post": [{"k": "OBS", "say": f"Note {n}."} for n in range(3)]}
+    minute(c, snaps, day, "09:20")
+    nb = c.board.notebook("strategist")
+    assert nb["stance"] == "BEAR" and nb["hyp"] == [[hyp[0]["text"], "PX.ADX_15M"]]
+    assert len([m for m in c.board.messages() if m["f"] == "strategist" and m["k"] == "OBS"]) == 3
+    [w] = c.watches.all("LIVE", "strategist")
+    # The specialists and the lead see its stance on the tape.
+    assert c.mesh.lens("price", MARKET, ["PX"])["TAPE"]["strategist"][0] == "BEAR"
+    c._run_lead(MARKET, at("09:20"), ["after the strategist"])          # it ran beside the lane at 09:20
+    lead = [p for r, p in d.calls if r == "lead"][-1]
+    assert lead["TAPE"]["strategist"][0] == "BEAR"
+    # Spot drops under VWAP: its watch fires and wakes it, with its notebook in its packet.
+    below = {**MARKET, "PX": {**MARKET["PX"], "SPOT": 25470.0}}
+    woken = {}
+    for t in ("09:21", "09:22", "09:23"):
+        woken = minute(c, snaps, day, t, market=below).woken
+        if "strategist" in woken:
+            break
+    assert woken["strategist"] == [f"WATCH {w.describe()} fired"]
+    packet = [p for r, p in d.calls if r == "strategist"][-1]
+    assert packet["DESK"]["NOTEBOOK"]["hyp"] == [[hyp[0]["text"], "PX.ADX_15M"]]
+    assert packet["DESK"]["WAKE"] == [f"WATCH {w.describe()} fired"]

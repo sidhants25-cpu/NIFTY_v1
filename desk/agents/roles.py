@@ -23,7 +23,7 @@ SECTIONS = {
 }
 
 # The view field that is each specialist's stance in its notebook and on the tape.
-STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend"}
+STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend", "strategist": "bias"}
 
 # Which specialist owns a feature, by its packet section (for a position's invalidation watch).
 DOMAIN = {"PX": "price", "BR_SUMMARY": "price", "REGIME": "price", "OC": "chain", "OC_EXPECTED": "chain",

@@ -161,7 +161,7 @@ def test_s6_exits_premium_stop_target_and_time_stop(costs):
 
 def test_the_strategists_reply_is_validated_like_every_reply():
     packet = {**MARKET, "PLAN_LEVELS": {"LEVELS": [["S1", 25400.0]]}}
-    reply = {"conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "Writers defend PUT_WALL_1.",
+    reply = {"conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "Writers defend PUT_WALL_1.", "bias": "BULL",
              "idea": {**IDEA, "legs": [{**IDEA["legs"][0], "at": "PUT_WALL_1"}, {**IDEA["legs"][1], "at": "PLAN_LEVELS.LEVELS[0]"}]}}
     out = validate(reply, StrategistReply, packet)
     assert out.idea.legs[0].at == "OC.PUT_WALLS.PUT_WALL_1"                     # short form resolved
@@ -180,7 +180,8 @@ def test_the_strategists_reply_is_validated_like_every_reply():
 def test_a_one_leg_s6_idea_passes_the_schema():
     packet = {**MARKET, "PLAN_LEVELS": {"LEVELS": [["S1", 25400.0]]}}
     idea = {**IDEA, "family": "S6", "direction": "BULL", "legs": [{**IDEA["legs"][0], "action": "BUY", "side": "CE"}]}
-    out = validate({"conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "r", "idea": idea}, StrategistReply, packet)
+    out = validate({"conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "r", "bias": "BULL", "idea": idea},
+                   StrategistReply, packet)
     assert out.idea.family.value == "S6" and len(out.idea.legs) == 1
 
 
@@ -293,7 +294,8 @@ class Office:
         if "Role: strategist" in system:
             self.calls.append(("strategist", packet))
             reply = self.replies.pop(0) if self.replies else {}
-            return json.dumps({"conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "Read.", "idea": None, **reply})
+            return json.dumps({"conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "Read.", "bias": "BULL",
+                               "idea": None, **reply})
         if "devil's advocate" in system:
             self.calls.append(("devil", packet))
             return json.dumps({"conviction": "HIGH", "evidence": ["PX.VWAP"], "rationale": "Thin.",
@@ -496,7 +498,7 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
 
     def analyst(system, user, schema):
         if "Role: strategist" in system:
-            reply = {"conviction": "MED", "evidence": ["PX.FUT_BUILDUP"], "rationale": "Trend up with fresh longs.",
+            reply = {"conviction": "MED", "evidence": ["PX.FUT_BUILDUP"], "rationale": "Trend up with fresh longs.", "bias": "BULL",
                      "idea": {**S3_IDEA, "legs": [{**S3_IDEA["legs"][0], "at": "ATM_STRIKE"}, S3_IDEA["legs"][1]],
                               "trigger": [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.VWAP"}]}}
             return json.dumps(reply)

@@ -286,7 +286,7 @@ class Conductor:
             line = f"{_hhmm(now)} watch {w.describe()} fired ({w.owner})"
             self._note_since(line)
             self.board.post("python", "OBS", f"Watch {w.describe()} fired. {w.note}".strip(), now,
-                            snap=self.mesh.snap(), to=w.owner if w.owner in SPECIALISTS else None,
+                            snap=self.mesh.snap(), to=w.owner if w.owner in (*SPECIALISTS, STRATEGIST) else None,
                             refs={f: round_floats(values.get(f)) for f in (w.feature, w.thr_ref) if f})
             if w.priority == "POSITION":
                 with self._lock:
@@ -346,7 +346,7 @@ class Conductor:
                 for s in LABELS.get(fid, SPECIALISTS):
                     wakes[s].append(f"REGIME {fid} {old} -> {new}")
         strat = self._strategist_wakes(now, opening, changes, read_upto.get(STRATEGIST, 0),
-                                       notebooks.get(STRATEGIST, {}).get("paused"))
+                                       notebooks.get(STRATEGIST, {}).get("paused"), out.fired)
 
         with self._lock:
             self._strat_wake += [r for r in strat if r not in self._strat_wake]
@@ -388,11 +388,12 @@ class Conductor:
                 out.append(f"LEVEL: spot crossed {new.lower()} {self.day.describe(fid)}, desk flat")
         return out
 
-    def _strategist_wakes(self, now: datetime, opening: bool, changes: dict, seen: int, paused: bool) -> list[str]:
+    def _strategist_wakes(self, now: datetime, opening: bool, changes: dict, seen: int, paused: bool,
+                          fired: list[Watch] = ()) -> list[str]:
         """Why the strategist should look this minute (its stance-change wake is added in `work`)."""
         if self.ideas is None or paused or now.time() > self.cfg.last_decision:
             return []
-        out = []
+        out = [f"WATCH {w.describe()} fired" for w in fired if w.owner == STRATEGIST]
         if opening:
             out.append("OPENING: the desk's first reads and the day's context; propose an idea if a setup is clear")
         tried = self.board.get("tried", {}).get(STRATEGIST)
@@ -592,8 +593,7 @@ class Conductor:
                 p["DAY_CONTEXT"] = round_floats(ctx)
             p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market),
                                                     seen=read_upto.get(r, 0)))
-            mine = [[w.id, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note]
-                    for w in self.watches.all(owner=r) if w.status in ("LIVE", "PROPOSED") and w.priority == "NORMAL"]
+            mine = self._my_watches(r)
             if mine:
                 p["DESK"]["MY_WATCHES"] = mine
             packets[r] = p
@@ -622,26 +622,35 @@ class Conductor:
                 self.mesh.record_abstain(r, views[r], now)
                 continue
             self.mesh.record_view(r, views[r], packets[r], now)
-            for w in views[r].get("watches") or []:
-                on_fire = ON_FIRE.get(w["on_fire"], f"ask:{w['ask']}")
-                try:
-                    num = float(w["threshold_ref"])
-                    thr: dict[str, Any] = {"threshold": num}
-                except ValueError:
-                    thr = {"thr_ref": w["threshold_ref"]}
-                live = [x for x in self.watches.all("LIVE", r) if x.priority == "NORMAL"]
-                if not before_opening and len(live) >= MAX_LIVE_PER_AGENT:
-                    # The agent's newest tripwire replaces its oldest; it sees its own in DESK.MY_WATCHES.
-                    oldest = min(live, key=lambda x: x.created)
-                    self.watches.set_status(oldest.id, "DROPPED")
-                    self.board.reject(r, f"watch {oldest.id} replaced by a new one", now)
-                try:
-                    self.watches.add(r, w["feature"], w["op"], values, now, **thr,
-                                     on_fire=on_fire, note=w["note"],
-                                     status="PROPOSED" if before_opening else "LIVE")
-                except ValueError as exc:
-                    self.board.reject(r, f"watch dropped: {exc}", now)
+            self._add_watches(r, views[r], values, now, before_opening)
         return views
+
+    def _add_watches(self, role: str, view: dict, values: dict, now: datetime, before_opening: bool) -> None:
+        """The tripwires of an accepted reply (a specialist's or the strategist's)."""
+        for w in view.get("watches") or []:
+            on_fire = ON_FIRE.get(w["on_fire"], f"ask:{w['ask']}")
+            try:
+                num = float(w["threshold_ref"])
+                thr: dict[str, Any] = {"threshold": num}
+            except ValueError:
+                thr = {"thr_ref": w["threshold_ref"]}
+            live = [x for x in self.watches.all("LIVE", role) if x.priority == "NORMAL"]
+            if not before_opening and len(live) >= MAX_LIVE_PER_AGENT:
+                # The agent's newest tripwire replaces its oldest; it sees its own in DESK.MY_WATCHES.
+                oldest = min(live, key=lambda x: x.created)
+                self.watches.set_status(oldest.id, "DROPPED")
+                self.board.reject(role, f"watch {oldest.id} replaced by a new one", now)
+            try:
+                self.watches.add(role, w["feature"], w["op"], values, now, **thr,
+                                 on_fire=on_fire, note=w["note"],
+                                 status="PROPOSED" if before_opening else "LIVE")
+            except ValueError as exc:
+                self.board.reject(role, f"watch dropped: {exc}", now)
+
+    def _my_watches(self, role: str) -> list[list]:
+        """DESK.MY_WATCHES: the agent's own live and proposed tripwires."""
+        return [[w.id, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note]
+                for w in self.watches.all(owner=role) if w.status in ("LIVE", "PROPOSED") and w.priority == "NORMAL"]
 
     def _run_lead(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
         notebooks = self.board.notebooks()
@@ -653,6 +662,9 @@ class Conductor:
             tape[s] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
             if nb.get("failure") or at is None or now - at > stale_after:
                 stale.append(s)
+        nb = notebooks.get(STRATEGIST, {})
+        if nb.get("t"):
+            tape[STRATEGIST] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
         threads = []
         for th in self.board.threads()[-LEAD_THREADS:]:
             if th["status"] not in ("OPEN", "UNRESOLVED"):
@@ -932,7 +944,8 @@ class Conductor:
                        **({"failure": nb["failure"]} if nb.get("failure") else {})}
         strategist = notebooks.get(STRATEGIST, {})
         if strategist.get("t"):
-            desk[STRATEGIST] = {"c": strategist.get("c"), "t": strategist.get("t"), "view": strategist.get("view"),
+            desk[STRATEGIST] = {"stance": strategist.get("stance"), "c": strategist.get("c"), "t": strategist.get("t"),
+                                "view": strategist.get("view"),
                                 "changed": strategist.get("msg") != seen.get(STRATEGIST)}
         brief = next((m for m in reversed(self.board.messages()) if m["k"] == "BRIEF"), None)
         status = (market.get("DATA") or {}).get("STATUS") or {}
@@ -1101,6 +1114,9 @@ class Conductor:
         p["IDEAS"] = round_floats(self._strategist_ideas())
         p["DESK"] = round_floats(self.mesh.lens(STRATEGIST, market, SECTIONS[STRATEGIST], wake=reasons, values=values,
                                                 seen=read_upto.get(STRATEGIST, 0)))
+        watches = self._my_watches(STRATEGIST)
+        if watches:
+            p["DESK"]["MY_WATCHES"] = watches
         mine = {i.id for i in self.ideas.live() if i.by == STRATEGIST}
 
         dropped: list[str] = []
@@ -1131,7 +1147,8 @@ class Conductor:
                 self.ideas.kill(k, now, STRATEGIST)
             except ValueError as exc:
                 self.board.reject(STRATEGIST, f"kill dropped: {exc}", now)
-        self.mesh.record_view(STRATEGIST, rep, p, now, stance="IDEA" if rep["idea"] else "NO_NEW_IDEA")
+        self.mesh.record_view(STRATEGIST, rep, p, now)
+        self._add_watches(STRATEGIST, rep, values, now, before_opening=not self.board.get("opening_opus"))
 
         def start_thread(idea: Idea) -> str:
             """The IDEA message that starts the idea's thread; to the whole desk, so every inbox has it."""

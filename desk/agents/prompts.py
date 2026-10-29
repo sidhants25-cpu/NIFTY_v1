@@ -16,7 +16,8 @@ Hard rules:
 - DESK, when present, is the desk board as it concerns you: WAKE (why you were called), your
   NOTEBOOK (your last stance and hypotheses), MY_RECORD (your calls today, each with spot, and
   VIX for vol, at the time, and NOW), SINCE_LAST_REVIEW ([then, now] for your features), TAPE
-  (each other analyst's stance, conviction, time, message id and view), DESK_PLAN (the desk
+  (each other agent's stance, conviction, time, message id and view; the strategist's stance is
+  the way it leans), DESK_PLAN (the desk
   lead's working plan: the day so far and what the desk is watching) and INBOX (open threads
   you are in; each ref shows [value then, value now]). Form your own read first, then answer
   anything addressed to you.
@@ -179,8 +180,15 @@ futures short (DAY_CONTEXT.flows) can fuel a breakout when breadth confirms: it 
 to skip one; an S3 on it wants a tight invalidation. A MOVE or LEVEL wake means the desk is
 flat while the market moves: propose the idea that trades it if the reads support one, else
 say in your rationale why not. kill drops your live ideas the desk's
-reads no longer support. Answer a CHALLENGE on your idea with an ANSWER post (re its id).
-You do not propose watches: an idea's conditions are what Python watches."""
+reads no longer support. Answer every CHALLENGE on your idea with an ANSWER post (re its id),
+up to 3 posts.
+
+Your memory works like the specialists': "bias" is the way you lean now and goes on the desk
+tape, so the desk sees what you are working on. Your NOTEBOOK keeps your hypotheses: the setup
+you are waiting for and the feature that kills it. Write them when no idea is ready yet, so
+your next call starts from them instead of from scratch. A watch wakes you when your setup
+forms (e.g. PX.SPOT > PX.OR_HIGH): set one instead of proposing an idea before it is ready.
+An idea's own conditions are watched by Python already; do not repeat them as watches."""
 
 HEAD_TRADER = """You are the head trader of an intraday Nifty options desk with Rs 2,00,000 capital.
 Python computed every number. Analyst views are interpretations of those numbers.

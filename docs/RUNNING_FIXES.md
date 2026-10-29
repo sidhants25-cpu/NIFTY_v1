@@ -79,6 +79,22 @@ STRONG_UP/STRONG_DOWN in CHEAP and FAIR vol, full size; strike within 2 listed s
 **Next:** in the next replay, compare S6 with the spreads the desk proposed on the same
 directional ideas (shadow book).
 
+## Strategist: pace and mesh integration (29 Oct, from run6)
+
+run6: the strategist took ~83 s and ~8k completion tokens per call (max 15.8k); the desk waited on it
+108-277 s at a time; 4 rejected replies in run5/run6 each cost a full second call; 5 of 8 ideas
+were unbuildable. Root causes: it waited the whole mesh, had no memory (no hypotheses field, stance
+only IDEA/NO_NEW_IDEA, not on the tape), could not set watches, guessed Python's filters, and its
+prompt contradicted the shared rules.
+
+| # | Fix | Status |
+|---|---|---|
+| ST1 | Own lane: `work` starts its call in the background and never waits for it | built |
+| ST2 | Mesh member: analyst reply + `bias` (stance on the tape for specialists, lead, head trader), hypotheses in its notebook, watches that wake it, 3 posts | built |
+| ST3 | Mistake causes: show which ideas were revised; plain scale rule; drop a bad condition or a second revision instead of rejecting the reply | next |
+| ST4 | Ready-priced trades in its packet (3-4 standard shapes in the leaning direction, pass/fail) | planned |
+| ST5 | Lighter, cache-friendly packet (brief DAY_CONTEXT, static first) and a shorter prompt around its one job | planned |
+
 ## Proposed: model calls, caching and speed
 
 run5, 171 calls: average input 5,371 tokens (**38% already cache hits**: DeepSeek's automatic
