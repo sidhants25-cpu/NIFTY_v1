@@ -30,9 +30,9 @@ cp config/settings.example.yaml config/settings.yaml
 # put secrets in .env (read automatically, never committed):
 #   UPSTOX_ACCESS_TOKEN=...        daily token from the Upstox OAuth login (a real env var overrides .env)
 #   DESK_LLM_BACKEND=opencode      analysts via the OpenCode Go gateway (or: deepseek)
-#   DESK_MODEL=deepseek-v4.1-flash  (an 'opencode-go/' prefix is stripped; list ids: curl https://opencode.ai/zen/go/v1/models)
+#   DESK_MODEL=deepseek-v4.1-flash  (an 'opencode-go/' prefix is stripped; list ids: curl https://opencode.ai/inference/go/v1/models)
 #   DESK_REASONING_EFFORT=high
-#   LLM_BASE_URL=https://opencode.ai/zen/go/v1   (default if unset)
+#   LLM_BASE_URL=https://opencode.ai/inference/go/openai/v1   (default if unset)
 #   OPENCODE_GO_API_KEY=...
 #   DESK_TRADER_BACKEND=interactive   head trader = your open Claude Code session running /desk-round
 #                                     (alternatives: claude_code for headless `claude -p`, anthropic_api)

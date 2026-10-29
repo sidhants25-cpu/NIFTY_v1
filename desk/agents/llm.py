@@ -5,6 +5,7 @@ model behind any role can be swapped from config.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -52,10 +53,11 @@ class ChatCompletionsTransport:
         self.reasoning_effort = reasoning_effort
         self._json_mode = True
         self._local = threading.local()      # the calling thread's last token usage (calls run in parallel)
-        # OpenCode Go rejects calls without a session id (400 MissingSessionID); one per transport.
+        # OpenCode Go rejects calls without a session id (400 MissingSessionID) and routes each
+        # session to its prompt cache, so every seat gets its own: see session().
+        self._run_id = uuid.uuid4().hex[:12]
         self._http = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout,
-                                  headers={"Authorization": f"Bearer {api_key}",
-                                           "x-opencode-session": uuid.uuid4().hex})
+                                  headers={"Authorization": f"Bearer {api_key}"})
 
     def with_timeout(self, seconds: float) -> "Transport":
         """The same model and connection with its own per-call timeout (the strategist's replies
@@ -64,6 +66,11 @@ class ChatCompletionsTransport:
             return self(system, user, schema, timeout=seconds)
         call.usage = self.usage
         return call
+
+    def session(self, system: str) -> str:
+        """One stable session id per seat for this run. Each seat's system prompt is fixed for the
+        day and differs from every other seat's, so it names the seat's conversation."""
+        return f"{self._run_id}-{hashlib.sha256(system.encode()).hexdigest()[:12]}"
 
     def __call__(self, system: str, user: str, schema: dict, timeout: float | None = None) -> str:
         body: dict = {
@@ -77,7 +84,8 @@ class ChatCompletionsTransport:
             body["reasoning_effort"] = self.reasoning_effort
         if self._json_mode:
             body["response_format"] = {"type": "json_object"}
-        resp = self._http.post("/chat/completions", json=body, **({"timeout": timeout} if timeout else {}))
+        resp = self._http.post("/chat/completions", json=body, headers={"x-opencode-session": self.session(system)},
+                               **({"timeout": timeout} if timeout else {}))
         if resp.status_code == 400 and self._json_mode and "response_format" in resp.text:
             self._json_mode = False
             return self(system, user, schema, timeout)
@@ -120,7 +128,7 @@ def analyst_transport_from_env() -> Transport:
     if not model:
         raise RuntimeError("Set DESK_MODEL (the DeepSeek v4.1 Flash model id your gateway uses)")
     if backend == "opencode":
-        base = os.environ.get("LLM_BASE_URL", "https://opencode.ai/zen/go/v1")
+        base = os.environ.get("LLM_BASE_URL", "https://opencode.ai/inference/go/openai/v1")
         key = os.environ.get("OPENCODE_GO_API_KEY")
     elif backend == "deepseek":
         base, key = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com"), os.environ.get("DEEPSEEK_API_KEY")

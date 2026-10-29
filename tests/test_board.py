@@ -4,7 +4,7 @@ from datetime import datetime
 import pytest
 
 from desk.agents.conductor import Conductor, MeshConfig, Trigger
-from desk.agents.mesh import Mesh
+from desk.agents.mesh import EMPTY, Mesh
 from desk.agents.schemas import PriceView
 from desk.agents.validator import AgentOutputError, validate
 from desk.board import Board, ThreadLimit
@@ -143,7 +143,8 @@ def test_requests_keep_reviews_notebooks_and_messages(tmp_path):
     seen: dict = {}
     first = {"price": {"hypotheses": [{"text": "Trend holds", "kill_ref": "PX.VWAP"}]}}
     request(b, mesh, analyst_with(first, seen), MARKET, at("10:45"), tmp_path)
-    assert seen["price"]["DESK"] == {"WAKE": ["REFRESH: the head trader is about to decide"]}   # nothing yet
+    # Nothing yet, and each empty section says so rather than being left out.
+    assert seen["price"]["DESK"] == {"WAKE": ["REFRESH: the head trader is about to decide"], **EMPTY}
     nb = b.notebook("price")
     assert nb["stance"] == "BULL" and nb["review"] == "S1044" and nb["hyp"] == [["Trend holds", "PX.VWAP"]]
     assert b.notebook("devil")["stance"] == "OBJECTS"

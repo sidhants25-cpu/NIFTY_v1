@@ -10,6 +10,8 @@ lens()    the DESK section added to an agent's packet on every call:
             MY_RECORD          the agent's own calls today, each with spot (and VIX for vol) then
                                and now, so it can judge its record itself
             INBOX              open threads it is in; each ref printed as [value then, value now]
+          A section the prompts point to that is empty (NOTEBOOK, TAPE, DESK_PLAN, INBOX) says so
+          in words (EMPTY) rather than being left out.
 record_*  after the call: the review becomes a CLAIM on the board and updates the notebook;
           the agent's own posts (ASK, CHALLENGE, ...) go on the board; rejects are logged.
 
@@ -36,6 +38,12 @@ MSG_ID = re.compile(r"^m\d+$")
 RECORD_KEPT = 8
 # What MY_RECORD shows with each call: spot for everyone, VIX too for the vol seat.
 RECORD_FEATURES = {"vol": ("PX.SPOT", "VOL.VIX"), None: ("PX.SPOT",)}
+# What the lens says when a section the prompts point to is empty. A missing section reads as
+# "look harder" and a model then supplies the other side itself (TradingAgents #1176).
+EMPTY = {"NOTEBOOK": "none: this is your first review today",
+         "TAPE": "none: no other seat has a view yet today",
+         "DESK_PLAN": "none yet: the lead has not written one",
+         "INBOX": "none: no new messages for you"}
 
 
 def _scalar(v: Any) -> Any:
@@ -82,10 +90,11 @@ class Mesh:
             changes = self._changes(nb.get("review"), sections)
             if changes:
                 out["SINCE_LAST_REVIEW"] = changes
+        else:
+            out["NOTEBOOK"] = EMPTY["NOTEBOOK"]
         tape = {a: [n.get("stance"), n.get("c"), n.get("t"), n.get("msg"), n.get("view")]
                 for a, n in sorted(self.board.notebooks().items()) if a != role and a in STANCE}
-        if tape:
-            out["TAPE"] = tape
+        out["TAPE"] = tape or EMPTY["TAPE"]
         failures = {a: n["failure"] for a, n in self.board.notebooks().items()
                     if a != role and a in STANCE and n.get("failure")}
         if failures:
@@ -98,9 +107,7 @@ class Mesh:
         dropped = [[r["t"][11:16], r["error"]] for r in self.board.rejects(role, nb.get("at"))][-3:]
         if dropped:
             out["DROPPED"] = dropped
-        plan = self.board.desk_plan()
-        if plan:
-            out["DESK_PLAN"] = plan
+        out["DESK_PLAN"] = self.board.desk_plan() or EMPTY["DESK_PLAN"]
         inbox = []
         for th in self.board.inbox(role, seen=seen):
             for m in th.get("msgs", []):
@@ -116,8 +123,7 @@ class Mesh:
                 for k in [k for k, v in m.items() if v in (None, {}, [])]:
                     m.pop(k)
             inbox.append(th)
-        if inbox:
-            out["INBOX"] = inbox
+        out["INBOX"] = inbox or EMPTY["INBOX"]
         return out
 
     def _changes(self, since: str | None, sections: list[str]) -> dict[str, list]:
@@ -143,9 +149,11 @@ class Mesh:
         idea rows in its packet. Run5: the strategist answered vol's challenge on i6 four times,
         each dropped because the challenge had left its 6-message inbox while its idea row still
         listed it as unanswered."""
-        ids = {m[k] for th in lens.get("INBOX", []) for m in th.get("msgs", []) for k in ("id", "re") if m.get(k)}
-        ids |= {th["thread"] for th in lens.get("INBOX", [])}
-        ids |= {row[3] for row in lens.get("TAPE", {}).values() if row[3]}
+        inbox = lens.get("INBOX") if isinstance(lens.get("INBOX"), list) else []
+        tape = lens.get("TAPE") if isinstance(lens.get("TAPE"), dict) else {}
+        ids = {m[k] for th in inbox for m in th.get("msgs", []) for k in ("id", "re") if m.get(k)}
+        ids |= {th["thread"] for th in inbox}
+        ids |= {row[3] for row in tape.values() if row[3]}
         ids |= Mesh.idea_ids(ideas)
         return {i for i in ids if MSG_ID.match(i)}
 

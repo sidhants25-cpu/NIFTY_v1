@@ -1,7 +1,7 @@
 import json
 from datetime import datetime
 
-from desk.agents.conductor import Conductor, MeshConfig
+from desk.agents.conductor import Conductor, MeshConfig, Trigger
 from desk.agents.daycontext import DayContext
 from desk.agents.mesh import Mesh
 from desk.agents.schemas import TraderDecision
@@ -128,7 +128,7 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     res = c.decide(r.trigger, MARKET, offers(c.ideas), set(), at("09:25"))
     opus = d.calls[-1][1]
     assert opus["HEADER"]["KIND"] == "OPENING" and opus["DESK"]["COVERAGE"] == 4
-    assert opus["IDEAS"][0]["enterable"] == "no entry at the opening" and opus["DEVIL"] is None
+    assert opus["IDEAS"][0]["enterable"] == "no entry at the opening" and opus["DEVIL"].startswith("NOT RUN")
     assert res.decision.action.value == "NO_TRADE"
     c.board.post("opus", "ORDER", "APPROVE: all", at("09:26"))
     c.board.post("opus", "ORDER", "MANDATE: Watch the put writers at PUT_WALL_1.", at("09:26"), to="chain")
@@ -452,3 +452,57 @@ def test_the_risk_officer_sits_on_the_tape_and_answers_a_challenge_on_its_card(t
     ch = c.board.post("chain", "CHALLENGE", "The stop sits on the put wall.", at("09:22"), to="risk", re=card["msg"])
     woken = c.observe(MARKET, at("09:22")).woken
     assert woken["risk"] == [f"OBJECTION {ch} from chain on your card: answer it (ANSWER, re {ch})"]
+
+
+def test_head_trader_is_told_why_the_devil_did_not_run():
+    from desk.agents.conductor import _no_devil
+
+    assert "opening" in _no_devil(Trigger("OPENING", []), None)
+    assert "move's direction" in _no_devil(Trigger("DECISION", ["MOVE: spot"]), "MOVE: spot")
+    assert _no_devil(Trigger("DECISION", ["HEARTBEAT"]), None) == "NOT RUN: no live idea to attack"
+    assert Mesh.visible_ids({"INBOX": "none: no new messages for you", "TAPE": "none"}) == set()
+
+
+def test_the_lead_runs_in_its_own_lane_and_its_escalation_counts_at_the_next_work(tmp_path):
+    import threading
+
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    c.decide(Trigger("OPENING", []), MARKET, {}, set(), at("09:25"))
+    gate, inner = threading.Event(), d.analyst
+
+    def slow_lead(system, user, schema):
+        if "desk lead (chief of staff)" in system:
+            gate.wait(5)
+        return inner(system, user, schema)
+
+    c.analyst = slow_lead
+    d.lead = {"escalate": "Price and chain split on the wall."}
+    c.board.put("lead_due", True)
+    r = c.work(MARKET, at("09:40"))                                  # returns with the lead still writing
+    assert c.lead_busy and r.lead is None
+    gate.set()
+    c.wait_lead()
+    r = c.work(MARKET, at("09:41"))
+    assert r.lead["escalate"] and any(x.startswith("ESCALATE") for x in r.trigger.reasons)
+
+
+def test_before_a_request_the_devil_runs_while_the_lead_writes(tmp_path):
+    import threading
+
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    c.decide(Trigger("OPENING", []), MARKET, {}, set(), at("09:25"))
+    armed(c.ideas, at("09:30"))                                      # the devil's target
+    both, inner = threading.Barrier(2, timeout=5), d.analyst
+
+    def meet(system, user, schema):
+        if "desk lead (chief of staff)" in system or "Role: devil's advocate" in system:
+            both.wait()                                              # each waits for the other: only if parallel
+        return inner(system, user, schema)
+
+    c.analyst = meet
+    c.board.put("lead_due", True)
+    n = len(d.calls)
+    c.decide(Trigger("DECISION", ["HEARTBEAT"]), MARKET, offers(c.ideas), set(), at("09:31"))
+    assert {"lead", "devil"} <= set(d.called(n)) and not c.lead_busy and c._take_lead() is None

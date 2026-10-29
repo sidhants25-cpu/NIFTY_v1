@@ -137,6 +137,18 @@ input, 628k output. Output (mostly hidden reasoning) is what costs time.
 Not recommended: moving to an agent framework (LangGraph, CrewAI, AutoGen; same API calls, no
 caching gain), self-hosting DeepSeek (needs data-centre GPUs), batch APIs (hours of latency).
 
+## Built: pace and the OpenCode gateway (30 Oct, branch `claude/mesh-pace-opencode`)
+
+From a search of open-source agent desks (TradingAgents, Letta) and the OpenCode Go docs.
+
+| # | Change | Why |
+|---|---|---|
+| P8 | **The lead runs in its own lane** (like the strategist): `work` no longer waits for it; its escalation counts at the next `work` | 29 Oct 13:41: the lead wrote 9,529 tokens and no specialist could wake for 79 s |
+| P9 | **Before a request the devil runs while the lead writes** | The devil does not read the lead's new brief; the request now waits for the slower of the two, not both |
+| P10 | **Empty sections say so** (NOTEBOOK, TAPE, DESK_PLAN, INBOX; the lead's IDEAS; the head trader's DEVIL: "NOT RUN: ...") | The prompts point to them; a missing one invites the model to supply the other side (TradingAgents #1176). `/desk-round` printed `DEVIL none` on MOVE rounds |
+| P11 | **One OpenCode session per seat** (run id + hash of the seat's system prompt) | Go routes each session to its prompt cache; all nine seats shared one id |
+| P12 | **Log reasoning tokens and the Go allowance ($) per call**; default URL `https://opencode.ai/inference/go/openai/v1` | Cost and reasoning share per seat; the docs' current endpoint (the old `zen/go/v1` still answers). OpenCode v2 is the app and its API, not the inference URL |
+
 ## Proposed: risk engine v2 (the numbers computed around a trade)
 
 **Today** (`desk/strategies.py` `evaluate` and `intraday`):
