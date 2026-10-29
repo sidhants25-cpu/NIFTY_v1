@@ -59,6 +59,17 @@ def test_sizing_respects_max_loss_per_trade(costs):
             assert "1 lot exceeds max loss per trade" in c.rejected
 
 
+def test_half_size_names_itself_when_one_lot_fits_the_full_limit(costs):
+    chain = synthetic_chain()
+    [c] = [c for c in gen_debit_spreads(chain, "e", 50, "BULL")][:1]
+    full = evaluate(c, ctx(max_loss_per_trade=1e9, max_lots=1), costs).max_loss
+    limit = full * 1.5                       # one lot fits the full limit, not half of it
+    evaluate(c, ctx(max_loss_per_trade=limit, half_size=True), costs)
+    assert c.lots == 0 and "half size: 1 lot is more than half the max loss per trade" in c.rejected
+    evaluate(c, ctx(max_loss_per_trade=full / 2), costs)
+    assert "1 lot exceeds max loss per trade" in c.rejected
+
+
 def test_score_is_pop_weighted_reward_risk(costs):
     c = evaluate(gen_iron_condor(synthetic_chain(), "e", 50)[0], ctx(max_loss_per_trade=1e9), costs)
     assert c.score < c.pop_pct / 100 * c.reward_risk

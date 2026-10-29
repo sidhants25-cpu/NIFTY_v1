@@ -388,11 +388,13 @@ class Desk:
             if health is None:  # Offline/replay inputs do not provide live health.
                 return None
         limits = stale_limits(self.cfg)
-        fields = {"SPOT_AGE_S": "spot", "FUT_AGE_S": "futures", "VIX_AGE_S": "vix",
+        # The inputs a fill is priced and gated on. India VIX is disseminated in steps (about every
+        # 15 s) and prices nothing here; the agents see VOL's status in their packets.
+        fields = {"SPOT_AGE_S": "spot", "FUT_AGE_S": "futures",
                   "CHAIN_REST_AGE_S": "chain_rest", "OPTION_OI_AGE_S": "option_oi",
                   "STOCKS_MAX_AGE_S": "constituents", "BARS_AGE_S": "bars"}
         status = health.get("STATUS", {})
-        if age < 0 or any(status.get(k) != "OK" for k in ("PX", "OC", "VOL", "BR")):
+        if age < 0 or any(status.get(k) != "OK" for k in ("PX", "OC", "BR")):
             return "latest snapshot health is stale or incomplete"
         for field, limit in fields.items():
             value = health.get(field)

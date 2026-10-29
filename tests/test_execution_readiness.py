@@ -108,6 +108,24 @@ def test_fresh_live_health_allows_older_snapshot(inputs):
     assert ask(desk, inputs, set(quotes)).entered is not None
 
 
+def test_india_vix_between_updates_does_not_block_an_entry(inputs):
+    # VIX is disseminated in steps and prices nothing in the fill; a stale chain still blocks.
+    inputs.events = []
+    health = {k: 0 for k in ('SPOT_AGE_S', 'FUT_AGE_S', 'CHAIN_REST_AGE_S',
+                              'OPTION_OI_AGE_S', 'STOCKS_MAX_AGE_S', 'BARS_AGE_S')}
+    health.update(VIX_AGE_S=45, STATUS={'PX': 'OK', 'OC': 'OK', 'VOL': 'STALE', 'BR': 'OK'})
+    inputs.health = health
+    desk, quotes = make_desk(inputs, picking_trader())
+    desk.execution_health = lambda now: health
+    assert ask(desk, inputs, set(quotes)).entered is not None
+
+    stale_chain = {**health, 'CHAIN_REST_AGE_S': 999, 'STATUS': {**health['STATUS'], 'OC': 'STALE'}}
+    desk, quotes = make_desk(inputs, picking_trader())
+    desk.execution_health = lambda now: stale_chain
+    out = ask(desk, inputs, set(quotes))
+    assert out.entered is None and 'stale' in out.blocked
+
+
 def test_profit_and_loss_match_resized_fill_economics(inputs):
     inputs.events = []
     desk, quotes = make_desk(inputs, picking_trader())
