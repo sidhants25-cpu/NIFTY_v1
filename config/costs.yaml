@@ -1,5 +1,5 @@
 # Transaction costs per Dhan's pricing (https://dhan.co/pricing/), as instructed by Sidhant 2026-10-28.
-# Every trade is evaluated net of these: candidate EV/POP/breakevens, worst-case sizing,
+# Every trade is evaluated net of these: candidate POP/breakevens, worst-case sizing,
 # paper P&L, mark-to-market and the daily stop.
 #
 # Dhan's page publishes brokerage for F&O (Rs 20 per executed order) and the full equity

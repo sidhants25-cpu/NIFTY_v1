@@ -29,7 +29,7 @@ def costs():
 
 
 def ctx(**kw):
-    base = dict(spot=SPOT, t_years=T, atm_iv=IV, forecast_vol=IV, lot_size=75,
+    base = dict(spot=SPOT, t_years=T, atm_iv=IV, lot_size=75,
                 max_loss_per_trade=6000, max_lots=4)
     base.update(kw)
     return Context(**base)
@@ -59,17 +59,10 @@ def test_sizing_respects_max_loss_per_trade(costs):
             assert "1 lot exceeds max loss per trade" in c.rejected
 
 
-def test_ev_sign_follows_vol_edge(costs):
-    chain = synthetic_chain()
-    straddle = gen_long_vol(chain, "e", 50, SPOT)[0]
-    condor = gen_iron_condor(chain, "e", 50)[0]
-    # Realised vol forecast well below implied: selling premium has edge, buying doesn't.
-    calm = ctx(forecast_vol=0.07, max_loss_per_trade=1e9)
-    assert evaluate(condor, calm, costs).ev_after_costs > 0
-    assert evaluate(straddle, calm, costs).ev_after_costs < 0
-    straddle2 = gen_long_vol(chain, "e", 50, SPOT)[0]
-    wild = ctx(forecast_vol=0.25, max_loss_per_trade=1e9)
-    assert evaluate(straddle2, wild, costs).ev_after_costs > 0
+def test_score_is_pop_weighted_reward_risk(costs):
+    c = evaluate(gen_iron_condor(synthetic_chain(), "e", 50)[0], ctx(max_loss_per_trade=1e9), costs)
+    assert c.score < c.pop_pct / 100 * c.reward_risk
+    assert not any("expected value" in r for r in c.rejected)
 
 
 def test_debit_spread_bounds(costs):
@@ -101,7 +94,7 @@ def test_illiquid_legs_rejected(costs):
 
 def test_generate_ranks_and_filters(costs):
     chain = synthetic_chain()
-    cands = generate(["S1", "S5"], chain, "e", ctx(forecast_vol=0.08), costs,
+    cands = generate(["S1", "S5"], chain, "e", ctx(), costs,
                      trend_direction=None, expected_move=150, step=50)
     assert {c.strategy for c in cands} == {"S1", "S5"}
     assert len(cands) <= 8
@@ -117,11 +110,11 @@ def test_long_options_have_unbounded_profit(costs):
     assert c.max_loss == pytest.approx((c.legs[0].price + c.legs[1].price) * 75 * c.lots + c.costs, abs=1)
 
 
-def test_non_positive_ev_rejected(costs):
-    # Forecast vol far above implied: a short-premium condor loses on expectation.
-    c = evaluate(gen_iron_condor(synthetic_chain(), "e", 50)[0], ctx(forecast_vol=0.6, max_loss_per_trade=1e9), costs)
-    assert c.ev_after_costs <= 0 and "expected value not positive after costs" in c.rejected
-    assert c not in tradeable([c])
+def test_debit_spread_is_not_rejected_for_lacking_a_directional_model(costs):
+    # Zero-drift pricing makes every debit spread lose on average; that must not veto it.
+    for c in gen_debit_spreads(synthetic_chain(), "e", 50, "BULL"):
+        c = evaluate(c, ctx(max_loss_per_trade=1e9), costs)
+        assert not any("expected value" in r for r in c.rejected)
 
 
 def test_resized_matches_a_fresh_evaluation_at_that_size(costs):
@@ -134,6 +127,6 @@ def test_resized_matches_a_fresh_evaluation_at_that_size(costs):
     assert big.lots == 4 and two.lots == 2
     half = big.resized(2, costs)
     assert half.lots == 2 and big.lots == 4                         # a copy; the offered row is unchanged
-    for f in ("max_loss", "max_profit", "costs", "ev_after_costs", "reward_risk"):
+    for f in ("max_loss", "max_profit", "costs", "reward_risk"):
         assert getattr(half, f) == pytest.approx(getattr(two, f), abs=0.02), f
     assert big.resized(4, costs) is big

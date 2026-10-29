@@ -151,7 +151,7 @@ class Desk:
         """All candidates built this round, and the tradeable ones offered to the head trader."""
         allowed, half = allowed_strategies(built.regime, self.regime_cfg)
         ctx = Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv,
-                      forecast_vol=built.forecast_vol, lot_size=lot_size,
+                      lot_size=lot_size,
                       max_loss_per_trade=self.gate.trade_limit, max_lots=self.gate.max_lots, half_size=half)
         direction = {"UP": "BULL", "STRONG_UP": "BULL", "DOWN": "BEAR", "STRONG_DOWN": "BEAR"}.get(
             built.regime.trend.value)

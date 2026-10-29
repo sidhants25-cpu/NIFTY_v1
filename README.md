@@ -70,7 +70,7 @@ desk/features/              indicators, options analytics (local Black-76 IV + g
                             morning brief), futures, breadth, baseline (the session's fixed numbers, computed once)
 desk/regime.py              rule-based regime labels with evidence (config/regime.yaml)
 desk/costs.py               Dhan charges per order (brokerage, STT, exchange, SEBI, stamp, GST) from config/costs.yaml
-desk/strategies.py          candidate trades: payoff, POP, EV, breakevens and sizing, all net of charges
+desk/strategies.py          candidate trades: payoff, POP, breakevens and sizing, all net of charges
 desk/risk.py                hard risk gate and kill switches
 desk/paper.py               paper fills (cross the spread + slippage) and playbook exit rules
 desk/persist.py             data/desk/state.json: today's P&L, loss streak, halts and positions survive a restart

@@ -100,12 +100,50 @@ def _resolve_all(fids: list[str], keys: set[str], what: str) -> list[str]:
     return out
 
 
+def _trim(text: str, limit: int) -> str:
+    """Cut to `limit` characters at the last sentence end, else the last space."""
+    cut = text[:limit]
+    end = cut.rfind(". ")
+    if end >= limit // 2:
+        return cut[:end + 1]
+    return cut[:cut.rfind(" ")] if " " in cut else cut
+
+
+def _repair(data: Any, exc: ValidationError) -> bool:
+    """Fix in place what costs a whole read for nothing: an over-long string (trimmed at a
+    sentence end) and an extra key set to null. True only if every error was one of those."""
+    fixes = []
+    for err in exc.errors():
+        *path, last = err["loc"]
+        parent = data
+        try:
+            for k in path:
+                parent = parent[k]
+        except (KeyError, IndexError, TypeError):
+            return False
+        if err["type"] == "string_too_long" and isinstance(parent[last], str):
+            limit = err["ctx"]["max_length"]
+            fixes.append(lambda p=parent, k=last, n=limit: p.__setitem__(k, _trim(p[k], n)))
+        elif err["type"] == "extra_forbidden" and err["input"] is None:
+            fixes.append(lambda p=parent, k=last: p.pop(k))
+        else:
+            return False
+    for fix in fixes:
+        fix()
+    return bool(fixes)
+
+
 def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
              candidate_ids: set[str] | None = None, message_ids: set[str] | None = None) -> BaseModel:
     """message_ids: board messages the author was shown (a post may only reply to those)."""
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
-        obj = schema.model_validate(data)
+        try:
+            obj = schema.model_validate(data)
+        except ValidationError as exc:
+            if not _repair(data, exc):
+                raise
+            obj = schema.model_validate(data)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise AgentOutputError(f"schema: {exc}") from exc
 

@@ -36,7 +36,7 @@ from desk.history import SnapshotLog
 from desk.watches import Watches
 
 CAND_COLS = ["candidate_id", "strategy", "direction", "legs", "lots", "max_loss", "max_profit",
-             "pop_pct", "ev_after_costs", "reward_risk", "score", "fits"]
+             "pop_pct", "reward_risk", "score", "fits"]
 ORDERS = ("task", "mandate", "pause", "resume", "reset", "challenge")
 
 

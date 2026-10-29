@@ -62,6 +62,18 @@ def test_inbox_skips_unanswered_claims_and_keeps_last_messages(tmp_path):
         b.post("vol", "OBS", f"note {i}", at("10:10"), re=obs)
     box = {t["thread"]: t for t in b.inbox("chain", keep=6)}
     assert "msgs" not in box["m1"] and len(box[obs]["msgs"]) == 6   # older thread shown by its summary
+    assert box["m1"]["topic"] == "Puts defended." and "topic" not in box[obs]
+
+
+def test_inbox_drops_threads_already_read_unless_a_question_is_owed(tmp_path):
+    b = board(tmp_path)
+    obs = b.post("vol", "OBS", "VIX turning up.", at("10:00"))
+    ask = b.post("price", "ASK", "Do puts hold?", at("10:01"), to="chain")
+    assert {t["thread"] for t in b.inbox("chain", seen=2)} == {ask}       # read, but still owes an answer
+    b.post("chain", "ANSWER", "Yes.", at("10:02"), to="price", re=ask)
+    assert b.inbox("chain", seen=3) == []
+    assert [t["thread"] for t in b.inbox("price", seen=2)] == [ask]       # the asker sees the answer once
+    assert b.inbox("price", seen=3) == [] and [t["thread"] for t in b.inbox("price", seen=0)] == [obs, ask]
 
 
 def test_notebooks_and_summary_survive_a_restart(tmp_path):
@@ -149,7 +161,7 @@ def test_requests_keep_reviews_notebooks_and_messages(tmp_path):
 
     request(b, mesh, analyst_with({}, seen), moved, at("11:15"), tmp_path)
     thread = seen["chain"]["DESK"]["INBOX"][0]
-    assert thread["thread"] == chain_claim and thread["msgs"][-1]["refs"] == {"PX.VWAP": [25530.0, 25530.0]}
+    assert thread["thread"] == chain_claim and thread["msgs"][-1]["refs"] == {"PX.VWAP": 25530.0}  # unchanged: one value
     assert thread["msgs"][0]["refs"]["OC.PCR_OI"] == [1.18, 0.92]   # value then, value now
     assert [t["thread"] for t in seen["price"]["DESK"]["INBOX"]] == [chain_claim]
 

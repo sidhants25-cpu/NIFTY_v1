@@ -151,28 +151,37 @@ class Board:
                 if v is not None:
                     self._db.execute(f"UPDATE thread SET {col}=? WHERE day=? AND id=?", (v, self.day, thread))
 
-    def inbox(self, agent: str, keep: int = INBOX_MESSAGES) -> list[dict]:
-        """Open threads the agent is in, or started by an OBS or ASK to the whole desk: the last
-        `keep` messages across them in full; threads with nothing in that window by their state.
-        A review's CLAIM that nobody has answered reaches the others through their tape instead."""
+    def inbox(self, agent: str, keep: int = INBOX_MESSAGES, seen: int = 0) -> list[dict]:
+        """Open threads the agent is in, or started by an OBS or ASK to the whole desk, that have a
+        message past `seen` (the last message number the agent was shown) or a question to it
+        still unanswered: the last `keep` messages across them in full; threads with nothing in
+        that window by their state. A review's CLAIM that nobody has answered reaches the others
+        through their tape instead."""
         threads = []
         for t in self.threads(status="OPEN"):
             msgs = self.messages(thread=t["id"])
             root = msgs[0]
             if root["k"] == "CLAIM" and len(msgs) == 1:
                 continue
-            if agent in t["members"] or (root["to"] is None and root["k"] in DESK_WIDE):
+            if not (agent in t["members"] or (root["to"] is None and root["k"] in DESK_WIDE)):
+                continue
+            answered = {m["re"] for m in msgs if m["f"] == agent}
+            owed = any(m["to"] == agent and m["k"] in ("ASK", "CHALLENGE") and m["id"] not in answered
+                       for m in msgs)
+            if owed or int(msgs[-1]["id"][1:]) > seen:
                 threads.append((t, msgs))
         recent = sorted((m for _, msgs in threads for m in msgs), key=lambda m: int(m["id"][1:]))[-keep:]
         shown = {m["id"] for m in recent}
         out = []
         for t, msgs in threads:
-            entry = {"thread": t["id"], "topic": t["topic"], "status": t["status"]}
+            entry = {"thread": t["id"], "status": t["status"]}
             if t["state"]:
                 entry["state"] = t["state"]
             mine = [m for m in msgs if m["id"] in shown]
             if mine:
                 entry["msgs"] = mine
+            else:
+                entry["topic"] = t["topic"]
             out.append(entry)
         return out
 

@@ -174,7 +174,6 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
             "RV_10D": rv10 * 100, "RV_20D": rv20 * 100, "VRP": vrp, "SKEW_25D": skew, "SQUEEZE": squeeze,
         },
         "BR": {**{k.upper(): v for k, v in b.items()}, "WEIGHTS_SOURCE": x.weights_source,
-               "WEIGHTS": dict(zip(x.stocks["symbol"], x.stocks["weight"])),
                "CONTRIBUTIONS": {r.symbol: {"chg_pct": r.chg_pct, "contribution_pts": r.contribution_pts}
                                  for r in contrib.itertuples()}, **groups},
         "BR_SUMMARY": {"PCT_ADVANCING": b["pct_advancing"], "PCT_ABOVE_VWAP": b["pct_above_vwap"],

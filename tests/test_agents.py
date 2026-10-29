@@ -50,6 +50,15 @@ def test_validator_rejects_invented_numbers_and_ids():
         validate({**ok, "price_target": 25800}, PriceView, MARKET)  # extra fields forbidden
 
 
+def test_validator_trims_long_text_and_drops_null_extras():
+    ok = {"bias": "BULL", "conviction": "MED", "evidence": ["PX.VWAP"],
+          "rationale": "Spot holds above VWAP. " * 40 + "Long build-up."}
+    v = validate({**ok, "evidence_note": None}, PriceView, MARKET)
+    assert len(v.rationale) <= 600 and v.rationale.endswith("VWAP.")
+    with pytest.raises(AgentOutputError, match="schema"):  # a long text does not excuse a real error
+        validate({**ok, "bias": "VERY_BULL"}, PriceView, MARKET)
+
+
 def test_api_schema_strips_length_constraints():
     s = api_schema(TraderDecision.model_json_schema())
     assert "maxLength" not in json.dumps(s) and s["additionalProperties"] is False

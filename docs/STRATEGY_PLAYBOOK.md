@@ -10,7 +10,7 @@ Every number on this desk is produced by deterministic, unit-tested Python. The 
 |---|---|---|---|
 | Data + features | Python | Ticks, candles, greeks check, IV, OI, breadth, every indicator | — |
 | Regime classifier | Python | Rule-based labels from features (trend / vol / positioning) | — |
-| Strategy engine | Python | Generates fully priced candidate trades (strikes, lots, max loss, breakevens, POP, net greeks, expected value after costs) | — |
+| Strategy engine | Python | Generates fully priced candidate trades (strikes, lots, max loss, breakevens, POP, net greeks, all after costs) | — |
 | Analysts | DeepSeek | Read a feature block, return a categorical view + rationale citing feature IDs | Produce new numbers |
 | Head trader | Claude | Chooses one `candidate_id` or `NO_TRADE`, or picks from enumerated variants Python already priced | Invent strikes, size, prices |
 | Risk gate | Python | Hard accept/reject. No override path for any agent | — |
@@ -125,14 +125,14 @@ Needs positions carried across days, which the intraday-only mandate rules out.
 For every allowed strategy, Python enumerates strike combinations and keeps the best 3–5 per strategy. Each candidate carries:
 
 - Legs (instrument keys, side, lots), net premium, max profit, max loss, breakevens
-- Probability of profit (from IV-implied lognormal), and expected value after costs
+- Probability of profit (from IV-implied lognormal), net of costs
 - Net delta/gamma/theta/vega, margin required (Upstox margin API)
 - Liquidity score: bid-ask spread % and depth of each leg; candidates with any leg spread > 2% of premium or OI below a floor are dropped
 - Cost model (Dhan, `config/costs.yaml`, `desk/costs.py`): per executed order ₹20 brokerage, STT 0.15% of sell-side premium, NSE exchange 0.03553%, SEBI 0.0001%, stamp 0.003% on buys, GST 18% on brokerage + exchange + SEBI; plus slippage = half spread + 1 tick per leg. F&O statutory rates are from third-party Dhan calculators; verify against the first contract note.
-- **Everything is net of these charges**: breakevens, POP, EV, max loss/profit and sizing for candidates; paper fills, mark-to-market, realized P&L, the daily stop and kill switches; and the trade journal (gross, charges breakdown, net).
-- **Positive net EV rule (all strategies):** a candidate whose expected value after costs is ≤ 0 is rejected and never shown to the agents. EV uses the forecast-vol distribution while POP uses implied vol, so a high-POP condor can still be rejected when realized vol is forecast above implied.
+- **Everything is net of these charges**: breakevens, POP, max loss/profit and sizing for candidates; paper fills, mark-to-market, realized P&L, the daily stop and kill switches; and the trade journal (gross, charges breakdown, net).
+- **No expected-value filter** (removed 2026-10-29): with no directional model, every debit spread priced on a zero-drift distribution shows a loss, so the rule vetoed every directional trade. Candidates are filtered on risk instead: liquidity, max loss per trade, reward:risk and credit floors; the edge comes from the desk's read.
 
-Score = EV per rupee of max loss, penalised for liquidity and for net vega that fights the vol regime. Ties broken towards fewer legs.
+Score = POP × reward:risk (reward:risk capped at 3 for unbounded payoffs), penalised for wide spreads and extra legs.
 
 ## 5. Agent workflow per decision cycle
 
@@ -183,5 +183,5 @@ Capital, daily stop and per-trade limit set by Sidhant; the rest derived from th
 - 2026-10-28: Max loss per trade 5% (₹10,000), sized on the structure's worst case (Sidhant).
 - 2026-10-28: Code lives in C:\Trading\NIFTY_v1 on Sidhant's machine.
 - 2026-10-28: Trades evaluated net of Dhan charges (Sidhant).
-- 2026-10-28: Reject any candidate with expected value ≤ 0 after costs, every strategy (Sidhant).
+- 2026-10-28: Reject any candidate with expected value ≤ 0 after costs, every strategy (Sidhant). Removed 2026-10-29 (Sidhant): it blocked every directional trade.
 - 2026-10-28: IV and greeks computed locally (Black-76 on the put-call-parity forward, from the latest bid/ask mid or LTP); Upstox's values kept only for comparison (Sidhant).
