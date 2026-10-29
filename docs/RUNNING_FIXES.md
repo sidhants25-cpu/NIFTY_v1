@@ -5,7 +5,7 @@ Kept up to date during the review. Evidence comes from replaying 29 Oct 2026 thr
 effort. Status: **DONE** (built and tested, not yet committed), **PROPOSED** (agreed in
 principle, not built) or **OPEN** (found, fix not yet designed).
 
-## Done (branch `claude/desk-review-pacing`, PR #15, 253 tests passing)
+## Done (branch `claude/desk-review-pacing`, PR #15, 254 tests passing)
 
 | # | Issue | Evidence | Fix |
 |---|---|---|---|
@@ -14,6 +14,7 @@ principle, not built) or **OPEN** (found, fix not yet designed).
 | D3 | **Strategist timed out** (09:23, 90 s). Its replies are the desk's longest (up to ~9k completion tokens) | run5 log | The strategist gets its own timeout, 180 s (`DESK_STRATEGIST_TIMEOUT_S`); others keep 90 s |
 | D4 | **Strategist and lead ran one after the other**, so each cycle cost both | run5: one cycle ≈ strategist 60–90 s + lead 25–60 s | They run in parallel; the lead re-briefs before a request if it missed a new idea |
 | B1 | **A reply to a challenge was dropped when the challenge had left the inbox.** The validator accepted replies only to message ids in the agent's 6-message inbox, while the strategist's IDEAS row still listed the challenge as unanswered | run5: vol's m264 on i6 (10:49). The strategist answered at 10:50, 12:10, 12:40 and 12:43, all dropped as "unknown message id"; the lead chased m264 five times (m283, m307, m320, m389, m427); the head trader passed at 10:54 partly on it. The devil's replies to i6's thread m254 were dropped the same way | `mesh.visible_ids` also accepts the `re` of inbox messages and the thread and unanswered ids of idea rows in the packet (the strategist's IDEAS.LIVE, the devil's TOP_CANDIDATE); the lead uses the same `Mesh.idea_ids`. Test `test_the_strategist_can_answer_a_challenge_that_left_its_inbox`. Probably explains much of P7 and N4: re-check both on the next replay |
+| B2 | **A feature cited without its middle level was unknown** (`OC.CALL_WALL_2` for `OC.CALL_WALLS.CALL_WALL_2`) | run5 10:19: a whole strategist reply rejected for `OC.CALL_WALL_2`; refs dropped for `OC.PUT_WALL_1`, `OC.CALL_WALL_1` (chain, strategist) | `validator.resolve` also matches the last part within the same section, shallowest first; never into another section (`VOL.SKEW_25D` still misses, as the feature is under `OC`). Test `test_a_feature_cited_without_its_middle_level_resolves_within_its_section_only` |
 
 D2–D4 are not in run5 (it started before them). They'll be measured on the next replay.
 
@@ -21,7 +22,6 @@ D2–D4 are not in run5 (it started before them). They'll be measured on the nex
 
 | # | Issue | Evidence | Proposed fix |
 |---|---|---|---|
-| B2 | **A feature cited without its middle level is unknown.** `OC.CALL_WALL_2` for `OC.CALL_WALLS.CALL_WALL_2` | run5 10:19: a whole strategist reply rejected for `OC.CALL_WALL_2`; refs dropped for `OC.PUT_WALL_1`, `OC.CALL_WALL_1` (chain, strategist) and `VOL.SKEW_25D` (lead) | `validator.resolve`: also match the last part within the same section (`OC.X` → `OC.*.X`), shallowest first |
 | P1 | **The plan and strategist propose trades Python can never accept.** Away from expiry, an intraday condor or fly cannot make money after costs, so they always fail the POP floor. S7 (always half size) must risk ≤ ₹5,000 for 1 lot, which the strategist doesn't know | i1 (S1) rejected at `POP_PCT 0.0` in every run; i2 S2 at 0.0; the plan's RANGE_PIN favours S1/S2. run5: i3 and i4 (S7 breakout call spreads, 10:31 and 10:34) both rejected "1 lot is more than half the max loss per trade". 4 of the first 4 ideas were unbuildable or died at once | Python publishes `VIABLE_TODAY` each minute: for each family, the best intraday POP and profit any structure can reach now, and whether it clears the filters. The strategist and morning plan see it and propose only what can pass |
 | P2 | **Rank-based anchors** (`CALL_WALL_1/2/3`, `PUT_WALL_1/2/3`) change strike when the OI ranking reshuffles | (a) a spread inverted: "SELL 22800 BUY 22700"; (b) i2's target "spot > CALL_WALL_3" fired 3 minutes after arming (shadow +₹152), on a reshuffle, not on price; (c) live 29 Oct: CALL_WALL_3 flipped 6 times in 25 minutes | When Python first builds an idea, freeze each wall anchor to its strike (22800 stays 22800) for legs, triggers, invalidations and targets. Show the frozen value to the agents |
 | P3 | **Regime flicker costs head-trader rounds.** TREND flipped RANGE→UP→RANGE→UP at 09:40, 09:45 and 09:53; each flip is a full head-trader request with refreshes | run5 log | Hysteresis on the trend score (separate enter and exit levels), and/or a label must hold 10 minutes before it can trigger a request, plus no request for a label that returns to the value at the last request |

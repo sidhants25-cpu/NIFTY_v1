@@ -321,6 +321,14 @@ def test_a_history_feature_cited_under_its_section_name_resolves():
     assert resolve("OC.WALL_OI.PUT_WALL_1.OI_CHG_DAY", keys) == "HIST_OC.WALL_OI.PUT_WALL_1.OI_CHG_DAY"
 
 
+def test_a_feature_cited_without_its_middle_level_resolves_within_its_section_only():
+    from desk.agents.validator import resolve
+    keys = set(flatten(MARKET))
+    assert resolve("OC.CALL_WALL_1", keys) == "OC.CALL_WALLS.CALL_WALL_1"
+    assert resolve("OC.PUT_WALL_1", keys) == "OC.PUT_WALLS.PUT_WALL_1"
+    assert resolve("VOL.PUT_WALL_1", keys) is None                 # never into another section
+
+
 def test_an_extra_field_copied_from_the_board_is_dropped_not_fatal():
     reply = _view(rationale="x " * 400, post=[{"k": "OBS", "to": None, "re": None, "refs": ["PX.SPOT"], "say": "ok",
                                                "c": "LOW"}])

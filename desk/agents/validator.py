@@ -96,8 +96,9 @@ def _free_text_fields(obj: BaseModel) -> list[str]:
 
 def resolve(fid: str, keys: set[str]) -> str | None:
     """The full packet path for a feature id, or None. Exact match first; then a section cited
-    by a short name (BR.PCT_ADVANCING for BR_SUMMARY.PCT_ADVANCING); then a nested key cited by
-    its tail (BR.PCT_ADVANCING inside REGIME.TREND_VOTES). Among several, the shallowest."""
+    by a short name (BR.PCT_ADVANCING for BR_SUMMARY.PCT_ADVANCING); then a level skipped within
+    the section (OC.CALL_WALL_2 for OC.CALL_WALLS.CALL_WALL_2); then a nested key cited by its
+    tail (BR.PCT_ADVANCING inside REGIME.TREND_VOTES). Among several, the shallowest."""
     # A ref copied out of the DESK view keeps its path (DESK.INBOX[2].msgs[0].refs.OC.PCR_OI): cite the feature.
     if ".refs." in fid:
         fid = fid.rsplit(".refs.", 1)[1]
@@ -106,9 +107,14 @@ def resolve(fid: str, keys: set[str]) -> str | None:
     hits = []
     if "." in fid:
         head, rest = fid.split(".", 1)
+
+        def section(k: str) -> bool:
+            return k.split(".", 1)[0].startswith(head) or k.split(".", 1)[0].endswith("_" + head)
         # BR.X for BR_SUMMARY.X, OC.X for HIST_OC.X
-        hits = [k for k in keys if "." in k and k.split(".", 1)[1] == rest
-                and (k.split(".", 1)[0].startswith(head) or k.split(".", 1)[0].endswith("_" + head))]
+        hits = [k for k in keys if "." in k and k.split(".", 1)[1] == rest and section(k)]
+        # OC.CALL_WALL_2 for OC.CALL_WALLS.CALL_WALL_2: a level skipped, within the same section
+        # (run5: a strategist reply rejected for it).
+        hits = hits or [k for k in keys if k.endswith("." + rest) and section(k)]
     hits = hits or [k for k in keys if k.endswith("." + fid)]
     return min(hits, key=lambda k: (k.count("."), k)) if hits else None
 
