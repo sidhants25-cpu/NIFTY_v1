@@ -345,8 +345,6 @@ class Desk:
                                          [(l["instrument_key"], l["strike"], l["side"], l["action"]) for l in idea.cand["legs"]] !=
                                          [(l.instrument_key, l.strike, l.side, l.action) for l in cand.legs]):
                         out.blocked = "idea is no longer armed with the offered candidate"
-                    elif d.size_choice == Size.HALF and cand.lots < 2:
-                        out.blocked = f"HALF of {cand.lots} lot rounds to zero lots"
                     elif coverage is not None and coverage < MIN_COVERAGE:
                         out.blocked = f"only {coverage} of 4 specialists have a fresh read (need {MIN_COVERAGE})"
                     elif fits_off:
@@ -442,11 +440,12 @@ class Desk:
         elif d.action == Action.ENTER:
             cand = offered[d.idea_id]
             offered_lots = cand.lots
-            if d.size_choice == Size.HALF:
+            # Halving never goes below 1 lot.
+            if d.size_choice == Size.HALF and cand.lots > 1:
                 cand = cand.resized(cand.lots // 2, self.costs)
             # Select the final quantity first: fixed per-order fees cannot be scaled.
             lots = min(cand.lots, self.gate.max_lots)
-            if self.state.consecutive_losses >= self.gate.halve_after:
+            if self.state.consecutive_losses >= self.gate.halve_after and lots > 1:
                 lots //= 2
             if lots < 1:
                 out.blocked = "size rounds to zero lots"

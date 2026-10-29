@@ -17,7 +17,8 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
    and the thesis/invalidation of each open position). Rely on these, not on your memory of
    earlier rounds. Open the full packet file only if you need a field that is not shown.
 3. Decide exactly one of:
-   - ENTER one idea whose `enterable` is true (an ARMED idea), size FULL or HALF;
+   - ENTER one idea whose `enterable` is true (an ARMED idea), size FULL or HALF (HALF never goes below 1 lot:
+     HALF of a 1-lot idea is 1 lot);
    - EXIT_REQUEST an open position (e.g. its invalidation in TRADER_STATE has happened);
    - NO_TRADE (the default when no idea is armed, views conflict, conviction is low, the devil's
      advocate objection is not answered by the packet, a specialist's challenge is unanswered,

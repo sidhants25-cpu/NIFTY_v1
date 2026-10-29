@@ -229,9 +229,8 @@ def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
 
     # Size by worst-case loss, including costs for that size.
     lots = min(ctx.max_lots, int(ctx.max_loss_per_trade // (unit_max_loss * ctx.lot_size)))
-    fits_full = lots >= 1
-    if ctx.half_size:
-        lots //= 2
+    if ctx.half_size and lots > 1:
+        lots //= 2      # never below 1 lot: halving must not lose a trade that fits the full limit
     while lots > 0 and (unit_max_loss * ctx.lot_size * lots
                         + round_trip_costs(legs, ctx.lot_size * lots, costs)) > ctx.max_loss_per_trade:
         lots -= 1
@@ -259,8 +258,7 @@ def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
     if not cand.liquidity_ok:
         cand.rejected.append(f"illiquid leg (spread {worst_spread:.2f}% / OI floor)")
     if lots < 1:
-        cand.rejected.append("half size: 1 lot is more than half the max loss per trade" if ctx.half_size and fits_full
-                             else "1 lot exceeds max loss per trade")
+        cand.rejected.append("1 lot exceeds max loss per trade")
     if cand.max_profit is not None and cand.max_profit <= 0:
         cand.rejected.append("no profit after costs")
 

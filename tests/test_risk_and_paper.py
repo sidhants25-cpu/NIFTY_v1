@@ -88,6 +88,9 @@ def test_consecutive_losses_halve_size(costs):
     assert big.check(c, RiskState(), NOON, False, [0.1], 0, 0).lots == 4
     d = big.check(c, RiskState(consecutive_losses=3), NOON, False, [0.1], 0, 0)
     assert d.ok and d.lots == 2
+    c.max_loss, c.lots = c.max_loss / 4, 1                     # never below 1 lot
+    d = big.check(c, RiskState(consecutive_losses=3), NOON, False, [0.1], 0, 0)
+    assert d.ok and d.lots == 1
 
 
 def test_paper_round_trip_and_exits(costs):

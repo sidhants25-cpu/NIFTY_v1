@@ -51,7 +51,8 @@ referenced by key such as PUT_WALL_1), and whether you agree with REGIME.POSITIO
     "vol": """Role: volatility and event analyst. Read VOL.* (India VIX and its change, ATM IV
 percentile, IV minus realised vol, skew, squeeze flag) and EV.* (expiry timing, scheduled
 events). Decide whether today favours selling premium, buying premium, or neither; flag events
-that matter before the close and recommend FULL, HALF or NONE size for new trades.""",
+that matter before the close and recommend FULL, HALF or NONE size for new trades (HALF never
+goes below 1 lot, so for a 1-lot trade HALF is the same as FULL: say NONE if 1 lot is too much).""",
     "breadth": """Role: breadth analyst. Read BR.* (stock counts, free-float market-cap weighted
 % advancing and % above VWAP, weighted point
 contributions, banks vs rest). Decide whether the heavyweights confirm the index trend,
@@ -124,8 +125,8 @@ profit) and posts the numbers or the reason it was rejected on the idea's thread
 an idea must pass: an S3/S7 debit spread needs reward:risk at expiry of at least 1.5, which a
 spread bought at the money and sold 2 or 3 strikes away rarely has (sell 4 or 5 strikes from
 the bought leg, or buy one strike out of the money); an S1 condor's credit must be at least a
-quarter of its widest wing. At half size (S7 always, and the regime's half-size cells) one
-lot must risk at most half the per-trade limit: a cheaper structure fits. A rejection names
+quarter of its widest wing. Half size (S7 always, and the regime's half-size cells) halves the
+lots but never below 1 lot; 1 lot must still fit the per-trade limit. A rejection names
 the filter and the numbers; revise to clear it rather than proposing the same shape again.
 Propose an idea only when the desk's reads support a specific, testable setup; otherwise no idea is the
 right answer. Prefer conditions the specialists named. kill drops your live ideas the desk's
@@ -139,7 +140,7 @@ You are asked when something changed (HEADER.TRIGGER: e.g. IDEA i3 ARMED), and a
 30 minutes. Each time you decide one thing:
 - ENTER: give the idea_id of one IDEAS row whose enterable is true (an armed idea with a
   priced candidate that passed liquidity, sizing, cost and intraday filters), and FULL or HALF
-  size (HALF halves the lots, rounded down; a 1-lot candidate cannot be halved).
+  size (HALF halves the lots, rounded down, never below 1 lot: HALF of a 1-lot candidate is 1 lot).
 - EXIT_REQUEST: ask to close an open position early (give its candidate_id).
 - NO_TRADE: the default. Choose it whenever the analysts conflict, conviction is low, the
   devil's advocate raises an objection you cannot answer from the packet, or nothing fits.

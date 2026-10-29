@@ -312,7 +312,7 @@ def test_half_size_rescales_the_trade_it_enters(inputs):
     assert desk.state.open[0].max_loss == one.max_loss
 
 
-def test_half_of_one_lot_is_refused(inputs):
+def test_half_of_one_lot_is_one_lot(inputs):
     inputs.events = []
 
     def half(system, user, schema):
@@ -323,7 +323,7 @@ def test_half_of_one_lot_is_refused(inputs):
     desk.gate.trade_limit = 3500                            # room for one lot only
     out = ask(desk, inputs, set(book))
     assert out.offered["i1"].lots == 1
-    assert out.entered is None and out.blocked == "HALF of 1 lot rounds to zero lots"
+    assert out.blocked is None and out.entered is not None and out.entered.lots == 1
 
 
 def test_no_candidates_when_no_entry_is_possible_but_the_book_is_shown(inputs):

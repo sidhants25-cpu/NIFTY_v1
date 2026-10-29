@@ -197,7 +197,8 @@ waiting on any model; the model calls then run whenever the previous ones have f
 - Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30
   minutes old, is re-priced from live quotes (refused if the net premium moved more than
   `risk.reprice_tolerance_pct`), and is refused if the scenario it fitted went OFF. HALF halves the
-  lots (a 1-lot candidate cannot be halved), and a structure that is already open is never offered again.
+  lots, never below 1 lot (so does half size for S7 and the regime's half-size cells, and the
+  halving after consecutive losses), and a structure that is already open is never offered again.
   Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
 
 ## Trade ideas
