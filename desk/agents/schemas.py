@@ -277,6 +277,36 @@ class StrategistReply(AnalystBase):
                              description="messages: ANSWER each challenge on your idea, ASK an agent, OBS")
 
 
+class Verdict(str, Enum):
+    GO = "GO"
+    NO_GO = "NO_GO"
+
+
+class CardSpec(Strict):
+    """The Risk Officer's Trade Card for one idea (docs/RISK_DESIGN.md). Levels are price-level
+    feature ids from the idea's LEVELS (or a number copied from the packet); left out, Python's
+    drafted level stays."""
+    idea: str = Field(description="the idea's id, e.g. 'i3'")
+    verdict: Verdict = Field(description="GO: the card makes sense; NO_GO: no sensible stop or the risk is not worth it")
+    stop: str | None = Field(default=None, description="the spot level where the thesis is wrong (BULL: below spot; "
+                                                       "BEAR: above); for NEUTRAL use stop_below and stop_above")
+    stop_below: str | None = Field(default=None, description="NEUTRAL only: the lower stop")
+    stop_above: str | None = Field(default=None, description="NEUTRAL only: the upper stop")
+    t1: str | None = Field(default=None, description="BULL / BEAR: the first target, a spot level (half is booked there)")
+    t2: str | None = Field(default=None, description="BULL / BEAR: the stretch target, beyond T1")
+    time_limit_min: int | None = Field(default=None, ge=10, le=240, description="minutes the trade gets to work")
+    lots: Size = Field(description="the size you recommend: ONE, TWO or THREE (NONE with NO_GO)")
+    why: str = Field(max_length=300, description="the card in plain words; numbers only if copied")
+
+
+class RiskOfficerReply(AnalystBase):
+    """The risk officer: its read, its appetite (on the tape) and a card for each idea it was given."""
+    appetite: Size = Field(description="the size the desk's state and the market allow now: your stance on the tape")
+    cards: list[CardSpec] = Field(default_factory=list, max_length=3)
+    post: list[Note] = Field(default_factory=list, max_length=3,
+                             description="messages: ANSWER a challenge on a card, ASK an agent, OBS")
+
+
 class Action(str, Enum):
     ENTER = "ENTER"
     NO_TRADE = "NO_TRADE"

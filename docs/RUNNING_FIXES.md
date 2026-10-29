@@ -107,8 +107,8 @@ profit lock, and two agents (Risk Officer, Trade Manager).
 | RK1a | Trade Card and pricer (`desk/card.py`): P&L at any spot level, loss at the stop, gains at T1/T2, win rate needed, checks; Python drafts a card from the idea | built |
 | RK1b | 1/2/3-lot sizing replaces FULL/HALF; new gate limits; the arbitrary filters (R:R >= 1.5 at expiry, condor credit, POP floor, reachable target) removed | built |
 | RK1c | Exits by the card every 10 s: thesis stop, backstop (1.5x the planned loss), T1 books half and moves the stop to breakeven, trail (40% giveback), T2, time limit; partial booking in the paper broker and the shadow book | built |
-| RK2 | Risk Officer agent: writes each idea's card | next |
-| RK3 | Trade Manager agent: recommends hold / tighten / book / exit to the head trader | planned |
+| RK2 | Risk Officer agent: writes each idea's card from its priced LEVELS (GO / NO_GO, stop, T1, T2, time limit, lots), in its own lane; entry needs its GO; asked before a request if an armed idea has no card | built |
+| RK3 | Trade Manager agent: recommends hold / tighten / book / exit to the head trader | next |
 | RK4 | Book view: direction and exposure of all open trades | planned |
 
 ## Proposed: model calls, caching and speed

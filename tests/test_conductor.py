@@ -11,7 +11,7 @@ from desk.ideas import IdeaBook
 from desk.agents.validator import flatten
 from desk.strategies import candidate_from_dict
 from desk.watches import Watches
-from tests.test_agents import CAND, CID, IDEA, IID, MARKET, armed, offers
+from tests.test_agents import CAND, CID, IDEA, IID, MARKET, armed, offers, risk_go
 
 DAY = datetime(2026, 10, 28)
 PLAN = {"for": "2026-10-28", "lean": "UP", "lv": [["S", 25400.0, "put wall", "OC.PUT_WALLS.PUT_WALL_1"],
@@ -53,6 +53,9 @@ class Desk:
                                    {"id": "UP_TREND", "status": "OPEN", "note": "not shown yet"}]},
                                "threads": [], "brief": "Desk leans bullish.",
                                "escalate": None, "chase": [], **self.lead})
+        if "Role: risk officer" in system:
+            self.calls.append(("risk", packet))
+            return risk_go(packet)
         role = next(r for r, m in MARKERS.items() if f"Role: {m}" in system)
         self.calls.append((role, packet))
         if role in self.abstain:
@@ -113,8 +116,9 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     assert [w.status for w in c.watches.all()] == ["PROPOSED"]                    # live once the head trader approves
     [idea] = c.ideas.all()
     assert idea.status == "PROPOSED" and c.board.message(idea.thread)["k"] == "IDEA"
-    assert minute(c, snaps, day, "09:21").woken == {}                             # nobody has a reason
-    assert c.ideas.get(IID).status == "TRACKED"                                   # built by Python the next minute
+    # Built by Python the next minute: the risk officer is woken to write its card.
+    assert minute(c, snaps, day, "09:21").woken == {"risk": [f"CARD {IID}: write its trade card"]}
+    assert c.ideas.get(IID).status == "TRACKED" and c.ideas.get(IID).card_set["verdict"] == "GO"
     minute(c, snaps, day, "09:22")
     assert c.ideas.get(IID).status == "ARMED"                                     # its trigger held two snapshots
 
@@ -435,3 +439,16 @@ def test_the_strategist_keeps_a_notebook_sits_on_the_tape_and_is_woken_by_its_wa
     packet = [p for r, p in d.calls if r == "strategist"][-1]
     assert packet["DESK"]["NOTEBOOK"]["hyp"] == [[hyp[0]["text"], "PX.ADX_15M"]]
     assert packet["DESK"]["WAKE"] == [f"WATCH {w.describe()} fired"]
+
+
+def test_the_risk_officer_sits_on_the_tape_and_answers_a_challenge_on_its_card(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")                                   # the strategist proposes i1
+    minute(c, snaps, day, "09:21")                                   # built; the risk officer writes its card
+    card = c.ideas.get(IID).card_set
+    assert card["verdict"] == "GO" and c.board.message(card["msg"])["f"] == "risk"
+    assert c.mesh.lens("price", MARKET, ["PX"])["TAPE"]["risk"][0] == "ONE"     # its appetite
+    ch = c.board.post("chain", "CHALLENGE", "The stop sits on the put wall.", at("09:22"), to="risk", re=card["msg"])
+    woken = c.observe(MARKET, at("09:22")).woken
+    assert woken["risk"] == [f"OBJECTION {ch} from chain on your card: answer it (ANSWER, re {ch})"]

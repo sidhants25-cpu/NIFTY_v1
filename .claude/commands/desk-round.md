@@ -21,8 +21,8 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
    open position). Rely on these, not on your memory of earlier rounds. Open the full packet
    file only if you need a field that is not shown.
 3. Decide exactly one of:
-   - ENTER one idea whose `enterable` is true (an ARMED idea whose trade card passes), size by your
-     conviction: ONE lot (normal), TWO (decent) or THREE (very confident); its card is per lot;
+   - ENTER one idea whose `enterable` is true (an ARMED idea with the risk officer's GO card), size by
+     your conviction: ONE lot (normal), TWO (decent) or THREE (very confident); its card is per lot;
    - EXIT_REQUEST an open position (e.g. its invalidation in TRADER_STATE has happened);
    - NO_TRADE (the default when no idea is armed, views conflict, conviction is low, the devil's
      advocate objection is not answered by the packet, or a specialist's challenge is unanswered).

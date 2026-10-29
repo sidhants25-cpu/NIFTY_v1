@@ -13,8 +13,10 @@ Directional cards (BULL, BEAR) carry their stop and targets as spot levels. A NE
 has a stop on each side and rupee targets (the decay it earns); a LONG_VOL card has no stop
 level: what it risks is the decay over its time limit, after which it is closed.
 
-Until the Risk Officer writes cards, `draft` makes one from the idea: its invalidation and
-target where they are spot levels, else levels from the normal move.
+Python drafts a card from the idea (`draft`): its invalidation and target where they are spot
+levels, else levels from the normal move. The Risk Officer then writes the card (desk.agents:
+its stop, targets, time limit and lots, picked from `levels`, the priced levels around spot),
+which replaces the draft; its NO_GO keeps the idea out of reach.
 """
 from __future__ import annotations
 
@@ -48,6 +50,9 @@ class TradeCard:
     time_limit_min: int | None = DEFAULT_TIME_LIMIT_MIN
     lots: int = 1
     src: dict[str, str] = field(default_factory=dict)      # where each level came from (feature id)
+    by: str = "python"                   # python (the draft) or risk (the Risk Officer's card)
+    verdict: str | None = None           # the Risk Officer's GO / NO_GO
+    why: str | None = None               # its reason
     # Priced by Python, per lot, net of round-trip charges and slippage:
     loss_at_stop: float | None = None
     gain_t1: float | None = None
@@ -146,6 +151,13 @@ def price(card: TradeCard, cand: Candidate, ctx: Context, costs: dict, per_lot_l
     issues = []
     if card.direction in DIRECTIONAL:
         stop = card.stop_below if card.direction == "BULL" else card.stop_above
+        sgn = 1 if card.direction == "BULL" else -1
+        if stop is not None and (spot - stop) * sgn <= 0:
+            issues.append(f"stop {stop:g} is not {'below' if sgn > 0 else 'above'} spot {spot:g}")
+        for name in ("t1", "t2"):
+            level = getattr(card, name)
+            if level is not None and (level - spot) * sgn <= 0:
+                issues.append(f"{name.upper()} {level:g} is not {'above' if sgn > 0 else 'below'} spot {spot:g}")
         if stop is None:
             issues.append("no stop level")
         else:
@@ -158,6 +170,8 @@ def price(card: TradeCard, cand: Candidate, ctx: Context, costs: dict, per_lot_l
         if card.t2 is not None:
             card.gain_t2 = pnl_at(cand, card.t2, ctx, costs, (card.time_limit_min or after))
     elif card.direction == "NEUTRAL":
+        if not (card.stop_below or 0) < spot < (card.stop_above or float("inf")):
+            issues.append(f"stops {card.stop_below} / {card.stop_above} do not bracket spot {spot:g}")
         card.loss_at_stop = -min(pnl_at(cand, card.stop_below, ctx, costs, after),
                                  pnl_at(cand, card.stop_above, ctx, costs, after))
         flat = (ctx.session_left or 0) * SESSION_MIN_PER_YEAR
@@ -175,12 +189,29 @@ def price(card: TradeCard, cand: Candidate, ctx: Context, costs: dict, per_lot_l
         card.loss_at_stop = round(card.loss_at_stop, 2)
         if per_lot_limit is not None and card.loss_at_stop > per_lot_limit:
             issues.append(f"a lot loses {card.loss_at_stop:g} at the stop, over the {per_lot_limit:g} a lot allows")
+    if card.verdict == "NO_GO":
+        issues.append(f"risk officer: NO_GO: {card.why}")
     if card.gain_t1 is not None and card.gain_t1 <= 0:
         issues.append(f"T1 is not a gain ({card.gain_t1:g} a lot)")
     if card.loss_at_stop and card.gain_t1 and card.loss_at_stop > 0 and card.gain_t1 > 0:
         card.win_rate_needed = round(100 * card.loss_at_stop / (card.loss_at_stop + card.gain_t1), 1)
     card.issues = issues
     return card
+
+
+def levels(cand: Candidate, values: dict, ctx: Context, costs: dict, ids: list[str], span_sd: float = 1.5) -> list[list]:
+    """LEVELS for the Risk Officer: each spot-scale price level within `span_sd` of the move to the
+    flat, [feature id, value, points from spot, in normal 15-minute moves, P&L a lot if spot is
+    there in STOP_PRICED_AFTER_MIN minutes], lowest first."""
+    spot, noise = ctx.spot, move_pts(ctx, NOISE_MIN)
+    span = span_sd * move_pts(ctx, max((ctx.session_left or 0) * SESSION_MIN_PER_YEAR, NOISE_MIN))
+    rows = []
+    for fid in ids:
+        v = values.get(fid)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v - spot) <= span:
+            rows.append([fid, round(v, 2), round(v - spot, 2), round((v - spot) / noise, 2),
+                         pnl_at(cand, v, ctx, costs, STOP_PRICED_AFTER_MIN)])
+    return sorted(rows, key=lambda r: r[1])
 
 
 # --- managing a live trade by its card ---------------------------------------------------

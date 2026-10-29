@@ -112,6 +112,14 @@ VIEWS = {
 }
 
 
+def risk_go(packet: dict, lots: str = "ONE") -> str:
+    """The risk officer's reply that keeps Python's drafted levels and says GO to every idea it is shown."""
+    return json.dumps({"conviction": "MED", "evidence": ["REGIME.TREND"], "rationale": "Cards as drafted.",
+                       "appetite": lots, "cards": [{"idea": r["id"], "verdict": "GO", "lots": lots,
+                                                    "why": "The drafted stop and targets hold."}
+                                                   for r in packet.get("IDEAS", [])]})
+
+
 ROLE_MARKERS = {"price": "price and futures analyst", "chain": "options-chain analyst",
                 "vol": "volatility and event analyst", "breadth": "breadth analyst",
                 "devil": "devil's advocate"}

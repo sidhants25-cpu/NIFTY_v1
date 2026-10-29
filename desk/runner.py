@@ -30,8 +30,9 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
-from desk.card import SESSION_MIN_PER_YEAR, manage
-from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, own_target, profit_level
+from desk.card import SESSION_MIN_PER_YEAR, TradeCard, card_from_dict, manage, price
+from desk.card import levels as card_levels
+from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, level_values, own_target, profit_level
 from desk.ideas import build as build_idea
 from desk.ideas import menu as idea_menu
 from desk.ideas import settings as idea_settings
@@ -219,9 +220,16 @@ class Desk:
             for idea in self.ideas.live():
                 # Wall anchors are fixed at their strikes from the first build (desk.ideas.freeze).
                 frozen = idea.frozen or freeze(idea.spec, built.flat)
-                cand, issue = build_idea(idea.spec, built.chain, {**built.flat, **frozen}, ctx, self.costs,
+                values = {**built.flat, **frozen}
+                cand, issue = build_idea(idea.spec, built.chain, values, ctx, self.costs,
                                          f"{x.expiry:%Y-%m-%d}", streamable, self.gate.per_lot_at_stop)
-                self.ideas.built(idea.id, cand, issue, now, frozen=frozen)
+                lv = None
+                if cand is not None:
+                    cand.card = self.card_for(idea, cand, ctx).row()
+                    lv_values = level_values(values)
+                    lv = card_levels(cand, lv_values, ctx, self.costs, list(lv_values))
+                self.ideas.built(idea.id, cand, issue, now, frozen=frozen, levels=lv)
+            built.market["RISK"] = self.risk_section()
             # The strategist's MENU: the standard shapes priced now, as its ideas would be.
             built.market["MENU"] = idea_menu(built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
                                              streamable, self.gate.per_lot_at_stop)
@@ -239,6 +247,35 @@ class Desk:
                 if t.src == "IDEA" and (not t.closed or t.id in moved):
                     self.ideas.update(t.ref, shadow=t.summary())
         return events
+
+    def card_for(self, idea, cand: Candidate, ctx: Context) -> TradeCard:
+        """The idea's Trade Card now: the Risk Officer's (its levels, with Python's draft for any it
+        left out) once it wrote one, else Python's draft; priced on `cand`."""
+        draft_card = card_from_dict(cand.card) if cand.card else TradeCard(cand.direction)
+        cs = idea.card_set
+        if not cs:
+            return draft_card
+        card = TradeCard(direction=cand.direction, by="risk", verdict=cs.get("verdict"), why=cs.get("why"),
+                         lots=LOTS.get(cs.get("lots") or "", 1),
+                         time_limit_min=cs.get("time_limit_min", draft_card.time_limit_min),
+                         t1_pnl=draft_card.t1_pnl, t2_pnl=draft_card.t2_pnl)
+        src = dict(draft_card.src)
+        for name in ("stop_below", "stop_above", "t1", "t2"):
+            given = cs.get(name)
+            setattr(card, name, given if given is not None else getattr(draft_card, name))
+        src.update(cs.get("src") or {})
+        card.src = src
+        return price(card, cand, ctx, self.costs, self.gate.per_lot_at_stop)
+
+    def risk_section(self) -> dict:
+        """RISK in the minute's packet: the limits a new trade's card must fit, and the room left."""
+        with self.lock:
+            st, g = self.state, self.gate
+            return {"LOSS_PER_LOT_AT_STOP_MAX": g.per_lot_at_stop, "MAX_LOTS_NOW": g.lots_allowed(st, 3),
+                    "RISK_ROOM": round(g.daily_limit + min(st.realized_today, 0) - sum(o.at_stop for o in st.open), 2),
+                    "EXPIRY_WORST_CASE_MAX": g.expiry_cap,
+                    "CAPITAL_ROOM": round(g.capital_cap - sum(o.capital for o in st.open), 2),
+                    "OPEN": len(st.open), "OPEN_MAX": g.max_open}
 
     def _shadow_idea(self, idea, now: datetime) -> None:
         """An idea armed: its virtual entry, with the exits a real position from it would have."""
@@ -269,6 +306,20 @@ class Desk:
         if pos is not None:
             self.ideas.update(idea.id, target_hit=False)
 
+    def _cards_before_request(self, conductor: Conductor, built: Built, x: Inputs, lot_size: int) -> None:
+        """Every armed idea goes to the head trader with the risk officer's card, priced now."""
+        armed = [i.id for i in self.ideas.live() if i.status == "ARMED" and i.cand]
+        if not armed:
+            return
+        conductor.ensure_cards(built.market, x.now, armed)
+        ctx = self.context(built, x, lot_size)
+        for iid in armed:
+            idea = self.ideas.get(iid)
+            if idea.card_set and idea.cand:
+                cand = candidate_from_dict(idea.cand)
+                cand.card = self.card_for(idea, cand, ctx).row()
+                self.ideas.update(iid, cand=asdict(cand))
+
     def idea_offers(self, built: Built, block: str | None) -> tuple[dict[str, Candidate], dict[str, dict]]:
         """The ideas the head trader may enter now (id -> candidate), and for every live idea
         whether it can be entered (True, or why not) and whether the regime's matrix allows
@@ -293,6 +344,8 @@ class Desk:
                 why = "this structure is already open"
             elif (idea.cand.get("card") or {}).get("issues"):
                 why = "trade card: " + "; ".join(idea.cand["card"]["issues"])
+            elif not idea.card_set:
+                why = "waiting for the risk officer's card"
             else:
                 why = None
                 offered[idea.id] = candidate_from_dict(idea.cand)
@@ -317,6 +370,8 @@ class Desk:
             cands, ok = self.offer(built, x, lot_size, streamable)
             if ok and self.shadow:
                 self._shadow_grid(ok[0], now)
+        if self.ideas and not block:
+            self._cards_before_request(conductor, built, x, lot_size)
         offered, info = self.idea_offers(built, block) if self.ideas else ({}, {})
         agents = conductor.decide(trigger, built.market, info, self.open_ids(), now, book=self.book(now), entries=block)
         out = CycleOutcome(built, cands, agents, entries=block, offered=offered)

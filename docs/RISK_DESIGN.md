@@ -90,9 +90,12 @@ own conviction.
 Both sit in the head trader's office and use the mesh like every other seat: the tape, their
 notebook, MY_RECORD, watches, threads, feature ids and copied numbers only.
 
-**Risk Officer** (before entry). When an idea arms it reads the idea, the desk's reads and
-Python's priced levels, and writes the Trade Card: which level is the stop, T1 and T2, the
-time limit and the lots it recommends. It posts the card on the idea's thread, where the
+**Risk Officer** (before entry, built). When an idea is first built (and when one arms without
+a card, or before a request) it reads the idea, the desk's reads and the idea's LEVELS (every
+price level around spot: points away, in normal moves, and the P&L a lot there), and writes
+the Trade Card: GO or NO_GO, which level is the stop, T1 and T2 (a level it leaves out keeps
+Python's draft), the time limit and the lots it recommends. It runs in its own lane, like the
+strategist. An idea is enterable only with its GO and a card that passes Python's checks. It posts the card on the idea's thread, where the
 specialists support or challenge it. With no sensible card, no trade, and the reason is one
 the desk can argue with.
 

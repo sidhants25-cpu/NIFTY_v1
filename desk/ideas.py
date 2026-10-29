@@ -72,6 +72,22 @@ def _num(v: Any) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+def level_values(values: dict) -> dict[str, float]:
+    """Every price level an idea or a card may name, by feature id, with its value now."""
+    out = {}
+    for fid, v in values.items():
+        if fid == "PLAN_LEVELS.LEVELS" and isinstance(v, list):
+            for i in range(len(v)):
+                lv = anchor_value(f"PLAN_LEVELS.LEVELS[{i}]", values)
+                if lv is not None:
+                    out[f"PLAN_LEVELS.LEVELS[{i}]"] = lv
+        elif is_anchor(fid) and fid not in ("OC.ATM_STRIKE", "PX.SPOT"):
+            lv = _num(v)
+            if lv is not None:
+                out[fid] = lv
+    return out
+
+
 def anchor_value(fid: str, values: dict) -> float | None:
     """The price level an anchor stands for now (`values`: the flattened packet)."""
     m = PLAN_LEVEL.match(fid)
@@ -365,6 +381,8 @@ class Idea:
     pnl: float | None = None              # realised net P&L of that position, once closed
     shadow: dict | None = None            # its shadow trade (desk.shadow): id, opened, mtm / pnl, reason
     frozen: dict[str, float] = field(default_factory=dict)  # wall anchors at their strike from the first build
+    levels: list[list] = field(default_factory=list)        # priced levels around spot (desk.card.levels)
+    card_set: dict | None = None          # the Risk Officer's card: levels as numbers, src, time limit, lots, verdict
 
     def values(self, values: dict) -> dict:
         """The minute's values with this idea's wall anchors at their frozen strikes."""
@@ -426,6 +444,17 @@ class IdeaBook:
         return idea
 
     # --- the board ------------------------------------------------------------------------
+
+    def set_card(self, iid: str, card: dict, now: datetime, msg: str | None = None) -> Idea:
+        """The Risk Officer's card for a live idea (it replaces Python's draft from the next price)."""
+        with self._lock:
+            idea = self.get(iid)
+            if idea.status not in LIVE:
+                raise ValueError(f"{iid} is {idea.status}, not live")
+            idea.card_set = {**card, "at": hhmm(now), "msg": msg}
+            idea.history.append([hhmm(now), idea.status, f"card by the risk officer: {card.get('verdict')}"])
+            self.save(idea)
+        return idea
 
     def note(self, iid: str, text: str, now: datetime) -> None:
         """A line from Python on the idea's thread (e.g. part of its position booked at T1)."""
@@ -493,7 +522,7 @@ class IdeaBook:
     # --- every minute ----------------------------------------------------------------------
 
     def built(self, iid: str, cand: Candidate | None, issue: str | None, now: datetime,
-              frozen: dict[str, float] | None = None) -> Idea:
+              frozen: dict[str, float] | None = None, levels: list[list] | None = None) -> Idea:
         """Record a build: the first decides TRACKED or REJECTED (and, built, keeps `frozen`: its
         wall anchors at the strikes it was built on); later ones refresh the candidate."""
         with self._lock:
@@ -516,6 +545,8 @@ class IdeaBook:
                 idea.cand, idea.issue = (asdict(cand) if cand else None), issue
                 if cand is None and idea.status == "ARMED":
                     self._move(idea, "TRACKED", now, f"no candidate now: {issue}")
+            if levels is not None and idea.status in LIVE:
+                idea.levels = levels
             self.save(idea)
         return idea
 

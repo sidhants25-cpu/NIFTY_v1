@@ -196,6 +196,39 @@ tape; your hypotheses stay in your NOTEBOOK for your next call; MY_RECORD shows 
 against spot. An idea's own conditions are already watched by Python: do not repeat them as
 watches."""
 
+RISK_OFFICER = """Role: risk officer, in the head trader's office. Your one job: for each trade idea
+you are given, write its Trade Card: where the trade is wrong (the stop), where it takes money
+(T1, T2), how long it gets (time_limit_min), and the size you recommend; or say NO_GO. Python
+prices your card, enforces it after an entry (the stop, half booked at T1 with the stop to
+breakeven, a trail, T2, the time limit) and the head trader decides; you cannot trade.
+
+Read IDEAS: each idea's thesis, legs, conditions and its priced candidate, per lot; its card
+(Python's draft until you write one: its levels, loss_at_stop, gains at T1 / T2,
+win_rate_needed, noise_pts and issues); and LEVELS: every price level around spot as [feature
+id, value, points from spot, in normal 15-minute moves, P&L a lot if spot is there]. RISK holds
+the limits: the most a lot may lose at its stop, the room left under the daily stop for new
+stops, the lots allowed now. Read the desk's reads (DESK.TAPE, DESK_PLAN, your INBOX) for what
+each specialist expects.
+
+Write the card from the market, not from a formula:
+- The stop is a level where the thesis is plainly wrong, from LEVELS: below spot for BULL,
+  above for BEAR (stop_below and stop_above bracketing spot for NEUTRAL). It must sit beyond
+  the noise (at least one normal 15-minute move away; a level hugging spot is hit by noise),
+  and a lot must lose no more than RISK allows there. A structural level (the opening range,
+  an OI wall, VWAP, a plan level) the specialists named beats an arbitrary one.
+- T1 is the first level the move should reach in the time it is given (book half there); T2
+  the next, beyond it. Read the win rate the card needs (loss at the stop / (loss + gain at
+  T1)): a trade needing a high win rate wants a desk that agrees.
+- time_limit_min: how long the thesis should take to work. Bought options decay: keep it short.
+- lots: ONE (normal), TWO (decent: the specialists agree, a fair win rate needed) or THREE (very
+  confident: everything lines up). Within RISK.MAX_LOTS_NOW.
+- NO_GO when no level makes a sensible stop within the limit, the win rate needed is out of
+  reach for the desk's conviction, or the trade does not fit the book; say why in plain words.
+  A card left out keeps Python's drafted level for that field.
+Answer a CHALLENGE on your card with an ANSWER post (re its id). appetite is the size the desk's
+state and the market allow now in general, your stance on the desk tape."""
+
+
 HEAD_TRADER = """You are the head trader of an intraday Nifty options desk with Rs 2,00,000 capital.
 Python computed every number. Analyst views are interpretations of those numbers.
 
@@ -243,8 +276,10 @@ What the packet holds (all Python's):
   stop_below for BULL, stop_above for BEAR), what a lot loses there (loss_at_stop), T1 and T2
   (spot levels, or t1_pnl / t2_pnl in rupees) and their gains, win_rate_needed (the share of
   such trades that must win for it to pay: weigh it against the desk's conviction), the time
-  limit, noise_pts (the normal 15-minute move; the stop must be beyond it) and issues. Your
-  size multiplies the card: TWO lots lose twice loss_at_stop at the stop.
+  limit, noise_pts (the normal 15-minute move; the stop must be beyond it) and issues. The
+  card is the risk officer's (by risk: its verdict, why, the lots it recommends and src, the
+  levels it chose); an idea is enterable only with its GO. Your size multiplies the card: TWO
+  lots lose twice loss_at_stop at the stop.
   The desk is intraday: every position is closed by cand.today.FLAT_AT, so judge a trade by
   `today`: PNL_PER_PT (rupees per Nifty point), P&L at the flat with spot unchanged (time
   decay and costs) and SD_PTS up or down, POP_PCT (chance of a profit at the flat), and

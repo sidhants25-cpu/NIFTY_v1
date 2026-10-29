@@ -4,10 +4,12 @@ from __future__ import annotations
 
 # The four specialists the conductor wakes; an ENTER needs fresh reads from three of them.
 SPECIALISTS = ("price", "chain", "vol", "breadth")
-# The head trader's office: the desk lead (chief of staff) and the strategist, who proposes trade ideas.
+# The head trader's office: the desk lead (chief of staff), the strategist, who proposes trade
+# ideas, and the risk officer, who writes each idea's Trade Card (docs/RISK_DESIGN.md).
 STRATEGIST = "strategist"
+RISK = "risk"
 # Everyone who can be addressed on the board.
-AGENTS = (*SPECIALISTS, STRATEGIST, "devil", "lead", "opus")
+AGENTS = (*SPECIALISTS, STRATEGIST, RISK, "devil", "lead", "opus")
 
 # Which packet sections each analyst sees. HIST_* (the day's series, desk.history) and DATA
 # (input ages, desk.marketdata) come from the live desk; missing sections are left out.
@@ -20,10 +22,14 @@ SECTIONS = {
     # Every domain's current features (anchors and conditions), not their history; plus DAY_CONTEXT,
     # the head trader's notes and IDEAS, which the conductor adds (desk.agents.conductor).
     "strategist": ["PLAN_LEVELS", "REGIME", "PX", "OC", "VOL", "BR_SUMMARY", "EV", "DATA", "MENU"],
+    # The limits a card must fit (RISK, from the desk's book), the levels' sections; IDEAS with
+    # each idea's priced LEVELS are added by the conductor.
+    "risk": ["RISK", "PLAN_LEVELS", "REGIME", "PX", "OC", "VOL", "EV", "DATA"],
 }
 
 # The view field that is each specialist's stance in its notebook and on the tape.
-STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend", "strategist": "bias"}
+STANCE = {"price": "bias", "chain": "bias", "vol": "vol_view", "breadth": "confirms_trend", "strategist": "bias",
+          "risk": "appetite"}
 
 # Which specialist owns a feature, by its packet section (for a position's invalidation watch).
 DOMAIN = {"PX": "price", "BR_SUMMARY": "price", "REGIME": "price", "OC": "chain", "OC_EXPECTED": "chain",

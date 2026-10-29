@@ -15,7 +15,7 @@ from desk.runner import Desk
 from desk.shadow import ShadowBook
 from desk.strategies import load_costs
 from desk.watches import Watches
-from tests.test_agents import ROLE_MARKERS, fake_analyst
+from tests.test_agents import ROLE_MARKERS, fake_analyst, risk_go
 from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 
 
@@ -58,6 +58,8 @@ def reading_analyst():
     """A plain valid read from every analyst, citing the regime."""
     def t(system, user, schema):
         packet = json.loads(user.split("\n\nYour previous reply")[0])
+        if "Role: risk officer" in system:
+            return risk_go(packet)
         role = next(r for r, m in ROLE_MARKERS.items() if f"Role: {m}" in system)
         base = {"conviction": "LOW", "evidence": ["REGIME.TREND"], "rationale": "Mixed picture."}
         if role == "devil":
@@ -241,7 +243,9 @@ def test_extra_sections_reach_the_analysts(inputs):
 
 def test_enter_needs_three_fresh_specialist_reads(inputs):
     inputs.events = []
-    desk, book = make_desk(inputs, picking_trader(), analyst=lenient_analyst())
+    def abstaining_specialists(system, user, schema):          # only the risk officer answers
+        return risk_go(json.loads(user)) if "Role: risk officer" in system else "{}"
+    desk, book = make_desk(inputs, picking_trader(), analyst=abstaining_specialists)
     out = ask(desk, inputs, set(book))
     assert out.agents.decision.action.value == "ENTER" and out.entered is None
     assert out.blocked.startswith("only 0 of 4 specialists") and not desk.broker.open
@@ -403,3 +407,73 @@ def test_the_thesis_stop_closes_the_whole_trade(inputs):
     stop = out.entered.card["stop_below"]
     [closed] = desk.manage_exits(datetime(2026, 10, 28, 11, 5), spot=stop - 1)
     assert closed.lots == 2 and closed.exit_reason.startswith(f"stop: spot {stop - 1:g} through {stop:g}")
+
+
+def officer(card_for_row, appetite="TWO"):
+    """An analyst that reads plainly and answers as the risk officer with `card_for_row(idea row)`."""
+    base = reading_analyst()
+
+    def t(system, user, schema):
+        if "Role: risk officer" not in system:
+            return base(system, user, schema)
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        return json.dumps({"conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "Cards from the levels.",
+                           "appetite": appetite, "cards": [card_for_row(r) for r in packet["IDEAS"]]})
+    return t
+
+
+def from_levels(row, verdict="GO"):
+    """The first level at least 1.2 normal moves below spot as the stop, the first one a normal move
+    above as T1 (none in this market: Python's drafted T1 stays)."""
+    stop = next(fid for fid, v, pts, moves, pnl in reversed(row["levels"]) if moves <= -1.2)
+    t1 = next((fid for fid, v, pts, moves, pnl in row["levels"] if moves >= 1), None)
+    return {"idea": row["id"], "verdict": verdict, "stop": stop, "t1": t1, "time_limit_min": 40, "lots": "TWO",
+            "why": "The level below holds the breakout."}
+
+
+def test_the_risk_officer_writes_the_card_from_the_priced_levels(inputs):
+    inputs.events = []
+    trader, seen = recording(sized("TWO"))
+    desk, book = make_desk(inputs, trader, analyst=officer(from_levels))
+    out = ask(desk, inputs, set(book))
+    idea = desk.ideas.get("i1")
+    assert idea.levels and all(len(r) == 5 for r in idea.levels)                 # [id, value, pts, moves, pnl]
+    card = out.entered.card
+    stop_id = idea.card_set["src"]["stop"]
+    assert card["by"] == "risk" and card["verdict"] == "GO" and card["time_limit_min"] == 40
+    assert card["src"]["stop"] == stop_id and card["stop_below"] == next(r[1] for r in idea.levels if r[0] == stop_id)
+    assert seen[-1]["IDEAS"][0]["cand"]["card"]["by"] == "risk"                  # the head trader saw it
+    msg = desk.ideas.board.message(idea.card_set["msg"])
+    assert msg["f"] == "risk" and msg["k"] == "CLAIM" and msg["say"].startswith("i1 card GO TWO:")
+
+
+def test_no_go_keeps_an_idea_out_of_reach(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+    desk, book = make_desk(inputs, trader, analyst=officer(lambda r: {**from_levels(r, "NO_GO"), "lots": "NONE",
+                                                                      "why": "No stop fits the limit."}))
+    out = ask(desk, inputs, set(book))
+    assert out.entered is None
+    assert seen[-1]["IDEAS"][0]["enterable"] == "trade card: risk officer: NO_GO: No stop fits the limit."
+
+
+def test_a_card_level_that_is_not_a_price_level_is_dropped_and_told(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+    desk, book = make_desk(inputs, trader, analyst=officer(lambda r: {**from_levels(r), "stop": "OC.PCR_OI"}))
+    out = ask(desk, inputs, set(book))
+    assert out.entered is None and desk.ideas.get("i1").card_set is None
+    assert seen[-1]["IDEAS"][0]["enterable"] == "waiting for the risk officer's card"
+    assert "card i1: OC.PCR_OI is not a price level in LEVELS" in desk.ideas.board.rejects("risk")[-1]["error"]
+
+
+def test_a_stop_on_the_wrong_side_of_spot_fails_the_card(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+
+    def above(row):                         # the drafted T2, a number in the packet, above spot
+        return {**from_levels(row), "stop": str(row["cand"]["card"]["t2"])}
+    desk, book = make_desk(inputs, trader, analyst=officer(above))
+    out = ask(desk, inputs, set(book))
+    assert out.entered is None
+    assert "is not below spot" in seen[-1]["IDEAS"][0]["enterable"]
