@@ -30,6 +30,7 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
+from desk.card import SESSION_MIN_PER_YEAR
 from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, own_target, profit_level
 from desk.ideas import build as build_idea
 from desk.ideas import menu as idea_menu
@@ -55,7 +56,6 @@ Quote = Callable[[str], tuple[float, float]]
 MIN_COVERAGE = 3
 REPRICE_TOLERANCE_PCT = 10.0
 REPRICE_MIN_POINTS = 0.5          # so a near-zero net premium is not refused for a tick
-SESSION_MIN_PER_YEAR = 375 * 252  # trading minutes in a year: index vol accrues in market hours
 
 
 @dataclass
