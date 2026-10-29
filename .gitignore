@@ -1,5 +1,6 @@
 __pycache__/
 .pytest_cache/
+.test_runs/
 test_temp/
 test_temp2/
 .venv/

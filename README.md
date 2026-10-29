@@ -40,6 +40,11 @@ cp config/settings.example.yaml config/settings.yaml
 
 ## Run
 
+For the supervised paper session, use the [Windows launch guide](docs/PAPER_LAUNCH.md).
+`scripts/start_paper.ps1` checks local readiness, starts the configured mesh in the
+foreground and records its output. In interactive mode the Claude Code
+`/loop 1m /desk-round` session supplies the head-trader decisions.
+
 ```bash
 python -m scripts.backfill --days 365 --unit days --interval 1     # daily candles
 python -m scripts.backfill --days 30 --unit minutes --interval 5   # intraday candles
@@ -175,7 +180,9 @@ waiting on any model; the model calls then run whenever the previous ones have f
 - The head trader is asked at 09:25 (day view, mandates, watch approvals; no trade), at 09:30,
   when an idea arms, on a scenario or trend/vol regime change, a lead escalation, a position's
   invalidation, and at least every 30 minutes; at most every 5 minutes except for positions.
-  Before each request, reads older than 10 minutes are refreshed and the devil attacks the idea
+  Before each decision request, reads older than 10 minutes are refreshed. A failed read is
+  excluded from coverage, while its prior view and failure remain visible; a later request retries
+  it once 10 minutes have passed since the failed attempt. The devil attacks the idea
   most likely to be taken (one the head trader challenged, else the latest armed one, else the
   tracked one closest to arming).
 - `scripts.trader pending` shows the desk view: trigger, data health, what changed since the last
@@ -234,5 +241,6 @@ After an index rebalance or relevant corporate action, update the workbook with 
 - Market-regime calibration findings and reproduction notes: [October 2026 regime research](docs/REGIME_CALIBRATION_2026-10.md).
 - IV percentile uses India VIX history as a proxy until ATM IV history is collected from the tick log.
 - Margin check uses each structure's worst-case loss as a proxy; wire the Upstox margin API before live orders.
+- Paper fills assume complete execution at quoted prices plus slippage; available depth and partial fills are not simulated.
 - Trades use the nearest weekly expiry; the playbook's "next weekly on expiry day" rule for debit spreads/straddles is not yet applied.
 - Dhan F&O statutory rates in `config/costs.yaml` (STT, exchange, stamp) come from third-party calculators; check them against your first Dhan contract note.

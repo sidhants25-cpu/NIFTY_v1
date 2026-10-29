@@ -81,6 +81,10 @@ class Mesh:
                 for a, n in sorted(self.board.notebooks().items()) if a != role and a in STANCE}
         if tape:
             out["TAPE"] = tape
+        failures = {a: n["failure"] for a, n in self.board.notebooks().items()
+                    if a != role and a in STANCE and n.get("failure")}
+        if failures:
+            out["FAILURES"] = failures
         summary = self.board.desk_so_far()
         if summary:
             out["DESK_SO_FAR"] = summary
@@ -139,6 +143,7 @@ class Mesh:
         mid = self.board.post(role, "CLAIM", view["rationale"], now, snap=snap, c=view["conviction"], re=re,
                               refs={f: _scalar(values.get(f)) for f in view["evidence"]})
         nb = self.board.notebook(role)
+        nb.pop("failure", None)
         nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"),
                    "at": now.isoformat(timespec="seconds"), "review": snap,
                    "msg": mid, "view": _first_sentence(view["rationale"])})
@@ -154,6 +159,9 @@ class Mesh:
         return mid
 
     def record_abstain(self, role: str, reason: str, now: datetime) -> None:
+        nb = self.board.notebook(role)
+        nb["failure"] = {"at": now.isoformat(timespec="seconds"), "reason": reason}
+        self.board.save_notebook(role, nb, now)
         self.board.reject(role, reason, now)
 
     def record_decision(self, decision: dict, now: datetime) -> str:
