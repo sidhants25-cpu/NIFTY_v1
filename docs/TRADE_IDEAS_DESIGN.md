@@ -4,6 +4,29 @@ Proposed design, 29 Oct 2026. Not built yet. Follows the second live paper sessi
 
 The desk's mesh debates well, but none of its reasoning reaches the trades. Candidates come from a mechanical grid that picks strikes by delta bands and ranks them by an expiry score, whatever the desk is saying. This design makes **trade ideas** a first-class object. The mesh proposes, debates and tracks ideas. Python builds, prices and watches them. The head trader is asked when an idea's trigger fires, and decides on that idea with its full history in front of it. Python still computes every number, and no agent ever types a strike or a price.
 
+## The Head Trader's Office
+
+The Head Trader's Office is the working team around Opus. The existing desk lead and the new strategist are extensions of the head trader's work, handled by two separate agents. Both report directly to Opus, have direct access to it, and can work with each other.
+
+```text
+                    OPUS — HEAD TRADER
+                 Sets direction and decides
+                           │
+             ┌─────────────┴─────────────┐
+             │                           │
+    CHIEF OF STAFF                  STRATEGIST
+    Existing desk lead              New agent
+    Coordinates the desk            Develops trade ideas
+             │                           │
+             └────── specialist desk ────┘
+```
+
+- **Opus, head trader:** owns the day view, trading priorities and final entry decisions. It can direct and question either agent and inspect the specialists' underlying reads and debate.
+- **Chief of staff, the existing desk lead:** coordinates the specialists, follows up on Opus's priorities and unanswered questions, and briefs Opus on the desk's work, including disagreements. It can coordinate feedback on ideas, but is not a gatekeeper between the strategist and Opus.
+- **Strategist, a new agent:** develops, revises and maintains conditional trade ideas using Opus's direction, the day plan and the specialists' reads. It can propose an idea on its own when conditions change, or respond to a request from Opus. It presents ideas directly to Opus; it cannot enter a trade.
+
+The agents do not replace Opus's judgment. Python builds and monitors proposals between agent calls and enforces the existing execution and risk checks.
+
 ## Why: what the 29 Oct session showed
 
 From 11:30 to the close of the session the desk took no trades, and every NO_TRADE was justified. But the reasons it gave were never turned into anything tradeable:
@@ -30,6 +53,18 @@ From 11:30 to the close of the session the desk took no trades, and every NO_TRA
 ```
 
 An idea is a hypothesis about **today**. It names a market view, the structure that expresses it, where its strikes sit relative to levels the desk cares about, what must happen before it is worth entering, and what would prove it wrong. Python turns that into a priced candidate, using the same engine and the same `today` block as now. Python then keeps the candidate current until the idea arms, dies or expires.
+
+### How a trade reaches Opus
+
+1. **Direction and evidence.** Opus sets its view and priorities. The chief of staff coordinates the specialists and brings disagreements and unanswered questions to Opus. The strategist reads this work and may also receive a direct request from Opus.
+2. **Proposal.** The strategist proposes a conditional idea: a market thesis, a structure anchored to feature references, an entry trigger, an invalidation and a target. The proposal is not an order.
+3. **Build.** Python resolves the references to listed strikes, checks quotes and structure, and calculates the candidate's price, size and risk. If it rejects the idea, it returns the reason and available numbers to the strategist for a possible revision.
+4. **Track.** A built idea waits on the board. Python re-prices it and checks its trigger and invalidation each minute. The specialists can support or challenge it, and the chief of staff can surface their disagreement. If invalidated before entry, the idea dies.
+5. **Decision.** If the trigger holds for two minutes, the idea arms and is brought directly to Opus with its current candidate and context. Opus decides to enter at full or half size, or pass. Opus can also request early consideration using `arm`.
+6. **Execution and monitoring.** An ENTER decision goes through the existing re-pricing, coverage and risk checks before the paper broker can open the position. Python then watches the position's conditions and exit rules. The precise division between automatic exits and requests for Opus to decide remains open below.
+7. **Review.** In phase 3, the shadow book records a virtual trade for every armed idea, including ones Opus passes, and tracks the mechanical grid as a comparison baseline.
+
+For example, Opus may be interested in an upside breakout only if participation improves. The chief of staff follows up with price, chain and breadth; the strategist expresses the view as a conditional bullish spread; and Python watches for the trigger. Opus makes the entry decision when the idea is brought back.
 
 ## The idea object
 
@@ -98,7 +133,7 @@ PROPOSED ──built ok──▶ TRACKED ──trigger holds 2 min──▶ ARME
 
 ## Who does what
 
-**Strategist (new seat, DeepSeek).** It was in the original mesh design and never built. It reads the tape (every specialist's stance and view), DESK_SO_FAR, the active DAY_PLAN scenario, the live ideas with their `today` blocks, and the head trader's latest `--view`/`--watch`. It writes at most one new idea per wake, plus kills or revisions. It wakes:
+**Strategist (new seat, DeepSeek).** Part of the Head Trader's Office and a direct report to Opus. It was in the original mesh design and never built. It reads the tape (every specialist's stance and view), DESK_SO_FAR, the active DAY_PLAN scenario, the live ideas with their `today` blocks, and the head trader's latest `--view`/`--watch`. It writes at most one new idea per wake, plus kills or revisions. It wakes:
 - after each round of specialist reads that changed a stance,
 - when a scenario changes (after the 3-minute confirmation),
 - when an idea it owns is rejected or dies,
@@ -110,9 +145,9 @@ It is the only seat that proposes ideas. Specialists react to them; they do not 
 
 **Devil.** It attacks the idea that is ARMED, or the TRACKED idea closest to arming, instead of the grid's top row. The idea's thread is its context.
 
-**Desk lead.** Its brief gains an IDEAS line: each live idea, its status, who backs and who challenges it, and any unanswered challenge. It escalates when an armed idea has an unanswered challenge from the specialist who owns the trigger's domain.
+**Chief of staff (existing desk lead).** A direct report to Opus, it coordinates specialist work and follows up on Opus's priorities and unanswered questions. Its brief gains an IDEAS line: each live idea, its status, who backs and who challenges it, and any unanswered challenge. It escalates when an armed idea has an unanswered challenge from the specialist who owns the trigger's domain. The strategist can communicate directly with Opus; the chief of staff does not approve or filter its ideas.
 
-**Head trader.** The request's CANDIDATES table becomes **IDEAS**. Each row holds the id, thesis, status, trigger state, support/challenge counts, the devil's verdict and the built candidate with its `today` block. New orders:
+**Head trader (Opus).** It can direct and question the chief of staff and strategist independently, and retains the final entry decision. The request's CANDIDATES table becomes **IDEAS**. Each row holds the id, thesis, status, trigger state, support/challenge counts, the devil's verdict and the built candidate with its `today` block. New orders:
 - `order strategist --idea "<plain words>"`: ask for an idea, which the strategist must express in the schema;
 - `kill i3`;
 - `arm i3`: ask now even though the trigger hasn't fired; the trader takes responsibility.
@@ -157,6 +192,8 @@ An idea without a target falls back to `today.PNL_UP_1SD` (or `PNL_DOWN_1SD` for
 - The risk gate, the paper broker, the daily stop, `max_loss_per_trade`, `max_lots`, `no_entry_after`, the 3-of-4 coverage rule and live-trading approval are untouched.
 - The head trader still makes every entry and every early exit.
 
+The last point needs a precise implementation decision: which watched conditions request an Opus exit decision, and which hard stops or force-flat rules execute automatically? The shadow book's hypothetical exits do not settle authority over real positions.
+
 ## Build phases
 
 1. **Ideas and the strategist.** Covers the schema and validator, `desk/ideas.py` (build, store in `desk.db` table `idea`, lifecycle, re-price each minute), IDEA-priority watches, the strategist seat and prompt, the IDEAS section in the head-trader packet, `ENTER <idea id>`, and the `kill`/`arm`/`--idea` orders. The grid moves to the shadow book; until phase 3 it is still logged. This is the smallest version that connects the mesh to trades. Tests: build from anchors on a synthetic chain, each rejection reason, each lifecycle transition, the cap, and the arming trigger through the conductor.
@@ -173,3 +210,4 @@ Each phase is replayed against the 29 Oct board and snapshots (`data/desk/snapsh
 4. **Arming confirmation.** Proposed: 2 minutes, and `arm` lets the trader override.
 5. **Intraday floor for a built idea.** A `today.POP_PCT` floor and/or `PNL_SPOT_UNCHANGED` limit, set in `config/settings.yaml`. The value is yours to choose; 29 Oct candidates ran from 36.8 to 46.5.
 6. **Morning brief.** Should the 08:45 brief propose the day's first one or two ideas (as DAY_PLAN scenarios with legs), so the strategist starts from them at 09:20?
+7. **Exit authority.** Which idea conditions and existing stops require Opus to decide, and which execute automatically? Define this before implementing idea-driven exits for entered positions.
