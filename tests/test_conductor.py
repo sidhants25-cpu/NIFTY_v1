@@ -70,14 +70,14 @@ class Desk:
         return [r for r, _ in self.calls[since:]]
 
 
-def make(tmp_path):
+def make(tmp_path, cfg=None):
     board = Board(tmp_path / "desk.db", DAY.date())
     snaps = SnapshotLog()
     day = DayContext(tmp_path / "state.json", DAY.date(), PLAN, confirm_min=1)
     d = Desk()
     book = IdeaBook(tmp_path / "desk.db", DAY.date(), board=board)
     c = Conductor(board, Mesh(board, snaps), Watches(tmp_path / "desk.db", DAY.date()), d.analyst, d.trader,
-                  day, MeshConfig(), ideas=book)
+                  day, cfg or MeshConfig(), ideas=book)
     return c, d, snaps, day
 
 
@@ -103,7 +103,7 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     assert r.woken["price"][0].startswith("OPENING") and r.woken["strategist"][0].startswith("OPENING")
     calls = d.called()
     assert sorted(calls[:4]) == ["breadth", "chain", "price", "vol"]
-    assert calls[4:] == ["strategist", "lead"] and c.board.desk_so_far() == "Quiet open."
+    assert sorted(calls[4:]) == ["lead", "strategist"] and c.board.desk_so_far() == "Quiet open."   # side by side
     assert [w.status for w in c.watches.all()] == ["PROPOSED"]                    # live once the head trader approves
     [idea] = c.ideas.all()
     assert idea.status == "PROPOSED" and c.board.message(idea.thread)["k"] == "IDEA"
@@ -159,7 +159,8 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
 
 
 def test_questions_changes_gap_and_heartbeat(tmp_path):
-    c, d, snaps, day = make(tmp_path)
+    # Wake reasons without pacing (reply gap 0); test_pacing_* cover the gap.
+    c, d, snaps, day = make(tmp_path, MeshConfig(reply_gap_min=0))
     minute(c, snaps, day, "09:20")
     r = minute(c, snaps, day, "09:25")
     c.decide(r.trigger, MARKET, {}, set(), at("09:25"))
@@ -279,7 +280,7 @@ def test_a_refresh_waits_for_the_running_review_instead_of_calling_twice(tmp_pat
 
 
 def test_an_agent_that_abstained_is_asked_again(tmp_path):
-    c, d, snaps, day = make(tmp_path)
+    c, d, snaps, day = make(tmp_path, MeshConfig(reply_gap_min=0))
     minute(c, snaps, day, "09:20")
     c.board.post("price", "ASK", "Are puts still being written?", at("10:00"), to="chain")
     d.abstain.add("chain")
@@ -294,3 +295,39 @@ def test_a_held_back_escalation_survives_a_restart(tmp_path):
     c.pending = ["ESCALATE: split on the active scenario"]
     again = Conductor(c.board, c.mesh, c.watches, d.analyst, d.trader, day, MeshConfig())
     assert again.pending == ["ESCALATE: split on the active scenario"]
+
+
+def test_pacing_questions_wait_for_the_reply_gap_and_are_answered_together(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")                                   # every specialist reads at 09:20
+    c.board.post("price", "ASK", "Are puts still being written?", at("09:21"), to="chain")
+    assert "chain" not in minute(c, snaps, day, "09:21").woken      # called at 09:20: the question waits
+    c.board.post("vol", "CHALLENGE", "Walls are stale.", at("09:22"), to="chain")
+    assert "chain" not in minute(c, snaps, day, "09:22").woken
+    woken = minute(c, snaps, day, "09:23").woken["chain"]           # 3 minutes on: both in one call
+    assert any(r.startswith("ASK") for r in woken) and any(r.startswith("CHALLENGE") for r in woken)
+    assert "chain" not in minute(c, snaps, day, "09:24").woken      # answered: not again
+
+
+def test_pacing_market_events_do_not_wait(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    c.board.post("opus", "ORDER", "TASK: Re-check the walls.", at("09:21"), to="chain")
+    assert minute(c, snaps, day, "09:21").woken["chain"][0].startswith("TASK")
+
+
+def test_pacing_the_lead_runs_at_most_every_few_minutes_and_chases_only_old_questions(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    n = d.called().count("lead")
+    c.board.post("opus", "ORDER", "TASK: Re-check the walls.", at("09:21"), to="chain")
+    r = minute(c, snaps, day, "09:21")                               # a review, but the lead ran at 09:20
+    assert r.lead is None and d.called().count("lead") == n and c.board.get("lead_due")
+    r = minute(c, snaps, day, "09:25")
+    assert isinstance(r.lead, dict) and not c.board.get("lead_due")
+    ask = c.board.post("price", "ASK", "Banks?", at("09:25"), to="breadth")
+    c.board.post("chain", "OBS", "Banks matter here too.", at("09:26"), re=ask)    # a thread the lead sees
+    d.lead = {"chase": [{"k": "ASK", "to": "breadth", "re": ask, "say": "Still open."}]}
+    c._run_lead(MARKET, at("09:27"), [])
+    assert not [m for m in c.board.messages() if m["f"] == "lead" and m["k"] == "ASK"]
+    assert "asked under 5 minutes ago" in c.board.rejects()[-1]["error"]

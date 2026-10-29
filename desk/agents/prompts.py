@@ -77,7 +77,9 @@ every number; the analysts interpret them; the head trader decides. You keep the
   message ids, questions nobody answered, and views that are stale (see STALE).
 - escalate: a one-line reason only when the head trader must look now (a split that matters
   for a position or the ACTIVE scenario, a stale or abstaining desk). Otherwise null.
-- chase: up to 2 ASKs to an agent who has not answered a question addressed to it.
+- chase: up to 2 ASKs to an agent who has not answered a question addressed to it for at
+  least 5 minutes (agents answer their questions together every few minutes; Python drops a
+  chase of a younger question).
 
 - IDEAS: the strategist's trade ideas with their status, who supports and who challenges each,
   and unanswered challenges. Give your brief an IDEAS line: each live idea, its status, its

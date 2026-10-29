@@ -171,13 +171,22 @@ def test_requests_keep_reviews_notebooks_and_messages(tmp_path):
     assert [t["thread"] for t in seen["price"]["DESK"]["INBOX"]] == [chain_claim]
 
 
-def test_bad_post_bounces_and_abstention_is_logged(tmp_path):
+def test_bad_post_is_dropped_the_read_kept_and_the_drop_logged(tmp_path):
     b = board(tmp_path)
     mesh = Mesh(b)
     bad = {"vol": {"post": [{"k": "ANSWER", "re": "m77", "say": "Yes."}]}}
     r = request(b, mesh, analyst_with(bad, {}), MARKET, at("10:45"), tmp_path)
-    assert "vol" not in r.views and "unknown message" in b.rejects()[0]["error"]
-    assert "unknown message" in b.notebook("vol")["failure"]["reason"]
+    assert "vol" in r.views and "unknown message" in b.rejects()[0]["error"]
+    assert b.rejects()[0]["error"].startswith("kept; dropped")
+    assert b.notebook("vol").get("stance") and not b.notebook("vol").get("failure")
+
+
+def test_unusable_reply_still_abstains_and_is_logged(tmp_path):
+    b = board(tmp_path)
+    mesh = Mesh(b)
+    bad = {"vol": {"evidence": ["VOL.MADE_UP"]}}
+    r = request(b, mesh, analyst_with(bad, {}), MARKET, at("10:45"), tmp_path)
+    assert "vol" not in r.views and "no known feature id" in b.notebook("vol")["failure"]["reason"]
     assert not b.notebook("vol").get("stance") and "price" in b.notebooks()
 
 

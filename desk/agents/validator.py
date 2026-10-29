@@ -8,6 +8,12 @@ do not have its family's shape, or a condition compares features that are not
 on the same scale. A feature id given in short form (its tail, or
 under a section's short name: BR.PCT_ADVANCING for BR_SUMMARY.PCT_ADVANCING) is
 resolved to its full path rather than rejected.
+
+Degrade, don't reject: given a `dropped` list, validate() keeps an analyst's read and drops
+only the faulty optional part (a post, watch, hypothesis, ref or thread update), redacts a
+number that is not in the packet from its core text, and says what it did in `dropped`. The
+strategist's idea still bounces (it is its product, and the error says how to fix it).
+Without the list (the head trader) any fault rejects the reply.
 """
 from __future__ import annotations
 
@@ -22,8 +28,12 @@ from desk.agents.schemas import ANALYST_KINDS, Kind, OnFire
 from desk.ideas import ANCHORS, PLAN_LEVEL, anchor_value, is_anchor, spec_error
 
 NUM = re.compile(r"(?<![A-Za-z_])[-+]?\d[\d,]*(?:\.\d+)?")
+# Clock times (09:30, 14:05) are not market numbers.
+CLOCK = re.compile(r"\b\d{1,2}:\d{2}\b")
 # Small integers are allowed as ordinary words ("two analysts", "top 3 walls").
 FREE_INTEGERS = set(range(0, 11))
+# Optional parts of a reply: a fault in one drops that item, not the reply (`dropped` mode).
+OPTIONAL_LISTS = ("post", "watches", "hypotheses", "chase", "threads", "kill")
 # Sections a watch cannot use: they are not in the per-minute snapshot Python checks.
 NOT_WATCHABLE = ("HIST_", "DESK", "PLAN_LEVELS", "TOP_CANDIDATE", "CANDIDATES", "IDEAS", "TRADER_STATE", "DAY_PLAN",
                  "VIEW", "HEAD_TRADER")
@@ -48,10 +58,11 @@ def flatten(packet: Any, prefix: str = "") -> dict[str, Any]:
 
 
 def packet_numbers(packet: Any) -> set[float]:
-    """Every number that appears anywhere in the packet (values and inside strings)."""
+    """Every number that appears anywhere in the packet (values and inside strings), and the
+    digits of its feature names (EMA21_5M, ADX_15M: "the 21 EMA", "15-minute ADX")."""
     nums: set[float] = set()
     text = json.dumps(packet, default=str)
-    for m in NUM.findall(text):
+    for m in NUM.findall(text) + re.findall(r"\d+", " ".join(flatten(packet))):
         try:
             nums.add(round(float(m.replace(",", "")), 6))
         except ValueError:
@@ -61,7 +72,7 @@ def packet_numbers(packet: Any) -> set[float]:
 
 def foreign_numbers(text: str, allowed: set[float]) -> list[str]:
     bad = []
-    for m in NUM.findall(text):
+    for m in NUM.findall(CLOCK.sub(" ", text)):
         v = float(m.replace(",", ""))
         if v.is_integer() and int(v) in FREE_INTEGERS:
             continue
@@ -121,12 +132,14 @@ def _trim(text: str, limit: int) -> str:
     return cut[:cut.rfind(" ")] if " " in cut else cut
 
 
-def _repair(data: Any, exc: ValidationError) -> bool:
+def _repair(data: Any, exc: ValidationError, dropped: list[str] | None = None) -> bool:
     """Fix in place what costs a whole read for nothing: an over-long string (trimmed at a
-    sentence end), an extra key set to null, and an extra key inside a post, watch or
-    hypothesis (dropped). A top-level extra with a value is still an error (it may carry an
-    invented number). True only if every error was one of those."""
-    fixes = []
+    sentence end), an extra key set to null, an extra key inside a post, watch or hypothesis
+    (dropped), and a number where a string is due (a threshold copied as 1.32, not "1.32").
+    A top-level extra with a value is still an error (it may carry an invented number).
+    With `dropped`, any other fault inside an optional list item drops that item, and one
+    inside the strategist's idea drops the idea. True only if every error was fixed."""
+    fixes, drops = [], {}
     for err in exc.errors():
         *path, last = err["loc"]
         parent = data
@@ -135,86 +148,204 @@ def _repair(data: Any, exc: ValidationError) -> bool:
                 parent = parent[k]
         except (KeyError, IndexError, TypeError):
             return False
+        loc = err["loc"]
         if err["type"] == "string_too_long" and isinstance(parent[last], str):
             limit = err["ctx"]["max_length"]
             fixes.append(lambda p=parent, k=last, n=limit: p.__setitem__(k, _trim(p[k], n)))
         elif err["type"] == "extra_forbidden" and (err["input"] is None or path):
             # Agents copy fields they see on the board (a post's "c"); nothing reads them.
             fixes.append(lambda p=parent, k=last: p.pop(k))
+        elif err["type"] == "string_type" and isinstance(err["input"], (int, float)) \
+                and not isinstance(err["input"], bool):
+            fixes.append(lambda p=parent, k=last: p.__setitem__(k, str(p[k])))
+        elif dropped is not None and err["type"] == "too_long" and isinstance(parent[last], list):
+            limit = err["ctx"]["max_length"]
+            fixes.append(lambda p=parent, k=last, n=limit: p.__setitem__(k, p[k][:n]))
+            dropped.append(f"{'.'.join(map(str, loc))}: kept the first {limit}")
+        elif dropped is not None and len(loc) >= 2 and loc[0] in OPTIONAL_LISTS and isinstance(loc[1], int):
+            drops.setdefault(loc[0], set()).add(loc[1])
+        elif dropped is not None and loc[0] in OPTIONAL_LISTS and isinstance(data, dict):
+            drops.setdefault(loc[0], set())       # the whole field is malformed
         else:
             return False
     for fix in fixes:
         fix()
-    return bool(fixes)
+    for field, idx in drops.items():
+        if idx and isinstance(data.get(field), list):
+            data[field] = [x for i, x in enumerate(data[field]) if i not in idx]
+            if field == "hypotheses" and not data[field]:
+                data[field] = None                # all dropped: the notebook keeps its own
+            dropped.append(f"{field} {sorted(idx)}: malformed")
+        else:
+            data[field] = None if field == "hypotheses" else []
+            dropped.append(f"{field}: malformed")
+    return bool(fixes or drops)
 
 
 def validate(raw: str | dict, schema: type[BaseModel], packet: dict,
-             candidate_ids: set[str] | None = None, message_ids: set[str] | None = None) -> BaseModel:
-    """message_ids: board messages the author was shown (a post may only reply to those)."""
+             candidate_ids: set[str] | None = None, message_ids: set[str] | None = None,
+             dropped: list[str] | None = None) -> BaseModel:
+    """message_ids: board messages the author was shown (a post may only reply to those).
+    dropped: degrade instead of rejecting (see the module doc); what was dropped is appended."""
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
-        try:
-            obj = schema.model_validate(data)
-        except ValidationError as exc:
-            if not _repair(data, exc):
-                raise
+        for _ in range(3):              # a fix can expose the next error
+            try:
+                obj = schema.model_validate(data)
+                break
+            except ValidationError as exc:
+                if not _repair(data, exc, dropped):
+                    raise
+        else:
             obj = schema.model_validate(data)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise AgentOutputError(f"schema: {exc}") from exc
 
+    lenient = dropped is not None
     values = flatten(packet)
     keys = set(values)
+    allowed = packet_numbers(packet)
     dumped = obj.model_dump()
     update: dict[str, Any] = {}
+
+    def keep(items, check, what):
+        """Each item through `check`; a failing one is dropped (lenient) or rejects the reply."""
+        out = []
+        for i, x in enumerate(items):
+            try:
+                out.append(check(x))
+            except AgentOutputError as exc:
+                if not lenient:
+                    raise
+                dropped.append(f"{what} {i}: {exc}")
+        return out
+
     if "evidence" in dumped:
-        update["evidence"] = _resolve_all(dumped["evidence"], keys, "feature id")
+        if lenient:
+            update["evidence"] = keep(dumped["evidence"], lambda f: _resolve_all([f], keys, "feature id")[0], "evidence")
+            if not update["evidence"]:
+                raise AgentOutputError(f"no known feature id in evidence {dumped['evidence']}")
+        else:
+            update["evidence"] = _resolve_all(dumped["evidence"], keys, "feature id")
     if getattr(obj, "hypotheses", None):
-        update["hypotheses"] = [h.model_copy(update={"kill_ref": _resolve_all([h.kill_ref], keys, "feature id")[0]})
-                                for h in obj.hypotheses]
+        update["hypotheses"] = keep(obj.hypotheses, lambda h: h.model_copy(
+            update={"kill_ref": _resolve_all([h.kill_ref], keys, "feature id")[0]}), "hypothesis") or None
     if getattr(obj, "post", None):
-        update["post"] = [_check_note(n, keys, message_ids) for n in obj.post]
+        update["post"] = keep(obj.post, lambda n: _check_note(n, keys, message_ids, allowed, dropped), "post")
     if getattr(obj, "chase", None):
-        if any(n.k != Kind.ASK for n in obj.chase):
-            raise AgentOutputError("the lead may only chase with ASK")
-        update["chase"] = [_check_note(n, keys, message_ids) for n in obj.chase]
-    for t in getattr(obj, "threads", None) or []:
-        if t.thread not in (message_ids or set()):
-            raise AgentOutputError(f"unknown thread {t.thread!r}")
+        def chase(n):
+            if n.k != Kind.ASK:
+                raise AgentOutputError("the lead may only chase with ASK")
+            return _check_note(n, keys, message_ids, allowed, dropped)
+        update["chase"] = keep(obj.chase, chase, "chase")
+    if getattr(obj, "threads", None):
+        def thread(t):
+            if t.thread not in (message_ids or set()):
+                raise AgentOutputError(f"unknown thread {t.thread!r}")
+            return t
+        update["threads"] = keep(obj.threads, thread, "thread")
     if isinstance(getattr(obj, "watches", None), list) and obj.watches:
-        update["watches"] = [_check_watch(w, keys, values, packet_numbers(packet)) for w in obj.watches]
+        update["watches"] = keep(obj.watches, lambda w: _check_watch(w, keys, values, allowed), "watch")
     if getattr(obj, "inval", None):
-        update["inval"] = [_check_inval(c, keys, values, packet_numbers(packet)) for c in obj.inval]
+        update["inval"] = keep(obj.inval, lambda c: _check_inval(c, keys, values, allowed), "inval")
     if getattr(obj, "idea", None):
-        update["idea"] = _check_idea(obj.idea, keys, values, packet_numbers(packet))
+        # The strategist's product: a bad idea bounces (the error says what to fix), even here.
+        update["idea"] = _check_idea(obj.idea, keys, values, allowed)
     for ref_field in ("support_strike_ref", "resistance_strike_ref", "strongest_objection_ref"):
         ref = dumped.get(ref_field)
         if ref and resolve(ref, keys) is None and ref not in (candidate_ids or set()):
-            raise AgentOutputError(f"unknown reference {ref!r} in {ref_field}")
+            if lenient and ref_field != "strongest_objection_ref":
+                update[ref_field] = None
+                dropped.append(f"{ref_field}: unknown reference {ref!r}")
+            else:
+                raise AgentOutputError(f"unknown reference {ref!r} in {ref_field}")
     for cid_field in ("candidate_id", "idea_id", "target_candidate_id"):
         cid = dumped.get(cid_field)
         if cid and candidate_ids is not None and cid not in candidate_ids:
             raise AgentOutputError(f"unknown candidate id {cid!r}")
 
-    allowed = packet_numbers(packet)
+    obj = obj.model_copy(update=update) if update else obj
+    if lenient:
+        return _redact(obj, allowed, dropped)
     for text in _free_text_fields(obj):
         bad = foreign_numbers(text, allowed)
         if bad:
             raise AgentOutputError(f"numbers not present in packet: {bad}")
-    return obj.model_copy(update=update) if update else obj
+    return obj
 
 
-def _check_note(n, keys: set[str], message_ids: set[str] | None):
+# Core free text: a number not in the packet is redacted here rather than costing the read.
+REDACT_FIELDS = ("rationale", "desk_so_far", "brief", "escalate")
+
+
+def _redact(obj: BaseModel, allowed: set[float], dropped: list[str]) -> BaseModel:
+    """Posts, chases and hypotheses with a foreign number are dropped (they are optional and a
+    redacted question reads wrong); in the core text, the number is replaced by "?"."""
+    def scrub(text: str, where: str) -> str:
+        bad = foreign_numbers(text, allowed)
+        if not bad:
+            return text
+        dropped.append(f"{where}: redacted numbers not in the packet {bad}")
+        clock = CLOCK.findall(text)
+        out = NUM.sub(lambda m: m.group(0) if m.group(0) not in bad else "?", CLOCK.sub("\0", text))
+        for c in clock:
+            out = out.replace("\0", c, 1)
+        return out
+
+    update: dict[str, Any] = {}
+    for f in REDACT_FIELDS:
+        v = getattr(obj, f, None)
+        if isinstance(v, str):
+            update[f] = scrub(v, f)
+    for f in ("post", "chase", "hypotheses"):
+        items = getattr(obj, f, None)
+        if items:
+            text = (lambda x: x.text) if f == "hypotheses" else (lambda x: x.say)
+            ok = [x for x in items if not foreign_numbers(text(x), allowed)]
+            if len(ok) < len(items):
+                dropped.append(f"{f}: {len(items) - len(ok)} with numbers not in the packet")
+                update[f] = ok or (None if f == "hypotheses" else [])
+    if getattr(obj, "watches", None):
+        update["watches"] = [w.model_copy(update={"note": scrub(w.note, "watch note")}) for w in obj.watches]
+    if getattr(obj, "threads", None):
+        update["threads"] = [t.model_copy(update={"state": scrub(t.state, "thread state")}) for t in obj.threads]
+    if getattr(obj, "idea", None):
+        update["idea"] = obj.idea.model_copy(update={"why": scrub(obj.idea.why, "idea why")})
+    return obj.model_copy(update=update)
+
+
+def _check_note(n, keys: set[str], message_ids: set[str] | None, allowed: set[float] | None = None,
+                dropped: list[str] | None = None):
+    """A post. With `dropped`, the parts that cannot stand are dropped rather than the post: an
+    unknown recipient on a post to the desk (python publishes, it is not addressed), an unknown
+    `re` on an OBS or ASK, and unknown refs."""
     if n.k not in ANALYST_KINDS:
         raise AgentOutputError(f"post kind {n.k.value} is not allowed for an analyst")
+    fix: dict[str, Any] = {}
     if n.to is not None and n.to not in AGENTS:
-        raise AgentOutputError(f"unknown recipient {n.to!r}")
+        if dropped is None or n.k == Kind.ASK:
+            raise AgentOutputError(f"unknown recipient {n.to!r}")
+        fix["to"] = None
+        dropped.append(f"post to {n.to!r}: sent to the desk instead")
     if n.k in (Kind.SUPPORT, Kind.CHALLENGE, Kind.ANSWER) and not n.re:
         raise AgentOutputError(f"{n.k.value} needs re (the message it answers)")
     if n.k == Kind.ASK and not n.to:
         raise AgentOutputError("ASK needs to (the agent asked)")
     if n.re and n.re not in (message_ids or set()):
-        raise AgentOutputError(f"unknown message id {n.re!r}")
-    return n.model_copy(update={"refs": _resolve_all(n.refs, keys, "ref")})
+        if dropped is None or n.k not in (Kind.OBS, Kind.ASK, Kind.CLAIM):
+            raise AgentOutputError(f"unknown message id {n.re!r}")
+        fix["re"] = None
+        dropped.append(f"post re {n.re!r}: not a message it was shown; posted without re")
+    refs = []
+    for r in n.refs:
+        full = resolve(r, keys)
+        if full is None:
+            if dropped is None:
+                raise AgentOutputError(f"unknown ref {r!r}")
+            dropped.append(f"post ref {r!r}: unknown")
+        else:
+            refs.append(full)
+    return n.model_copy(update={**fix, "refs": refs})
 
 
 def _numeric_feature(fid: str, keys: set[str], values: dict[str, Any], what: str) -> str:

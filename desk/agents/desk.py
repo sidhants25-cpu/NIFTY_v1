@@ -52,8 +52,10 @@ class CycleResult:
 
 def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel],
          candidate_ids: set[str] | None, retries: int = 1, message_ids: set[str] | None = None,
-         check: Callable[[BaseModel], None] | None = None) -> BaseModel:
-    """`check`: a further test of the validated reply (raises AgentOutputError), e.g. the idea caps."""
+         check: Callable[[BaseModel], None] | None = None, dropped: list[str] | None = None) -> BaseModel:
+    """`check`: a further test of the validated reply (raises AgentOutputError), e.g. the idea caps.
+    `dropped`: degrade instead of rejecting (desk.agents.validator); the parts dropped from the
+    accepted reply are appended. Without it (the head trader) any fault rejects the reply."""
     user = json.dumps(packet, default=str)
     json_schema = schema.model_json_schema()
     err = None
@@ -62,9 +64,13 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
         try:
             reply = transport(system, prompt, json_schema)
             _log_usage(transport, schema, system, prompt)
-            obj = validate(reply, schema, packet, candidate_ids, message_ids)
+            attempt = [] if dropped is not None else None
+            obj = validate(reply, schema, packet, candidate_ids, message_ids, dropped=attempt)
             if check:
                 check(obj)
+            if attempt:
+                dropped.extend(attempt)
+                log.info("llm %s kept, dropped: %s", schema.__name__, "; ".join(attempt))
             return obj
         except AgentOutputError as exc:
             err = str(exc)

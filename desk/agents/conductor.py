@@ -18,6 +18,10 @@ Every minute, after the snapshot, `observe` (Python only, never waits on a model
 Then `work` (the model calls; the desk runs it whenever the previous one has finished):
      queued specialists run in parallel; then the strategist; then the desk lead summarises,
      settles threads, briefs the head trader (with an IDEAS line) and may escalate.
+     Pacing keeps the talk behind the market, not ahead of it: conversation wakes (CONVERSATION)
+     wait for the agent's `reply_gap_min` and are answered together; the lead runs at most every
+     `lead_every_min` (at once for a watch, and before a request when there is news) and chases
+     only questions `chase_after_min` old.
   4. the head trader is asked (a Trigger is returned) at 09:25 for the day view (no trade),
      at 09:30, when an idea arms (first in line; with an unanswered challenge from the
      specialist who owns its trigger, the reason says so), when a scenario or the trend/vol
@@ -36,6 +40,7 @@ gate) stay in desk.runner.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +66,10 @@ from desk.watches import MAX_LIVE_PER_AGENT, Watch, Watches
 log = logging.getLogger(__name__)
 
 OPUS_LABELS = ("REGIME.TREND", "REGIME.VOL")
+# Wakes that are conversation, not market events: they wait for the agent's reply gap and are
+# then answered together in one call. Everything else (opening, heartbeat, watch, head-trader
+# orders, scenario and regime changes, the refresh before a request) runs at once.
+CONVERSATION = ("ASK ", "CHALLENGE ", "ASKED by ", "STANCE ", "IDEA_")
 ON_FIRE = {OnFire.OWNER.value: "owner", OnFire.OWNER_LEAD.value: "owner+lead"}
 LEAD_THREADS = 8
 LEAD_TAPE = ("PX.SPOT", "PX.VWAP", "PX.OR_HIGH", "PX.OR_LOW", "PX.ADX_15M", "PX.FUT_BUILDUP", "OC.PCR_OI",
@@ -84,6 +93,11 @@ class MeshConfig:
     refresh_older_min: int = 10
     fresh_min: int = 30
     challenge_delay_min: int = 2
+    # Pacing, so the agents' talk cannot outrun the market (each call takes 15-90 s):
+    reply_gap_min: int = 3          # conversation wakes wait until the agent's last call is this old
+    lead_every_min: int = 5         # the lead summarises at most this often (sooner for a watch or a request)
+    chase_after_min: int = 5        # the lead chases only questions unanswered this long
+    strategist_timeout_s: float = float(os.environ.get("DESK_STRATEGIST_TIMEOUT_S", "180"))
 
     @classmethod
     def from_cfg(cls, cfg: dict) -> "MeshConfig":
@@ -122,6 +136,10 @@ class Conductor:
         self.ideas = ideas
         self.analyst, self.trader, self.day = analyst, trader, day
         self.cfg = cfg or MeshConfig()
+        # The strategist's replies are the desk's longest: the same model with more time, so a slow
+        # useful reply comes back instead of timing out.
+        timed = getattr(analyst, "with_timeout", None)
+        self.strategist_llm = timed(self.cfg.strategist_timeout_s) if timed else analyst
         self.journal_dir = journal_dir
         self._lock = threading.Lock()          # pending reasons, queued wakes, challenge
         self._run_lock = threading.Lock()      # one specialist run at a time (minute work vs a request's refresh)
@@ -315,6 +333,7 @@ class Conductor:
             quiet = self._quiet
         if quiet:
             return out
+        wakes = {s: r for s, r in ((s, self._paced(s, r, now)) for s, r in wakes.items()) if r}
         out.woken = dict(wakes)
         before = {s: nb.get("stance") for s, nb in self.board.notebooks().items() if s in SPECIALISTS}
         out.reviews = self._run(wakes, market, now)
@@ -323,13 +342,44 @@ class Conductor:
             after = {s: nb.get("stance") for s, nb in self.board.notebooks().items() if s in SPECIALISTS}
             strat_wake += [f"STANCE {s} {before[s]} -> {after.get(s)}" for s in SPECIALISTS
                            if isinstance(out.reviews.get(s), dict) and before.get(s) and after.get(s) != before[s]]
-        if strat_wake:
-            out.woken[STRATEGIST] = strat_wake
-            out.strategist = self._run_strategist(market, now, strat_wake)
-        if out.reviews or lead_wake or out.strategist:
-            out.lead = self._run_lead(market, now, lead_wake)
+        strat_wake = self._paced(STRATEGIST, strat_wake, now)
+        if out.reviews or strat_wake:
+            self.board.put("lead_due", True)
+        run_lead = bool(lead_wake) or (self.board.get("lead_due") and
+                                       self._lead_age(now) >= timedelta(minutes=self.cfg.lead_every_min))
+        # The strategist and the lead both read the specialists' new reads; they run side by side.
+        # The lead's next brief (at the latest just before a request) picks up a new idea.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            strat = pool.submit(self._run_strategist, market, now, strat_wake) if strat_wake else None
+            lead = pool.submit(self._run_lead, market, now, lead_wake) if run_lead else None
+            if strat:
+                out.woken[STRATEGIST] = strat_wake
+                out.strategist = strat.result()
+            out.lead = lead.result() if lead else None
+        if strat and lead:
+            self.board.put("lead_due", True)          # the lead ran without the strategist's reply
         out.trigger = self._trigger(now, changes, out.lead)
         return out
+
+    def _paced(self, agent: str, reasons: list[str], now: datetime) -> list[str]:
+        """The reasons to run `agent` now. Conversation alone (CONVERSATION) waits until its last
+        call is `reply_gap_min` old; it goes back in the queue and is answered in one later call."""
+        if not reasons or any(not r.startswith(CONVERSATION) for r in reasons):
+            return reasons
+        last = self.board.get("tried", {}).get(agent)
+        if last is None or now - datetime.fromisoformat(last) >= timedelta(minutes=self.cfg.reply_gap_min):
+            return reasons
+        with self._lock:
+            if agent == STRATEGIST:
+                self._strat_wake += [r for r in reasons if r not in self._strat_wake]
+            else:
+                queued = self._wakes.setdefault(agent, [])
+                queued += [r for r in reasons if r not in queued]
+        return []
+
+    def _lead_age(self, now: datetime) -> timedelta:
+        last = self.board.get("last_lead")
+        return now - datetime.fromisoformat(last) if last else timedelta.max
 
     def position_trigger(self) -> Trigger | None:
         """A position's invalidation fired: ask the head trader now, without waiting for `work`."""
@@ -445,8 +495,10 @@ class Conductor:
 
         def run(role: str):
             try:
+                dropped: list[str] = []
                 view = _ask(self.analyst, f"{RULES}\n\n{ROLES[role]}", packets[role], ANALYST_SCHEMAS[role],
-                            None, message_ids=self.mesh.visible_ids(packets[role]["DESK"]))
+                            None, message_ids=self.mesh.visible_ids(packets[role]["DESK"]), dropped=dropped)
+                self._dropped(role, dropped, now)
                 return role, view.model_dump(mode="json")
             except AgentOutputError as exc:
                 log.warning("specialist %s abstained: %s", role, exc)
@@ -521,8 +573,20 @@ class Conductor:
         ids = {t["thread"] for t in threads} | {m[0] for t in threads for m in t["msgs"]} | \
               {row[3] for row in tape.values() if row[3]} | {i["thread"] for i in ideas if i.get("thread")} | \
               {u.split()[0] for i in ideas for u in i.get("unanswered", [])}
+        self.board.put("last_lead", now.isoformat(timespec="seconds"))
+        self.board.put("lead_due", False)
         try:
-            rep = _ask(self.analyst, LEAD, packet, LeadReport, None, message_ids=ids).model_dump(mode="json")
+            dropped: list[str] = []
+            rep = _ask(self.analyst, LEAD, packet, LeadReport, None, message_ids=ids,
+                       dropped=dropped).model_dump(mode="json")
+            # A question gets time to be answered before it is chased (a chase wakes its agent).
+            young = now - timedelta(minutes=self.cfg.chase_after_min)
+            fresh = [n for n in rep["chase"] if (m := self.board.message(n["re"] or "")) is not None
+                     and datetime.fromisoformat(m["t"]) > young]
+            if fresh:
+                rep["chase"] = [n for n in rep["chase"] if n not in fresh]
+                dropped.append(f"chase of {[n['re'] for n in fresh]}: asked under {self.cfg.chase_after_min} minutes ago")
+            self._dropped("lead", dropped, now)
         except AgentOutputError as exc:
             log.warning("desk lead abstained: %s", exc)
             self.board.reject("lead", str(exc), now)
@@ -540,6 +604,11 @@ class Conductor:
             except (ThreadLimit, KeyError) as exc:
                 self.board.reject("lead", f"chase dropped: {exc}", now)
         return rep
+
+    def _dropped(self, agent: str, dropped: list[str], now: datetime) -> None:
+        """What was dropped from an accepted reply, on the board's reject log."""
+        if dropped:
+            self.board.reject(agent, "kept; dropped " + "; ".join(dropped)[:900], now)
 
     # --- when to ask the head trader ---------------------------------------------------------------
 
@@ -646,7 +715,7 @@ class Conductor:
         devil = None
         if trigger.kind == "DECISION":
             if self._run({s: ["REFRESH: the head trader is about to decide"] for s in SPECIALISTS}, market, now,
-                         older_than=timedelta(minutes=self.cfg.refresh_older_min)):
+                         older_than=timedelta(minutes=self.cfg.refresh_older_min)) or self.board.get("lead_due"):
                 self._run_lead(market, now, ["REFRESH: the head trader is about to decide"])
             devil = self._devil(market, rows, now)
             if devil is not None:
@@ -712,8 +781,11 @@ class Conductor:
         p["DESK"] = round_floats(self.mesh.lens("devil", market, [], wake=["ATTACK the idea in TOP_CANDIDATE"],
                                                 values=self._values(market)))
         try:
+            dropped: list[str] = []
             view = _ask(self.analyst, f"{RULES}\n\n{ROLES['devil']}", p, ANALYST_SCHEMAS["devil"],
-                        {target["id"]}, message_ids=self.mesh.visible_ids(p["DESK"])).model_dump(mode="json")
+                        {target["id"]}, message_ids=self.mesh.visible_ids(p["DESK"]),
+                        dropped=dropped).model_dump(mode="json")
+            self._dropped("devil", dropped, now)
         except AgentOutputError as exc:
             self.mesh.record_abstain("devil", str(exc), now)
             return f"ABSTAIN: {exc}"
@@ -874,10 +946,15 @@ class Conductor:
                                                 seen=read_upto.get(STRATEGIST, 0)))
         mine = {i.id for i in self.ideas.live() if i.by == STRATEGIST}
 
+        dropped: list[str] = []
+
         def check(reply: StrategistReply) -> None:
-            for k in reply.kill:
-                if k not in mine:
-                    raise AgentOutputError(f"kill {k}: not a live idea of yours")
+            """A kill of an idea that is not its own is dropped. An idea over the caps bounces once:
+            the idea is the strategist's product and the fix (replaces) is its to make."""
+            bad = [k for k in reply.kill if k not in mine]
+            if bad:
+                reply.kill = [k for k in reply.kill if k in mine]
+                dropped.append(f"kill {bad}: not live ideas of yours")
             if reply.idea:
                 err = self.ideas.check_new(reply.idea.model_dump(mode="json"), STRATEGIST, reply.kill)
                 if err:
@@ -885,8 +962,10 @@ class Conductor:
         tried = self.board.get("tried", {})
         self.board.put("tried", {**tried, STRATEGIST: now.isoformat(timespec="seconds")})
         try:
-            rep = _ask(self.analyst, f"{RULES}\n\n{STRATEGIST_ROLE}", p, StrategistReply, None,
-                       message_ids=self.mesh.visible_ids(p["DESK"]), check=check).model_dump(mode="json")
+            rep = _ask(self.strategist_llm, f"{RULES}\n\n{STRATEGIST_ROLE}", p, StrategistReply, None,
+                       message_ids=self.mesh.visible_ids(p["DESK"]), check=check,
+                       dropped=dropped).model_dump(mode="json")
+            self._dropped(STRATEGIST, dropped, now)
         except AgentOutputError as exc:
             log.warning("strategist abstained: %s", exc)
             self.mesh.record_abstain(STRATEGIST, str(exc), now)

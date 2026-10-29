@@ -158,9 +158,30 @@ def test_request_enters_valid_candidate(tmp_path):
     assert row["enterable"] is True and row["cand"]["candidate_id"] == CID and row["devil"]["c"] == "LOW"
 
 
-def test_analyst_inventing_numbers_abstains(tmp_path):
+def test_analyst_inventing_numbers_keeps_the_read_with_the_number_redacted(tmp_path):
     r = ask_desk(tmp_path, fake_analyst(bad_role="price"), fake_trader(ENTER))
-    assert "price" not in r.views and "chain" in r.views
+    assert "price" in r.views and "chain" in r.views
+    assert "26000" not in r.views["price"]["view"] and "?" in r.views["price"]["view"]
+
+
+def test_degrade_drops_only_the_faulty_optional_parts():
+    ok = {"bias": "BULL", "conviction": "MED", "evidence": ["PX.SPOT", "PX.MADE_UP"],
+          "rationale": "Spot holds above VWAP since 09:30 on the 15-minute ADX; 25800 next.",
+          "post": [{"k": "OBS", "to": "python", "say": "Noted."},
+                   {"k": "ASK", "to": "chain", "re": "m99", "refs": ["OC.NOPE", "OC.PCR_OI"], "say": "Walls holding?"},
+                   {"k": "ANSWER", "re": "m4", "say": "Third post: over the limit of two."}],
+          "watches": [{"feature": "OC.PCR_OI", "op": "<", "threshold_ref": 1.18},
+                      {"feature": "HIST_PX.SPOT", "op": "<", "threshold_ref": "PX.VWAP"}],
+          "hypotheses": ["not an object"]}
+    dropped = []
+    v = validate(json.dumps(ok), PriceView, {**MARKET, "PX": {**MARKET["PX"], "ADX_15M": 20.0}}, dropped=dropped)
+    assert v.evidence == ["PX.SPOT"] and "?" in v.rationale and "09:30" in v.rationale and "15-minute" in v.rationale
+    assert [p.k.value for p in v.post] == ["OBS", "ASK"] and v.post[0].to is None
+    assert v.post[1].re is None and v.post[1].refs == ["OC.PCR_OI"]
+    assert [w.threshold_ref for w in v.watches] == ["1.18"] and v.hypotheses is None
+    assert len(dropped) >= 6
+    with pytest.raises(AgentOutputError):           # strict without the list (the head trader's mode)
+        validate(json.dumps(ok), PriceView, MARKET)
 
 
 def test_trader_cannot_pick_unknown_idea_or_invent_numbers(tmp_path):
