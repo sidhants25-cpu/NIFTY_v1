@@ -11,7 +11,7 @@ from desk.ideas import IdeaBook
 from desk.agents.validator import flatten
 from desk.strategies import candidate_from_dict
 from desk.watches import Watches
-from tests.test_agents import CAND, CID, IDEA, IID, MARKET, armed, offers
+from tests.test_agents import CAND, CID, IDEA, IID, MARKET, armed, offers, risk_go
 
 DAY = datetime(2026, 10, 28)
 PLAN = {"for": "2026-10-28", "lean": "UP", "lv": [["S", 25400.0, "put wall", "OC.PUT_WALLS.PUT_WALL_1"],
@@ -24,7 +24,7 @@ MARKERS = {"price": "price and futures analyst", "chain": "options-chain analyst
 FIELDS = {"price": {"bias": "BULL"},
           "chain": {"bias": "BULL", "support_strike_ref": "PUT_WALL_1", "resistance_strike_ref": None,
                     "positioning": "PUT_SUPPORTED"},
-          "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "FULL"},
+          "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "ONE"},
           "breadth": {"confirms_trend": "YES", "leaders": ["HDFCBANK"]}}
 
 
@@ -53,6 +53,9 @@ class Desk:
                                    {"id": "UP_TREND", "status": "OPEN", "note": "not shown yet"}]},
                                "threads": [], "brief": "Desk leans bullish.",
                                "escalate": None, "chase": [], **self.lead})
+        if "Role: risk officer" in system:
+            self.calls.append(("risk", packet))
+            return risk_go(packet)
         role = next(r for r, m in MARKERS.items() if f"Role: {m}" in system)
         self.calls.append((role, packet))
         if role in self.abstain:
@@ -62,7 +65,7 @@ class Desk:
             return json.dumps({**base, "target_candidate_id": packet["TOP_CANDIDATE"]["id"],
                                "strongest_objection_ref": "TOP_CANDIDATE.cand.max_loss"})
         if role == "strategist":
-            return json.dumps({**base, "idea": self.ideas.pop(0) if self.ideas else None,
+            return json.dumps({**base, "bias": "BULL", "idea": self.ideas.pop(0) if self.ideas else None,
                                **self.extra.pop(role, {})})
         return json.dumps({**base, **FIELDS[role], **self.extra.pop(role, {})})
 
@@ -113,8 +116,9 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     assert [w.status for w in c.watches.all()] == ["PROPOSED"]                    # live once the head trader approves
     [idea] = c.ideas.all()
     assert idea.status == "PROPOSED" and c.board.message(idea.thread)["k"] == "IDEA"
-    assert minute(c, snaps, day, "09:21").woken == {}                             # nobody has a reason
-    assert c.ideas.get(IID).status == "TRACKED"                                   # built by Python the next minute
+    # Built by Python the next minute: the risk officer is woken to write its card.
+    assert minute(c, snaps, day, "09:21").woken == {"risk": [f"CARD {IID}: write its trade card"]}
+    assert c.ideas.get(IID).status == "TRACKED" and c.ideas.get(IID).card_set["verdict"] == "GO"
     minute(c, snaps, day, "09:22")
     assert c.ideas.get(IID).status == "ARMED"                                     # its trigger held two snapshots
 
@@ -134,7 +138,7 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     assert c.watches.get("w1").status == "LIVE" and c.board.notebook("chain")["mandate"].startswith("Watch")
     assert r.trigger.kind == "DECISION" and r.trigger.reasons[0] == "IDEA i1 ARMED: FADE_DOWN S4"
     assert "FIRST: opening range complete" in r.trigger.reasons
-    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "FULL", "thesis": "Puts defended.",
+    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "ONE", "thesis": "Puts defended.",
                   "invalidation": "Spot below PUT_WALL_1.",
                   "inval": [{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}]}
     res = c.decide(r.trigger, MARKET, offers(c.ideas), set(), at("09:30"))
@@ -206,7 +210,7 @@ def test_trader_cannot_trade_at_the_opening_and_held_requests_return(tmp_path):
     minute(c, snaps, day, "09:20")
     r = minute(c, snaps, day, "09:25")
     armed(c.ideas, at("09:22"))
-    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "FULL", "thesis": "Early.", "invalidation": "n/a"}
+    d.decision = {"action": "ENTER", "idea_id": IID, "size_choice": "ONE", "thesis": "Early.", "invalidation": "n/a"}
     res = c.decide(r.trigger, MARKET, offers(c.ideas), set(), at("09:25"))
     assert res.decision.action.value == "NO_TRADE"
     r = minute(c, snaps, day, "09:30")
@@ -268,7 +272,7 @@ def test_position_invalidation_reaches_the_head_trader_without_waiting_for_the_m
     c, d, snaps, day = make(tmp_path)
     minute(c, snaps, day, "09:20")
     c.decide(minute(c, snaps, day, "09:25").trigger, MARKET, {}, set(), at("09:25"))
-    enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="FULL", thesis="t", invalidation="i",
+    enter = TraderDecision(action="ENTER", candidate_id=CID, size_choice="ONE", thesis="t", invalidation="i",
                            inval=[{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}])
     c.position_watches(enter, CID, MARKET, at("09:31"))
     broken = json.loads(json.dumps(MARKET))
@@ -402,3 +406,49 @@ def test_an_objection_to_the_strategists_idea_wakes_it_at_once(tmp_path):
     assert woken["strategist"] == [f"OBJECTION {ch} from vol on your idea: answer it (ANSWER, re {ch})"]
     c.board.post("price", "ASK", "Is the trigger still right?", at("09:22"), to="strategist")
     assert "strategist" not in minute(c, snaps, day, "09:22").woken  # a plain question waits for the gap
+
+
+def test_the_strategist_keeps_a_notebook_sits_on_the_tape_and_is_woken_by_its_watch(tmp_path):
+    """The strategist is an agent of the mesh like the specialists: its bias is its stance on the
+    tape, its hypotheses come back to it, and its watch wakes it when its setup forms."""
+    c, d, snaps, day = make(tmp_path)
+    c.board.put("opening_opus", at("09:25").isoformat())                # watches go live at once
+    hyp = [{"text": "A push through VWAP from below would start the up-leg.", "kill_ref": "PX.ADX_15M"}]
+    d.extra["strategist"] = {"bias": "BEAR", "hypotheses": hyp,
+                             "watches": [{"feature": "PX.SPOT", "op": "<", "threshold_ref": "PX.VWAP",
+                                          "note": "my setup forms"}],
+                             "post": [{"k": "OBS", "say": f"Note {n}."} for n in range(3)]}
+    minute(c, snaps, day, "09:20")
+    nb = c.board.notebook("strategist")
+    assert nb["stance"] == "BEAR" and nb["hyp"] == [[hyp[0]["text"], "PX.ADX_15M"]]
+    assert len([m for m in c.board.messages() if m["f"] == "strategist" and m["k"] == "OBS"]) == 3
+    [w] = c.watches.all("LIVE", "strategist")
+    # The specialists and the lead see its stance on the tape.
+    assert c.mesh.lens("price", MARKET, ["PX"])["TAPE"]["strategist"][0] == "BEAR"
+    c._run_lead(MARKET, at("09:20"), ["after the strategist"])          # it ran beside the lane at 09:20
+    lead = [p for r, p in d.calls if r == "lead"][-1]
+    assert lead["TAPE"]["strategist"][0] == "BEAR"
+    # Spot drops under VWAP: its watch fires and wakes it, with its notebook in its packet.
+    below = {**MARKET, "PX": {**MARKET["PX"], "SPOT": 25470.0}}
+    woken = {}
+    for t in ("09:21", "09:22", "09:23"):
+        woken = minute(c, snaps, day, t, market=below).woken
+        if "strategist" in woken:
+            break
+    assert woken["strategist"] == [f"WATCH {w.describe()} fired"]
+    packet = [p for r, p in d.calls if r == "strategist"][-1]
+    assert packet["DESK"]["NOTEBOOK"]["hyp"] == [[hyp[0]["text"], "PX.ADX_15M"]]
+    assert packet["DESK"]["WAKE"] == [f"WATCH {w.describe()} fired"]
+
+
+def test_the_risk_officer_sits_on_the_tape_and_answers_a_challenge_on_its_card(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")                                   # the strategist proposes i1
+    minute(c, snaps, day, "09:21")                                   # built; the risk officer writes its card
+    card = c.ideas.get(IID).card_set
+    assert card["verdict"] == "GO" and c.board.message(card["msg"])["f"] == "risk"
+    assert c.mesh.lens("price", MARKET, ["PX"])["TAPE"]["risk"][0] == "ONE"     # its appetite
+    ch = c.board.post("chain", "CHALLENGE", "The stop sits on the put wall.", at("09:22"), to="risk", re=card["msg"])
+    woken = c.observe(MARKET, at("09:22")).woken
+    assert woken["risk"] == [f"OBJECTION {ch} from chain on your card: answer it (ANSWER, re {ch})"]

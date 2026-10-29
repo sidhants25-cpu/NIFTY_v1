@@ -8,7 +8,7 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
 1. Run `.venv/Scripts/python.exe -m scripts.trader pending`.
    - If it prints "No open decision round", reply with one line ("No open round.") and stop.
 2. Read TRIGGER, ENTRIES (OPEN, or why no entry is possible: then only an exit or NO_TRADE),
-   BOOK (day P&L against the daily stop and the profit target, open positions' MTM), the desk
+   BOOK (day P&L against the daily stop, risk room, the profit lock, open positions' MTM), the desk
    (each specialist's stance, the strategist's read, the lead's brief, the devil), the IDEAS table
    (the strategist's trade ideas: status, `enterable`, trigger / invalidation / target with values
    now, who supports and challenges, unanswered challenges, the devil's verdict, the priced
@@ -21,16 +21,18 @@ You are the head trader for this session's decision round. Follow CLAUDE.md ("He
    open position). Rely on these, not on your memory of earlier rounds. Open the full packet
    file only if you need a field that is not shown.
 3. Decide exactly one of:
-   - ENTER one idea whose `enterable` is true (an ARMED idea), size FULL or HALF (HALF never goes below 1 lot:
-     HALF of a 1-lot idea is 1 lot);
+   - ENTER one idea whose `enterable` is true (an ARMED idea with the risk officer's GO card), size by
+     your conviction: ONE lot (normal), TWO (decent) or THREE (very confident); its card is per lot;
    - EXIT_REQUEST an open position (e.g. its invalidation in TRADER_STATE has happened);
+   - with any action, approve the trade manager's RECS you agree with (`--approve r2`): they only
+     reduce risk (tighten a stop, book lots, exit, raise a target); the ones you leave out are rejected;
    - NO_TRADE (the default when no idea is armed, views conflict, conviction is low, the devil's
      advocate objection is not answered by the packet, or a specialist's challenge is unanswered).
      A pass needs a reason from today's data, not only a morning condition that has not been
      met; a missed confirmed move is a cost too (MOVE). On a MOVE or LEVEL trigger the devil
      argues FOR a trade (DEVIL case FOR): your thesis must answer it.
 4. Submit it:
-   `.venv/Scripts/python.exe -m scripts.trader decide <request_id> --action <ACTION> --idea <idea id for ENTER, or omit> --candidate "<open position id for EXIT_REQUEST, or omit>" --size <FULL|HALF|NONE> --thesis "<why>" --invalidation "<what would prove it wrong>" --view "<current read of the day, terse>" --watch "<what to check next round>" --plan-item <DESK_PLAN or DAY_CONTEXT watch id, or omit>`
+   `.venv/Scripts/python.exe -m scripts.trader decide <request_id> --action <ACTION> --idea <idea id for ENTER, or omit> --candidate "<open position id for EXIT_REQUEST, or omit>" --size <ONE|TWO|THREE|NONE> --thesis "<why>" --invalidation "<what would prove it wrong>" --view "<current read of the day, terse>" --watch "<what to check next round>" --plan-item <DESK_PLAN or DAY_CONTEXT watch id, or omit> --approve "<the RECS ids to carry out, e.g. r2,r3, or omit>"`
    --view/--watch/--plan-item are optional but carry your thinking to the next round; keep them terse.
    If it prints REJECTED, fix what it names and submit again before the deadline.
 5. Reply with a two-line summary: the decision, and the one-sentence thesis.

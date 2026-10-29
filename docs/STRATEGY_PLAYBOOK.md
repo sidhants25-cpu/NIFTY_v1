@@ -103,8 +103,12 @@ All strategies are **defined-risk**. No naked short options, ever. Strikes are c
 - **Build:** buy ATM straddle or 0.30Δ strangle in the nearest weekly (next weekly on expiry day).
 - **Exit:** take profit at +30–50%; stop at −25% (intraday theta is unforgiving); exit straight after the event's first move; flat by 15:15.
 
-### S6. Calendar / diagonal: dropped
-Needs positions carried across days, which the intraday-only mandate rules out.
+### S6. Long call / long put (intraday directional, buying only)
+Decided 29 Oct: "only buying options, so call on uptrend and put on downtrend". Replaces the dropped calendar/diagonal (it needed positions carried across days).
+- **When:** Trend `UP/STRONG_UP` (call) or `DOWN/STRONG_DOWN` (put), Vol `CHEAP/FAIR`. Meant for a fast intraday move, where a spread's capped delta makes too little per Nifty point.
+- **Build:** strategist ideas only (the grid does not build S6). One leg, BUY: BULL buys a CE, BEAR buys a PE. Strike anchored like the other families, within 2 listed strikes of `OC.ATM_STRIKE`. Nearest weekly, expiry day included (under the expiry-day entry cutoff).
+- **Risk:** defined: max loss is the premium plus costs, and lots are sized on that.
+- **Exit:** the idea's target conditions; without any, +50% of the premium. Stop at 35% of the premium lost, the idea's invalidation (exit review to the head trader), or the trend label turning against it for two minutes; time stop after 30 minutes without profit; flat by 15:15.
 
 ### S7. Opening-range breakout with spread (intraday)
 - **When:** 09:30 OR range < 0.6× 20-day average OR range, break with volume and breadth confirmation, futures OI rising in the direction.
@@ -115,8 +119,8 @@ Needs positions carried across days, which the intraday-only mandate rules out.
 
 | Trend ↓ / Vol → | CHEAP | FAIR | RICH | EXPANDING |
 |---|---|---|---|---|
-| STRONG_UP / STRONG_DOWN | S3, S7 | S3, S7 | S4 | S3 (half size) |
-| UP / DOWN | S3 | S3, S4 | S4 | none |
+| STRONG_UP / STRONG_DOWN | S3, S6, S7 | S3, S6, S7 | S4 | S3 (half size) |
+| UP / DOWN | S3, S6 | S3, S4, S6 | S4 | none |
 | RANGE | S5 (if squeeze) | S1 | S1, S2 | none |
 
 `EVENT_RISK` disables S1/S2/S4 for the affected expiry and enables S5. If no cell fits, the answer is `NO_TRADE`, which is the default.

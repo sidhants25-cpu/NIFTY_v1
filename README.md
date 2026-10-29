@@ -11,7 +11,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | Upstox v3 data layer (instrument master, REST, websocket feed, tick store) | done, unit-tested; not yet run against a live account |
 | Feature engine (indicators, Black-76 pricing/IV/greeks, PCR, max pain, OI walls, expected move, skew, basis, OI build-up, breadth) | done, 24 tests with hand-checked values |
 | Regime classifier (trend / vol / positioning + allowed strategies) | done, tested |
-| Strategy candidate engine (build, price, cost, size, score S1–S5, S7) | done, tested |
+| Strategy candidate engine (build, price, cost, size, score S1–S7) | done, tested |
 | Risk gate (worst-case-of-all-positions vs daily stop, time windows, naked-short block, stale quotes) + paper broker + mechanical exits | done, tested |
 | DeepSeek analysts (direct calls to the OpenCode Go gateway) + Claude head trader (your interactive Claude Code session via file handoff and /desk-round), with validators that reject invented numbers/ids | done, tested with fake models; not yet run against the live APIs |
 | Live paper desk (`scripts/run_desk.py`): feed + 15-min decision cycles 09:30-14:30 + exit checks every 10 s + kill switches | done, tested end-to-end with stand-in models; first live paper session pending |
@@ -191,20 +191,24 @@ waiting on any model; the model calls then run whenever the previous ones have f
   most likely to be taken (one the head trader challenged, else the latest armed one, else the
   tracked one closest to arming).
 - `scripts.trader pending` shows the desk view: trigger, data health, what changed since the last
-  request, the book (day P&L, room to the daily stop, distance to the profit target, each open
-  position's MTM and worst case), one line per specialist (changed or not), coverage, the lead's
+  request, the book (day P&L, room to the daily stop, the risk room for a new trade's stop, the
+  profit lock, each open position's MTM, loss at its stop and worst case), one line per specialist (changed or not), coverage, the lead's
   brief, the devil, watches, and the IDEAS table with the scenario each fits. An idea can be
-  entered only when it is armed and an entry is possible: not when halted, at the profit target,
-  at the open-structure limit, or when a decision taking the full deadline would land after the
+  entered only when it is armed, its Trade Card passes and an entry is possible: not when halted
+  (daily stop or profit lock), at the open-structure limit, or when a decision taking the full deadline would land after the
   entry cutoff.
   With nothing open and no entry possible for the rest of the day, the agents stand down. `show`, `order`, `approve`/`drop` and
   `decide --inval` are listed in `scripts/trader.py`.
 - Every ENTER needs 3 of the 4 specialists with a non-abstained read under 30
   minutes old, is re-priced from live quotes (refused if the net premium moved more than
-  `risk.reprice_tolerance_pct`), and is refused if the scenario it fitted went OFF. HALF halves the
-  lots, never below 1 lot (so does half size for S7 and the regime's half-size cells, and the
-  halving after consecutive losses), and a structure that is already open is never offered again.
-  Trend exits for S3/S7 read the per-minute regime and need two minutes in a row against them.
+  `risk.reprice_tolerance_pct`). The head trader sizes it ONE, TWO or THREE lots by conviction (one
+  lot after 2 losses in a row); each lot may lose at most `risk.loss_per_lot_at_stop` at its Trade
+  Card's stop, the open trades' losses at their stops must fit the daily stop, and a structure that
+  is already open is never offered again ([docs/RISK_DESIGN.md](docs/RISK_DESIGN.md)).
+  Once entered, Python manages the trade by its card every 10 seconds: the thesis stop, a
+  backstop, half booked at T1 with the stop to breakeven, a trail, T2 and the time limit. Grid
+  trades (shadow book only) keep the playbook exits; trend exits read the per-minute regime and
+  need two minutes in a row against them.
 
 ## Trade ideas
 
@@ -212,13 +216,18 @@ What the head trader can enter comes from the desk's own reasoning, not a delta 
 ([docs/TRADE_IDEAS_DESIGN.md](docs/TRADE_IDEAS_DESIGN.md)):
 
 - The **strategist** (DeepSeek, in the head trader's office with the desk lead) proposes at most
-  one idea per call: a thesis, a family (S1–S5, S7), legs anchored to price-level feature ids
+  one idea per call: a thesis, a family (S1–S7), legs anchored to price-level feature ids
   (`OC.CALL_WALLS.CALL_WALL_1`, `OC.ATM_STRIKE`, `PX.OR_HIGH`, `PLAN_LEVELS.LEVELS[0]`, …) plus a
   few listed strikes up or down, and trigger, invalidation and target conditions. It wakes at
   09:20, on a stance or scenario change, when its idea is rejected or dies, and on an order
-  (`order strategist --idea "..."`). At most 3 ideas are live and 8 proposed a day (`ideas` in the settings).
+  (`order strategist --idea "..."`). At most 3 ideas are live at once (`ideas` in the settings).
 - **Python** builds each idea the next minute (listed strikes with two-sided quotes on the feed,
-  the family's strike order, price, size, the grid's structure filters and an intraday floor),
+  the family's strike order, price per lot, liquidity, and its Trade Card: stop, targets, the loss
+  at the stop and the win rate it needs). The **risk officer** (DeepSeek, head trader's office)
+  writes each idea's card from the price levels around spot that Python prices for it (GO or
+  NO_GO, stop, T1, T2, time limit, lots); an idea is enterable only with its GO. Once a trade is
+  on, the **trade manager** watches it and recommends to the head trader (tighten, book, exit,
+  raise a target), who approves ([docs/RISK_DESIGN.md](docs/RISK_DESIGN.md)),
   re-prices it every minute, and arms it once its trigger has held for 2 snapshots; its
   invalidation kills it the same way. A rejection is posted on the idea's thread with the
   numbers, and the strategist may revise once. Specialists SUPPORT or CHALLENGE ideas on their

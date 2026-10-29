@@ -63,33 +63,53 @@ stops, so hindsight): i2 +2,515 (+1,274 at 12:40), i6 +1,222, i7 +1,765.
 | N6 | **ADX is the desk's only trend gauge and it lags** | ADX_15M read 10–14 all morning, including a +110-point 30 minutes from 10:00. Every pass from 09:40 cites "drift, not trend" from ADX | Python publishes **intraday trend measures** next to ADX: move since the open in SD units, trend efficiency (net move ÷ path length), distance from VWAP in ATR units. Prompts note that ADX is slow early in the session |
 | N8 | **Watch wakes are not paced** | run5: 30 watch-fire events, 99 watches set, 45 replaced, about 23 dropped as duplicates. D2 paces conversation wakes, but a fired watch still wakes one agent at once | Batch watch fires into the next heartbeat unless the watch concerns an armed idea or an open position; cap each seat at about 3 live watches, with a minimum lifetime |
 
-## Decided: new strategy family S6 (to build)
+## Built: new strategy family S6
 
 | # | What | Detail |
 |---|---|---|
-| S6 | **Single long option, buying only.** Sidhant, 29 Oct: "only buying options, so call on uptrend and put on downtrend" | **Why:** the family list wasn't the constraint on 29 Oct (every view was expressible), but spreads are slow for an intraday move. i2's 2-lot spread made ₹11.8 per Nifty point; a near-the-money call bought ~10:20 would have caught most of the ~150-point move. Defined risk (max loss = premium + costs), so the risk gate already accepts it. **Shape:** one leg, BUY; BULL → CE, BEAR → PE. No selling, no straddle (that's S5). Strike anchored like the other families (`OC.ATM_STRIKE`, a level, `steps`) |
+| S6 | **Single long option, buying only.** Sidhant, 29 Oct: "only buying options, so call on uptrend and put on downtrend" | **Why:** spreads are slow for an intraday move. i2's 2-lot spread made ₹11.8 per Nifty point; a near-the-money call bought ~10:20 would have caught most of the ~150-point move. **Shape:** one leg, BUY; BULL → CE, BEAR → PE. No selling, no straddle (that's S5) |
 
-**Code it touches:** `schemas.Family` (+S6); `strategies.STRATEGY_NAMES` and `evaluate`
-(unbounded max profit is already handled for S5); `ideas.spec_error`, `_order`, `_strike_error`,
-`direction_for` (S6: BULL or BEAR, one leg, the side fixed by direction); `paper.EXIT_RULES`;
-`config/regime.yaml` selection matrix; the strategist and head-trader prompts (family list);
-`docs/STRATEGY_PLAYBOOK.md` (a new S6 section); tests. Whether the grid generator should also build
-S6 candidates for the shadow-book baseline is to be decided.
+Sidhant's decisions (built): stop at 35% of the premium lost, plus the idea's invalidation and the
+S3/S7 trend exit; target = the idea's target conditions, else +50% of the premium (partial
+booking waits for O2); time stop 30 minutes without profit; on the menu in UP/DOWN and
+STRONG_UP/STRONG_DOWN in CHEAP and FAIR vol, full size; strike within 2 listed strikes of
+`OC.ATM_STRIKE`; allowed on expiry day under the normal expiry-day cutoff; strategist ideas only
+(the grid and its shadow baseline do not build S6).
 
-**Decisions needed from Sidhant before building:**
-1. **Stop:** premium-based (e.g. exit at −30% to −40% of the premium paid?) and/or a spot level
-   (the idea's invalidation)?
-2. **Target:** the idea's target conditions, else a premium multiple (e.g. +50%?) or the one-SD
-   level like S3/S7? **Partial booking** once the position manager (O2) exists?
-3. **Time stop:** e.g. exit after N minutes without progress (S3 uses 60), given theta?
-4. **Regime cells:** which (trend, vol) cells allow S6? Suggested: UP and DOWN, STRONG_UP and
-   STRONG_DOWN, in CHEAP and FAIR vol (buying is costly in RICH or EXPANDING). Full or half size?
-5. **Strike:** ATM only, or allow 1–2 strikes in or out of the money (via `steps`)?
-6. **Expiry day:** allow it (fast decay and gamma), or push to the next weekly as the playbook
-   suggests?
-
-**Then:** in the next replay, compare S6 with the spreads the desk proposed on the same
+**Next:** in the next replay, compare S6 with the spreads the desk proposed on the same
 directional ideas (shadow book).
+
+## Strategist: pace and mesh integration (29 Oct, from run6)
+
+run6: the strategist took ~83 s and ~8k completion tokens per call (max 15.8k); the desk waited on it
+108-277 s at a time; 4 rejected replies in run5/run6 each cost a full second call; 5 of 8 ideas
+were unbuildable. Root causes: it waited the whole mesh, had no memory (no hypotheses field, stance
+only IDEA/NO_NEW_IDEA, not on the tape), could not set watches, guessed Python's filters, and its
+prompt contradicted the shared rules.
+
+| # | Fix | Status |
+|---|---|---|
+| ST1 | Own lane: `work` starts its call in the background and never waits for it | built |
+| ST2 | Mesh member: analyst reply + `bias` (stance on the tape for specialists, lead, head trader), hypotheses in its notebook, watches that wake it, 3 posts | built |
+| ST3 | Mistake causes: show which ideas were revised (IDEAS.DONE `revisable`); plain scale rule; drop a bad condition (a trigger or invalidation keeps at least one) or a stale revises/replaces instead of rejecting the reply; every agent sees what was dropped (DESK.DROPPED) | built |
+| ST4 | MENU: the standard shapes at the money (S6, S3, S4 each way; S5) priced every minute exactly as an idea is built (`desk.ideas.menu`), with the numbers or the reason it would be rejected | built |
+| ST5 | Packet ordered slowest-changing first (plan levels, the day's plan with its live parts last, head trader, market, ideas, desk); prompt rewritten around its one job (read the desk, then: an idea, a setup to wait for with a watch, or nothing), MENU-first | built |
+
+## Risk and position management (29 Oct, docs/RISK_DESIGN.md)
+
+Supersedes R1-R7 and O1-O8 below with Sidhant's agreed design: a Trade Card per trade (thesis
+stop, T1, T2, time limit), 1/2/3 lots by conviction, Rs 3,000 a lot at the stop, Rs 20,000
+daily stop on stop-losses, Rs 36,000 expiry cap, Rs 1,20,000 capital in use, losing streak and
+profit lock, and two agents (Risk Officer, Trade Manager).
+
+| # | Step | Status |
+|---|---|---|
+| RK1a | Trade Card and pricer (`desk/card.py`): P&L at any spot level, loss at the stop, gains at T1/T2, win rate needed, checks; Python drafts a card from the idea | built |
+| RK1b | 1/2/3-lot sizing replaces FULL/HALF; new gate limits; the arbitrary filters (R:R >= 1.5 at expiry, condor credit, POP floor, reachable target) removed | built |
+| RK1c | Exits by the card every 10 s: thesis stop, backstop (1.5x the planned loss), T1 books half and moves the stop to breakeven, trail (40% giveback), T2, time limit; partial booking in the paper broker and the shadow book | built |
+| RK2 | Risk Officer agent: writes each idea's card from its priced LEVELS (GO / NO_GO, stop, T1, T2, time limit, lots), in its own lane; entry needs its GO; asked before a request if an armed idea has no card | built |
+| RK3 | Trade Manager agent: wakes on position events from POSITIONS (entered, T1, giveback, near the stop, time running out, trend change, 30 min to the flat, 15-min heartbeat, questions); recommends TIGHTEN / BOOK / EXIT / RAISE_TARGET, each put to the head trader at once; the head trader approves (`approve`, `--approve`); Python applies only risk-reducing changes | built |
+| RK4 | Book view (RISK.EXPOSURE, BOOK.EXPOSURE): the open trades together: LONG / SHORT / FLAT, rupees per Nifty point, decay per hour, P&L if spot moves a normal 30 minutes or to the flat either way; seen by the risk officer, the trade manager and the head trader; no new limit (the stops' total is capped by the daily stop) | built |
 
 ## Proposed: model calls, caching and speed
 

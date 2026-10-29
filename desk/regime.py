@@ -148,11 +148,12 @@ def classify(s: Snapshot, cfg: dict) -> Regime:
 
 
 def allowed_strategies(regime: Regime, cfg: dict) -> tuple[list[str], bool]:
-    """Strategy ids allowed in this regime, and whether to trade them at half size."""
+    """Strategy ids allowed in this regime, and whether its cell is listed in half_size_cells (none
+    since sizing went to 1, 2 or 3 lots by conviction, docs/RISK_DESIGN.md)."""
     allowed = list(cfg["selection"][regime.trend.value][regime.vol.value])
     if regime.event_risk:
         allowed = [x for x in allowed if x not in cfg["short_premium"]]
         if regime.trend == Trend.RANGE and "S5" not in allowed:
             allowed.append("S5")
-    half = [regime.trend.value, regime.vol.value] in cfg["half_size_cells"]
+    half = [regime.trend.value, regime.vol.value] in cfg.get("half_size_cells", [])
     return allowed, half

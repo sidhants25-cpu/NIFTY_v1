@@ -36,7 +36,7 @@ def root(tmp_path, monkeypatch):
 
 def test_round_trip_through_cli(root, capsys):
     transport = InteractiveTraderTransport(root, deadline_s=5, poll_s=0.02)
-    t, rc = answer_when_posted(root, ["--action", "ENTER", "--idea", IID, "--size", "FULL",
+    t, rc = answer_when_posted(root, ["--action", "ENTER", "--idea", IID, "--size", "ONE",
                                       "--thesis", "Puts defended at PUT_WALL_1 and IV rich.",
                                       "--invalidation", "Spot breaks PUT_WALL_1."])
     r = ask_desk(root / "desk", fake_analyst(), transport)
@@ -48,7 +48,7 @@ def test_round_trip_through_cli(root, capsys):
 
 def test_cli_rejects_invented_numbers_then_accepts(root, capsys):
     transport = InteractiveTraderTransport(root, deadline_s=5, poll_s=0.02)
-    bad = ["--action", "ENTER", "--idea", IID, "--size", "FULL",
+    bad = ["--action", "ENTER", "--idea", IID, "--size", "ONE",
            "--thesis", "Nifty should rally 0.8% today.", "--invalidation", "n/a"]
     good = ["--action", "NO_TRADE", "--size", "NONE", "--thesis", "Views mixed.", "--invalidation", "n/a"]
     codes = []

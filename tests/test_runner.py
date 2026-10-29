@@ -1,6 +1,6 @@
 import json
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,7 +15,7 @@ from desk.runner import Desk
 from desk.shadow import ShadowBook
 from desk.strategies import load_costs
 from desk.watches import Watches
-from tests.test_agents import ROLE_MARKERS, fake_analyst
+from tests.test_agents import ROLE_MARKERS, fake_analyst, risk_go
 from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 
 
@@ -25,7 +25,7 @@ from tests.test_snapshot import inputs  # noqa: F401  (fixture)
 S3_IDEA = {"thesis": "BREAKOUT_UP", "family": "S3", "direction": "BULL",
            "legs": [{"action": "BUY", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 0},
                     {"action": "SELL", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 3}],
-           "trigger": [], "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}],
+           "trigger": [], "invalidation": [{"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}],
            "target": [], "why": "Trend up with fresh longs.", "refs": ["PX.FUT_BUILDUP"],
            "revises": None, "replaces": None}
 
@@ -35,7 +35,7 @@ def picking_trader(action="ENTER"):
         packet = json.loads(user.split("\n\nYour previous reply")[0])
         ideas = [i for i in packet["IDEAS"] if i.get("enterable") is True]
         if action == "ENTER" and ideas:
-            return json.dumps({"action": "ENTER", "idea_id": ideas[0]["id"], "size_choice": "FULL",
+            return json.dumps({"action": "ENTER", "idea_id": ideas[0]["id"], "size_choice": "ONE",
                                "thesis": "Analysts aligned with the regime.", "invalidation": "Regime flips."})
         return json.dumps({"action": "NO_TRADE", "candidate_id": None, "size_choice": "NONE",
                            "thesis": "Nothing compelling.", "invalidation": "n/a"})
@@ -50,7 +50,7 @@ def lenient_analyst():
 ROLE_FIELDS = {"price": {"bias": "NEUTRAL"},
                "chain": {"bias": "NEUTRAL", "support_strike_ref": None, "resistance_strike_ref": None,
                          "positioning": "DISAGREE"},
-               "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "HALF"},
+               "vol": {"vol_view": "NEUTRAL", "event_flags": [], "recommend_size": "TWO"},
                "breadth": {"confirms_trend": "MIXED", "leaders": []}}
 
 
@@ -58,6 +58,8 @@ def reading_analyst():
     """A plain valid read from every analyst, citing the regime."""
     def t(system, user, schema):
         packet = json.loads(user.split("\n\nYour previous reply")[0])
+        if "Role: risk officer" in system:
+            return risk_go(packet)
         role = next(r for r, m in ROLE_MARKERS.items() if f"Role: {m}" in system)
         base = {"conviction": "LOW", "evidence": ["REGIME.TREND"], "rationale": "Mixed picture."}
         if role == "devil":
@@ -241,7 +243,9 @@ def test_extra_sections_reach_the_analysts(inputs):
 
 def test_enter_needs_three_fresh_specialist_reads(inputs):
     inputs.events = []
-    desk, book = make_desk(inputs, picking_trader(), analyst=lenient_analyst())
+    def abstaining_specialists(system, user, schema):          # only the risk officer answers
+        return risk_go(json.loads(user)) if "Role: risk officer" in system else "{}"
+    desk, book = make_desk(inputs, picking_trader(), analyst=abstaining_specialists)
     out = ask(desk, inputs, set(book))
     assert out.agents.decision.action.value == "ENTER" and out.entered is None
     assert out.blocked.startswith("only 0 of 4 specialists") and not desk.broker.open
@@ -266,6 +270,8 @@ def test_trend_exit_needs_two_consecutive_minutes(inputs):
     assert not desk._trend_invalidated(pos)            # one minute against it
     desk.observe_regime(Trend.DOWN)
     assert desk._trend_invalidated(pos)
+    assert desk._trend_invalidated(SimpleNamespace(cand=SimpleNamespace(strategy="S6", direction="BULL")))
+    assert not desk._trend_invalidated(SimpleNamespace(cand=SimpleNamespace(strategy="S6", direction="BEAR")))
     ask(desk, inputs, set())
     assert len(desk.trends) == 2 and desk.trends[-1] == Trend.DOWN   # requests do not touch the per-minute view
 
@@ -294,35 +300,33 @@ def test_an_open_structure_is_not_offered_again(inputs):
     assert [o.candidate_id for o in desk.state.open].count(held) == 1
 
 
-def test_half_size_rescales_the_trade_it_enters(inputs):
-    inputs.events = []
-
-    def half(system, user, schema):
+def sized(size):
+    def trader(system, user, schema):
         out = json.loads(picking_trader()(system, user, schema))
-        return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
+        return json.dumps({**out, "size_choice": size} if out["action"] == "ENTER" else out)
+    return trader
 
-    desk, book = make_desk(inputs, half)
+
+def test_the_head_trader_sizes_by_conviction_and_the_card_scales(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("THREE"))
     out = ask(desk, inputs, set(book))
     offered = out.offered["i1"]
-    assert offered.lots == 3 and out.entered.lots == 1
-    one = out.entered.cand
-    assert one.lots == 1 and one.max_profit < offered.max_profit / 2 and one.max_loss < offered.max_loss / 2
-    # The idea's one-SD profit level is scaled to the 1 lot held.
-    assert out.entered.target_pnl == pytest.approx(offered.today["PNL_UP_1SD"] / 3, abs=0.01)
-    assert desk.state.open[0].max_loss == one.max_loss
+    assert offered.lots == 1 and out.entered.lots == 3                 # ideas are priced per lot
+    three = out.entered.cand
+    assert three.max_profit > 2.5 * offered.max_profit and three.max_loss > 2.5 * offered.max_loss
+    # The idea's one-SD profit level is scaled to the 3 lots held.
+    assert out.entered.target_pnl == pytest.approx(offered.today["PNL_UP_1SD"] * 3, abs=0.01)
+    risk = desk.state.open[0]
+    assert risk.max_loss == three.max_loss and risk.at_stop == pytest.approx(3 * out.entered.card["loss_at_stop"])
+    assert out.entered.card["lots"] == 3 and risk.capital > 0                # a spread blocks margin
 
 
-def test_half_of_one_lot_is_one_lot(inputs):
+def test_after_a_losing_streak_the_desk_enters_one_lot(inputs):
     inputs.events = []
-
-    def half(system, user, schema):
-        out = json.loads(picking_trader()(system, user, schema))
-        return json.dumps({**out, "size_choice": "HALF"} if out["action"] == "ENTER" else out)
-
-    desk, book = make_desk(inputs, half)
-    desk.gate.trade_limit = 3500                            # room for one lot only
+    desk, book = make_desk(inputs, sized("THREE"))
+    desk.state.consecutive_losses = desk.gate.streak_one_lot
     out = ask(desk, inputs, set(book))
-    assert out.offered["i1"].lots == 1
     assert out.blocked is None and out.entered is not None and out.entered.lots == 1
 
 
@@ -356,7 +360,10 @@ def test_head_trader_sees_the_book(inputs):
     assert b["REALISED_TODAY"] == -1500.0 and b["OPEN"][held]["LOTS"] == out.entered.lots
     assert b["DAY_PNL"] == pytest.approx(-1500.0 + b["UNREALISED"], abs=0.01)
     assert b["ROOM_TO_STOP"] == pytest.approx(20000 + b["DAY_PNL"], abs=0.01)
-    assert b["TO_TARGET"] == 11500.0 and b["OPEN"][held]["WORST_CASE"] == desk.state.open[0].max_loss
+    assert b["OPEN"][held]["WORST_CASE"] == desk.state.open[0].max_loss
+    assert b["OPEN"][held]["AT_STOP"] == desk.state.open[0].at_stop
+    assert b["RISK_ROOM"] == pytest.approx(20000 - 1500 - desk.state.open[0].at_stop, abs=0.01)
+    assert b["MAX_LOTS_NOW"] == 3 and b["PROFIT_LOCK"]["AFTER"] == 10000
     assert seen[-1]["HEADER"]["ENTRIES"] == "OPEN"
 
 
@@ -368,3 +375,219 @@ def test_prepare_flattens_the_finished_packet_once(inputs, tmp_path):
     desk.day = _ctx(tmp_path, {**PLAN, "for": inputs.now.date().isoformat()})
     built = desk.prepare(inputs)
     assert built.flat == flatten(built.market) and "PLAN_LEVELS.LEVELS" in built.flat
+
+
+def test_t1_books_part_of_the_trade_and_the_rest_runs_from_breakeven(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("THREE"))
+    out = ask(desk, inputs, set(book))
+    pos = out.entered
+    card, cid = pos.card, pos.cand.candidate_id
+    assert pos.lots == 3 and card["lots"] == 3 and desk.state.open[0].at_stop > 0
+    t = datetime(2026, 10, 28, 11, 5)
+    assert desk.manage_exits(t, spot=out.built.spot) == []                    # between the stop and T1
+    # Spot reaches T1: Python books 2 of the 3 lots at once and the stop moves to breakeven.
+    assert desk.manage_exits(t, spot=card["t1"] + 1) == []
+    assert pos.lots == 1 and pos.card["lots"] == 1 and len(desk.broker.closed) == 1
+    booked = desk.broker.closed[0]
+    assert booked.lots == 2 and booked.exit_reason == "T1: book 2 of 3 lots, stop to breakeven"
+    risk = desk.state.open[0]
+    assert risk.at_stop == 0.0 and desk.state.realized_today == pytest.approx(booked.pnl)
+    assert any("booked 2 lots" in h[2] for h in desk.ideas.get("i1").history)
+    # The rest is at breakeven: unchanged quotes leave it under water (the spread), so it closes.
+    [rest] = desk.manage_exits(t + timedelta(seconds=10), spot=card["t1"] + 1)
+    assert rest.exit_reason == "breakeven stop after T1" and not desk.broker.open
+    assert desk.ideas.get("i1").status == "CLOSED"
+
+
+def test_the_thesis_stop_closes_the_whole_trade(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("TWO"))
+    out = ask(desk, inputs, set(book))
+    stop = out.entered.card["stop_below"]
+    [closed] = desk.manage_exits(datetime(2026, 10, 28, 11, 5), spot=stop - 1)
+    assert closed.lots == 2 and closed.exit_reason.startswith(f"stop: spot {stop - 1:g} through {stop:g}")
+
+
+def officer(card_for_row, appetite="TWO"):
+    """An analyst that reads plainly and answers as the risk officer with `card_for_row(idea row)`."""
+    base = reading_analyst()
+
+    def t(system, user, schema):
+        if "Role: risk officer" not in system:
+            return base(system, user, schema)
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        return json.dumps({"conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "Cards from the levels.",
+                           "appetite": appetite, "cards": [card_for_row(r) for r in packet["IDEAS"]]})
+    return t
+
+
+def from_levels(row, verdict="GO"):
+    """The first level at least 1.2 normal moves below spot as the stop, the first one a normal move
+    above as T1 (none in this market: Python's drafted T1 stays)."""
+    stop = next(fid for fid, v, pts, moves, pnl in reversed(row["levels"]) if moves <= -1.2)
+    t1 = next((fid for fid, v, pts, moves, pnl in row["levels"] if moves >= 1), None)
+    return {"idea": row["id"], "verdict": verdict, "stop": stop, "t1": t1, "time_limit_min": 40, "lots": "TWO",
+            "why": "The level below holds the breakout."}
+
+
+def test_the_risk_officer_writes_the_card_from_the_priced_levels(inputs):
+    inputs.events = []
+    trader, seen = recording(sized("TWO"))
+    desk, book = make_desk(inputs, trader, analyst=officer(from_levels))
+    out = ask(desk, inputs, set(book))
+    idea = desk.ideas.get("i1")
+    assert idea.levels and all(len(r) == 5 for r in idea.levels)                 # [id, value, pts, moves, pnl]
+    card = out.entered.card
+    stop_id = idea.card_set["src"]["stop"]
+    assert card["by"] == "risk" and card["verdict"] == "GO" and card["time_limit_min"] == 40
+    assert card["src"]["stop"] == stop_id and card["stop_below"] == next(r[1] for r in idea.levels if r[0] == stop_id)
+    assert seen[-1]["IDEAS"][0]["cand"]["card"]["by"] == "risk"                  # the head trader saw it
+    msg = desk.ideas.board.message(idea.card_set["msg"])
+    assert msg["f"] == "risk" and msg["k"] == "CLAIM" and msg["say"].startswith("i1 card GO TWO:")
+
+
+def test_no_go_keeps_an_idea_out_of_reach(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+    desk, book = make_desk(inputs, trader, analyst=officer(lambda r: {**from_levels(r, "NO_GO"), "lots": "NONE",
+                                                                      "why": "No stop fits the limit."}))
+    out = ask(desk, inputs, set(book))
+    assert out.entered is None
+    assert seen[-1]["IDEAS"][0]["enterable"] == "trade card: risk officer: NO_GO: No stop fits the limit."
+
+
+def test_a_card_level_that_is_not_a_price_level_is_dropped_and_told(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+    desk, book = make_desk(inputs, trader, analyst=officer(lambda r: {**from_levels(r), "stop": "OC.PCR_OI"}))
+    out = ask(desk, inputs, set(book))
+    assert out.entered is None and desk.ideas.get("i1").card_set is None
+    assert seen[-1]["IDEAS"][0]["enterable"] == "waiting for the risk officer's card"
+    assert "card i1: OC.PCR_OI is not a price level in LEVELS" in desk.ideas.board.rejects("risk")[-1]["error"]
+
+
+def test_a_stop_on_the_wrong_side_of_spot_fails_the_card(inputs):
+    inputs.events = []
+    trader, seen = recording(picking_trader())
+
+    def above(row):                         # the drafted T2, a number in the packet, above spot
+        return {**from_levels(row), "stop": str(row["cand"]["card"]["t2"])}
+    desk, book = make_desk(inputs, trader, analyst=officer(above))
+    out = ask(desk, inputs, set(book))
+    assert out.entered is None
+    assert "is not below spot" in seen[-1]["IDEAS"][0]["enterable"]
+
+
+def managed(recs_for):
+    """Plain reads, the risk officer's GO, and the trade manager answering with `recs_for(POSITIONS)`."""
+    base = reading_analyst()
+
+    def t(system, user, schema):
+        if "Role: trade manager" not in system:
+            return base(system, user, schema)
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        return json.dumps({"conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "The trade.",
+                           "health": "AMBER", "recs": recs_for(packet["POSITIONS"])})
+    return t
+
+
+def approving(trader_first):
+    """Enters with `trader_first` on the first request; afterwards approves every pending rec."""
+    calls = []
+
+    def t(system, user, schema):
+        packet = json.loads(user.split("\n\nYour previous reply")[0])
+        calls.append(packet)
+        if len(calls) == 1:
+            return trader_first(system, user, schema)
+        return json.dumps({"action": "NO_TRADE", "size_choice": "NONE", "thesis": "Approving the manager.",
+                           "invalidation": "n/a", "approve": [r["id"] for r in packet["RECS"]]})
+    return t, calls
+
+
+def manager_minute(desk, inputs, book, t):
+    """One minute after the entry: Python's tracking, then the mesh (the trade manager wakes)."""
+    inputs.now = t
+    built = desk.prepare(inputs)
+    desk.track_ideas(built, inputs, 65, set(book))
+    c = desk.conductor
+    c.observe(built.market, t, desk.open_ids(), values=built.flat)
+    res = c.work(built.market, t)
+    c.wait_manager()
+    return res, built
+
+
+def test_the_trade_manager_recommends_and_the_head_trader_approves(inputs):
+    inputs.events = []
+    trader, seen = approving(sized("TWO"))
+    exit_rec = lambda pos: [{"position": cid, "action": "EXIT", "why": "Breadth has rolled over."} for cid in pos]
+    desk, book = make_desk(inputs, trader, analyst=managed(exit_rec))
+    out = ask(desk, inputs, set(book))
+    cid = out.entered.cand.candidate_id
+    res, built = manager_minute(desk, inputs, book, datetime(2026, 10, 28, 11, 1))
+    assert res.woken["manager"][0] == f"ENTERED {cid}: a new trade; read its thesis and card"
+    assert built.market["POSITIONS"][cid]["LOTS"] == 2
+    [rec] = desk.conductor.recs()
+    assert rec["status"] == "PENDING" and rec["action"] == "EXIT" and rec["id"] == "r1"
+    trig = desk.conductor.position_trigger()
+    assert trig.position and trig.reasons == [f"MANAGER r1: EXIT {cid}: Breadth has rolled over."]
+    # The head trader sees it in RECS, approves it, and Python closes the trade.
+    ask(desk, inputs, set(book))
+    assert seen[-1]["RECS"][0]["id"] == "r1" and seen[-1]["POSITIONS"][cid]["LOTS"] == 2
+    assert not desk.broker.open and desk.broker.closed[-1].exit_reason.startswith("trade manager r1 (approved)")
+    assert desk.conductor.recs()[0]["status"] == "APPROVED" and desk.conductor.recs()[0]["done"] == "closed"
+
+
+def test_a_rec_shown_and_not_approved_is_rejected(inputs):
+    inputs.events = []
+    trader, seen = recording(sized("TWO"))
+    desk, book = make_desk(inputs, trader, analyst=managed(
+        lambda pos: [{"position": cid, "action": "BOOK", "lots": 1, "why": "The move stalls."} for cid in pos]))
+    ask(desk, inputs, set(book))
+    manager_minute(desk, inputs, book, datetime(2026, 10, 28, 11, 1))
+    ask(desk, inputs, set(book))                                  # the head trader does not approve it
+    assert desk.conductor.recs()[0]["status"] == "REJECTED" and desk.broker.open[0].lots == 2
+
+
+def test_approved_recs_only_ever_reduce_risk(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, sized("THREE"))
+    out = ask(desk, inputs, set(book))
+    pos, spot = out.entered, out.built.spot
+    stop, t1 = pos.card["stop_below"], pos.card["t1"]
+    t = datetime(2026, 10, 28, 11, 2)
+    rec = {"id": "r9", "position": pos.cand.candidate_id, "why": "w"}
+    assert desk.apply_rec({**rec, "action": "TIGHTEN", "value": stop - 10}, t, spot).startswith("stop")  # wider: no
+    assert pos.card["stop_below"] == stop
+    assert desk.apply_rec({**rec, "action": "TIGHTEN", "value": spot + 5}, t, spot).startswith("stop")  # past spot: no
+    assert desk.apply_rec({**rec, "action": "TIGHTEN", "value": stop + 10}, t, spot) == f"stop moved to {stop + 10:g}"
+    assert desk.apply_rec({**rec, "action": "RAISE_TARGET", "value": t1 - 5}, t, spot).startswith("target")  # closer: no
+    assert desk.apply_rec({**rec, "action": "RAISE_TARGET", "value": t1 + 20}, t, spot) == f"T1 moved to {t1 + 20:g}"
+    assert desk.apply_rec({**rec, "action": "BOOK", "lots": 1}, t, spot) == "booked 1 lots" and pos.lots == 2
+    assert desk.apply_rec({**rec, "action": "EXIT"}, t, spot) == "closed" and not desk.broker.open
+    assert desk.apply_rec({**rec, "action": "EXIT"}, t, spot) == "not open any more"
+
+
+def test_the_book_view_adds_up_the_open_trades(inputs):
+    inputs.events = []
+    trader, seen = recording(sized("TWO"))
+    desk, book = make_desk(inputs, trader)
+    flat = desk.exposure(desk.context(desk.prepare(inputs), inputs, 65))
+    assert flat == {"OPEN": 0, "DIRECTION": "FLAT"}
+    out = ask(desk, inputs, set(book))                               # a bull call spread, 2 lots
+    built = desk.prepare(inputs)
+    desk.track_ideas(built, inputs, 65, set(book))
+    e = built.market["RISK"]["EXPOSURE"]
+    assert e["OPEN"] == 1 and e["DIRECTION"] == "LONG" and e["PNL_PER_PT"] > 0 and e["BY_DIRECTION"] == {"BULL": 1}
+    p = e["PNL_IF"]
+    assert p["DOWN_TO_FLAT"] < p["DOWN_30M"] < p["NOW"] < p["UP_30M"] < p["UP_TO_FLAT"]
+    assert e["DECAY_PER_HOUR"] < 0                                     # a long spread near the money pays decay
+    assert e["MOVE_TO_FLAT_PTS"] > e["MOVE_30M_PTS"] > 0
+    # The view is the trades as held: one lot of the same trade moves half as much.
+    out.entered.lots = 1
+    one = desk.exposure(desk.context(built, inputs, 65))
+    assert one["PNL_PER_PT"] == pytest.approx(e["PNL_PER_PT"] / 2, abs=0.01)
+    out.entered.lots = 2
+    ask(desk, inputs, set(book))
+    assert seen[-1]["BOOK"]["EXPOSURE"]["DIRECTION"] == "LONG"

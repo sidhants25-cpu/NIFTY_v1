@@ -124,8 +124,9 @@ class BreadthView(AnalystBase):
 
 
 class Size(str, Enum):
-    FULL = "FULL"
-    HALF = "HALF"
+    ONE = "ONE"                # normal conviction: 1 lot
+    TWO = "TWO"                # decent: 2 lots
+    THREE = "THREE"            # very confident: 3 lots
     NONE = "NONE"
 
 
@@ -133,7 +134,7 @@ class VolEventView(AnalystBase):
     """The volatility seat, which also covers scheduled events and size."""
     vol_view: VolStance
     event_flags: list[str] = Field(description="event ids from the packet's EV.* features")
-    recommend_size: Size
+    recommend_size: Size = Field(description="ONE, TWO or THREE lots for new trades by conviction, or NONE")
 
 
 class DevilsAdvocate(AnalystBase):
@@ -218,6 +219,7 @@ class Family(str, Enum):
     S3 = "S3"
     S4 = "S4"
     S5 = "S5"
+    S6 = "S6"
     S7 = "S7"
 
 
@@ -251,8 +253,8 @@ class IdeaSpec(Strict):
     """A conditional trade idea (docs/TRADE_IDEAS_DESIGN.md). Feature ids and copied numbers only."""
     thesis: Thesis
     family: Family
-    direction: Direction = Field(description="S3/S4/S7: BULL or BEAR; S1/S2: NEUTRAL; S5: LONG_VOL")
-    legs: list[LegSpec] = Field(min_length=2, max_length=4)
+    direction: Direction = Field(description="S3/S4/S6/S7: BULL or BEAR; S1/S2: NEUTRAL; S5: LONG_VOL")
+    legs: list[LegSpec] = Field(min_length=1, max_length=4, description="S6: 1 leg; S3/S4/S5/S7: 2; S1/S2: 4")
     trigger: list[InvalCondition] = Field(default_factory=list, max_length=3,
                                           description="all must hold for 2 minutes to arm it; empty arms it at once")
     invalidation: list[InvalCondition] = Field(min_length=1, max_length=3,
@@ -265,15 +267,77 @@ class IdeaSpec(Strict):
     replaces: str | None = Field(default=None, description="id of your live idea this one replaces")
 
 
-class StrategistReply(Strict):
-    """The strategist: its read, at most one new idea, ideas it kills, and up to 2 posts."""
-    conviction: Conviction
-    evidence: list[str] = Field(description="feature ids from the packet that support the read", min_length=1)
-    rationale: str = Field(max_length=400, description="Plain words. Any number must be copied from the packet.")
+class StrategistReply(AnalystBase):
+    """The strategist: an agent of the mesh like the specialists (bias on the tape, notebook
+    hypotheses, watches that wake it), plus at most one new idea and the ideas it kills."""
+    bias: Bias = Field(description="the way you lean now, your stance on the desk tape")
     idea: IdeaSpec | None = Field(default=None, description="a new idea, or null")
     kill: list[str] = Field(default_factory=list, max_length=3, description="ids of your live ideas to drop")
-    post: list[Note] = Field(default_factory=list, max_length=2,
-                             description="messages: ANSWER a challenge on your idea, ASK an agent, OBS")
+    post: list[Note] = Field(default_factory=list, max_length=3,
+                             description="messages: ANSWER each challenge on your idea, ASK an agent, OBS")
+
+
+class Verdict(str, Enum):
+    GO = "GO"
+    NO_GO = "NO_GO"
+
+
+class CardSpec(Strict):
+    """The Risk Officer's Trade Card for one idea (docs/RISK_DESIGN.md). Levels are price-level
+    feature ids from the idea's LEVELS (or a number copied from the packet); left out, Python's
+    drafted level stays."""
+    idea: str = Field(description="the idea's id, e.g. 'i3'")
+    verdict: Verdict = Field(description="GO: the card makes sense; NO_GO: no sensible stop or the risk is not worth it")
+    stop: str | None = Field(default=None, description="the spot level where the thesis is wrong (BULL: below spot; "
+                                                       "BEAR: above); for NEUTRAL use stop_below and stop_above")
+    stop_below: str | None = Field(default=None, description="NEUTRAL only: the lower stop")
+    stop_above: str | None = Field(default=None, description="NEUTRAL only: the upper stop")
+    t1: str | None = Field(default=None, description="BULL / BEAR: the first target, a spot level (half is booked there)")
+    t2: str | None = Field(default=None, description="BULL / BEAR: the stretch target, beyond T1")
+    time_limit_min: int | None = Field(default=None, ge=10, le=240, description="minutes the trade gets to work")
+    lots: Size = Field(description="the size you recommend: ONE, TWO or THREE (NONE with NO_GO)")
+    why: str = Field(max_length=300, description="the card in plain words; numbers only if copied")
+
+
+class RiskOfficerReply(AnalystBase):
+    """The risk officer: its read, its appetite (on the tape) and a card for each idea it was given."""
+    appetite: Size = Field(description="the size the desk's state and the market allow now: your stance on the tape")
+    cards: list[CardSpec] = Field(default_factory=list, max_length=3)
+    post: list[Note] = Field(default_factory=list, max_length=3,
+                             description="messages: ANSWER a challenge on a card, ASK an agent, OBS")
+
+
+class Health(str, Enum):
+    """The trade manager's read of the open trades' theses."""
+    GREEN = "GREEN"            # the thesis is working or intact
+    AMBER = "AMBER"            # weakening: watch it
+    RED = "RED"                # broken: get out or cut
+
+
+class RecAction(str, Enum):
+    HOLD = "HOLD"
+    TIGHTEN = "TIGHTEN"            # move the stop closer to spot (never further)
+    BOOK = "BOOK"                  # book part of the lots now
+    EXIT = "EXIT"                  # close the whole trade now
+    RAISE_TARGET = "RAISE_TARGET"  # move the next target further in the trade's favour
+
+
+class Rec(Strict):
+    """A recommendation on one open trade, for the head trader to approve or reject."""
+    position: str = Field(description="the open trade's id, a key of POSITIONS")
+    action: RecAction
+    level: str | None = Field(default=None, description="TIGHTEN: the new stop; RAISE_TARGET: the new target; a "
+                                                        "price-level feature id or a number copied from the packet")
+    lots: int | None = Field(default=None, ge=1, le=2, description="BOOK: how many lots to book now")
+    why: str = Field(max_length=300, description="the case in plain words; numbers only if copied")
+
+
+class ManagerReply(AnalystBase):
+    """The trade manager: its read of the open trades (health, on the tape) and its recommendations."""
+    health: Health = Field(description="GREEN, AMBER or RED: the open trades' theses as you read them now")
+    recs: list[Rec] = Field(default_factory=list, max_length=2)
+    post: list[Note] = Field(default_factory=list, max_length=3,
+                             description="messages: ASK a specialist whether a thesis is alive, ANSWER, OBS")
 
 
 class Action(str, Enum):
@@ -286,7 +350,7 @@ class TraderDecision(Strict):
     action: Action
     candidate_id: str | None = Field(default=None, description="EXIT_REQUEST: the open position's candidate id")
     idea_id: str | None = Field(default=None, description="ENTER: the id of an enterable idea in IDEAS, e.g. 'i3'")
-    size_choice: Size
+    size_choice: Size = Field(description="ENTER: ONE, TWO or THREE lots by conviction; NONE otherwise")
     thesis: str = Field(max_length=800, description="why, citing analyst views and feature ids; numbers only if copied")
     invalidation: str = Field(max_length=400, description="what observation would make this trade wrong")
     # Carried to later rounds in TRADER_STATE (desk.agents.daycontext); optional.
@@ -298,6 +362,8 @@ class TraderDecision(Strict):
     # Mesh desk: the invalidation as up to 3 conditions Python checks every minute (desk.watches).
     inval: list[InvalCondition] = Field(default_factory=list, max_length=3,
                                         description="on ENTER: conditions that, when they hold, put an exit review to you")
+    approve: list[str] = Field(default_factory=list, max_length=4,
+                               description="ids of the trade manager's RECS to carry out (the rest shown are rejected)")
 
 
 ANALYST_SCHEMAS: dict[str, type[AnalystBase]] = {

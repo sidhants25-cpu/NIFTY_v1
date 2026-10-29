@@ -69,15 +69,15 @@ def test_risk_gate_uses_repriced_loss_within_tolerance(inputs):
     original = desk.execute
     def worsen(out, offered, now, built, *args):
         cand = next(iter(offered.values()))
-        desk.gate.trade_limit = cand.max_loss + 1
+        desk.gate.per_lot_at_stop = cand.card['loss_at_stop'] + 1       # the offered price just fits
         buy = next(leg for leg in cand.legs if leg.action == 'BUY')
         bid, ask = quotes[buy.instrument_key]
-        quotes[buy.instrument_key] = (bid, ask + 0.4)
+        quotes[buy.instrument_key] = (bid, ask + 0.4)                 # a worse fill loses more at the stop
         return original(out, offered, now, built, *args)
     desk.execute = worsen
     out = ask(desk, inputs, set(quotes))
     assert out.entered is None and out.gate is not None
-    assert any('per-trade limit' in reason for reason in out.gate.reasons)
+    assert any('at the stop' in reason for reason in out.gate.reasons)
 
 
 def test_refreshed_same_structure_remains_eligible(inputs):
@@ -128,8 +128,9 @@ def test_india_vix_between_updates_does_not_block_an_entry(inputs):
 
 def test_profit_and_loss_match_resized_fill_economics(inputs):
     inputs.events = []
-    desk, quotes = make_desk(inputs, picking_trader())
-    desk.state.consecutive_losses = desk.gate.halve_after
+    from tests.test_runner import sized
+
+    desk, quotes = make_desk(inputs, sized('TWO'))
     out = ask(desk, inputs, set(quotes))
     pos = out.entered
     assert pos is not None

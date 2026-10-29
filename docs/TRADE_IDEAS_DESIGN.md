@@ -107,9 +107,9 @@ The strategist's reply (`StrategistReply` in `desk/agents/schemas.py`) carries i
 ```
 
 - **thesis** is an enum: BREAKOUT_UP, BREAKOUT_DOWN, FADE_UP, FADE_DOWN, PIN, VOL_UP, VOL_DOWN. It describes the market view, so the lead and the shadow book can group ideas.
-- **family** is S1 to S5 or S7, and **direction** must match it: S3/S7/S4 are BULL or BEAR, S1/S2 NEUTRAL, S5 LONG_VOL.
+- **family** is S1 to S7, and **direction** must match it: S3/S4/S6/S7 are BULL or BEAR, S1/S2 NEUTRAL, S5 LONG_VOL.
 - **legs** anchor each strike to a feature id that resolves to a price level. The anchors are: OC.ATM_STRIKE, OC.CALL_WALLS.* and OC.PUT_WALLS.*, OC.MAX_PAIN, OC.EXPECTED_UPPER and OC.EXPECTED_LOWER, PX.SPOT, PX.VWAP, PX.OR_HIGH, PX.OR_LOW, PX.PREV_HIGH, PX.PREV_LOW, PX.PREV_CLOSE, the CPR levels (PX.CPR_PIVOT, PX.CPR_BC, PX.CPR_TC), and the morning plan's levels as `PLAN_LEVELS.LEVELS[i]`. `steps` is a signed integer from −5 to 5: Python snaps the anchor to the nearest listed strike for that side with a two-sided quote, then moves that many listed strikes up (+) or down (−).
-- The leg shape is checked against the family when the reply arrives: a debit spread (S3/S7) is a BUY and a SELL on calls for BULL or puts for BEAR; a credit spread (S4) is a SELL and a BUY on puts for BULL or calls for BEAR; S1/S2 are a bought and a sold put plus a sold and a bought call; S5 buys a call and a put. Strike order is checked when Python builds it.
+- The leg shape is checked against the family when the reply arrives: a debit spread (S3/S7) is a BUY and a SELL on calls for BULL or puts for BEAR; a credit spread (S4) is a SELL and a BUY on puts for BULL or calls for BEAR; S1/S2 are a bought and a sold put plus a sold and a bought call; S5 buys a call and a put; S6 buys one call (BULL) or one put (BEAR), within 2 strikes of `OC.ATM_STRIKE`. Strike order is checked when Python builds it.
 - **trigger**, **invalidation** and **target** each take up to three conditions, all of which must hold (AND). A condition is `{feature, op, threshold}` with op `<` or `>`, the same form as the head trader's `--inval`. The threshold is a numeric feature id on the same scale (the watches' same-scale check), or a number copied from the packet. An empty trigger means "arm now". **The invalidation needs at least one condition**: an idea with nothing that proves it wrong cannot be tracked or watched once entered.
 - **why** is at most 300 characters. **refs** lists the feature ids the case rests on.
 - **revises** names a rejected idea of its own this one revises (once per rejected idea). **replaces** names a live idea this one replaces; it is required when 3 ideas are already live.
@@ -156,16 +156,17 @@ PROPOSED ──built ok──▶ TRACKED ──trigger holds 2 min──▶ ARME
 - **ARMED**: the trigger has held for 2 snapshots and the idea has a built candidate. The conductor puts `IDEA i3 ARMED: BREAKOUT_UP` at the front of the pending head-trader reasons. The 5-minute gap applies. Passing on an armed idea (NO_TRADE) leaves it armed and enterable in later requests without asking again; it goes back to TRACKED when its trigger has failed for 2 snapshots.
 - **ENTERED**: the head trader answers ENTER with the idea's id, FULL or HALF. Execution is unchanged: re-price tolerance, coverage, risk gate. The idea's invalidation becomes the position's POSITION watches (with any `--inval` the trader adds), and its target becomes an exit.
 - **DEAD**: the invalidation held for 2 snapshots, the entry cutoff passed (`no_entry_after`, 13:30 on expiry day), the head trader or strategist killed it, or it was replaced. A dead idea keeps its record and its shadow result, and its thread is settled so it leaves the inboxes.
-- **Caps**: at most 3 ideas PROPOSED, TRACKED or ARMED at once (`ideas.max_live`), and at most 8 proposed per day (`ideas.max_per_day`), rejected ones included. A new idea over the live cap must name the one it replaces.
+- **Caps**: at most 3 ideas PROPOSED, TRACKED or ARMED at once (`ideas.max_live`), and no daily cap on proposals by default (`ideas.max_per_day: null`; a number caps proposals per day, rejected ones included). A new idea over the live cap must name the one it replaces.
 
 ## Who does what
 
-**Strategist (new seat, DeepSeek).** Part of the Head Trader's Office and a direct report to Opus. Its packet holds PX, OC, VOL, BR_SUMMARY, EV, REGIME, PLAN_LEVELS and DATA; DAY_PLAN with each scenario's live status; the head trader's latest view and watch; IDEAS (its live ideas with their candidates and condition states, today's rejected and dead ones with their reasons, free slots and proposals left today); and its DESK lens (wake reason, notebook, the specialists' tape, DESK_SO_FAR, inbox). It writes at most one new idea per wake, plus kills, a revision or a replacement, and up to 2 posts (to answer a challenge on its idea, or Opus). It wakes, after the specialists of the same minute and before the lead:
+**Strategist (new seat, DeepSeek).** Part of the Head Trader's Office and a direct report to Opus. Its packet holds MENU (the standard shapes at the money, S6/S3/S4 each way and S5, priced every minute exactly as an idea is built: numbers, or why it would be rejected), and PX, OC, VOL, BR_SUMMARY, EV, REGIME, PLAN_LEVELS and DATA; DAY_PLAN with each scenario's live status; the head trader's latest view and watch; IDEAS (its live ideas with their candidates and condition states, today's rejected and dead ones with their reasons, free slots and proposals left today); and its DESK lens (wake reason, notebook, MY_RECORD, the desk's tape, DESK_PLAN, inbox, MY_WATCHES). It is an agent of the mesh like the specialists (29 Oct): its reply is an analyst's (conviction, evidence, rationale, hypotheses, watches) plus a `bias` (BULL, BEAR or NEUTRAL: the way it leans, its stance on the tape the specialists and the lead read), at most one new idea, kills, and up to 3 posts (to answer each challenge on its idea, ask, or note). Its hypotheses are the setup it is waiting for and come back to it in its notebook; a watch wakes it when the setup forms, instead of an idea proposed before it is ready. It runs in its own lane: the desk never waits for its call. It wakes:
 - at 09:20 with the specialists' opening reads (OPENING),
 - after specialist reads that changed a stance,
 - when a plan scenario changes (after the 3-minute confirmation),
 - when an idea of its own is rejected or dies (once each),
-- when Opus orders it (`order strategist --idea "…"` or `--task`), or a question or challenge is addressed to it.
+- when Opus orders it (`order strategist --idea "…"` or `--task`), or a question or challenge is addressed to it,
+- when one of its watches fires.
 
 It does not wake when the desk is quiet or after the entry cutoff.
 
@@ -191,8 +192,8 @@ Who closes what, for a real position entered from an idea:
 | Rule | Who | Notes |
 |---|---|---|
 | Kill switch, daily stop, flat at 15:15 | Python, automatic | unchanged |
-| Family stop (`EXIT_RULES`), S1 short-delta and short-strike stops, S3/S7 trend exit, 60-minute time stop | Python, automatic | unchanged, the hard backstop |
-| Family profit target (S1/S2/S4/S5) | Python, automatic | unchanged |
+| Family stop (`EXIT_RULES`), S1 short-delta and short-strike stops, S3/S6/S7 trend exit, time stop (S3/S7 60 minutes, S6 30) | Python, automatic | unchanged, the hard backstop |
+| Family profit target (S1/S2/S4/S5; S6 +50% of the premium) | Python, automatic | unchanged; an S6 idea with target conditions uses them instead |
 | S3/S7 profit target | Python, automatic | The rule "65% of the at-expiry max profit" cannot be reached intraday (open item 1 in PR #11). An idea with a target uses its target instead; an idea without one uses `today.PNL_UP_1SD` (BULL) or `PNL_DOWN_1SD` (BEAR), frozen at entry and scaled to the lots held, which the head trader sees before entering. |
 | The idea's target conditions | Python, automatic | held 2 snapshots; a profit-taking rule like the family targets |
 | The idea's invalidation | **Opus** | POSITION watches: an exit review is put to the head trader at once (not held by the gap), as `--inval` does now. Whether the thesis is broken is a judgment, so the head trader makes it. |

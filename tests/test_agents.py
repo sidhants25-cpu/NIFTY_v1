@@ -103,13 +103,21 @@ VIEWS = {
     "chain": {"bias": "BULL", "conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "Puts defended.",
               "support_strike_ref": "PUT_WALL_1", "resistance_strike_ref": "CALL_WALL_1",
               "positioning": "PUT_SUPPORTED"},
-    "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "FULL", "conviction": "MED",
+    "vol": {"vol_view": "SELL_PREMIUM", "event_flags": [], "recommend_size": "ONE", "conviction": "MED",
             "evidence": ["VOL.VRP"], "rationale": "IV rich."},
     "breadth": {"confirms_trend": "YES", "leaders": ["HDFCBANK"], "conviction": "MED",
                 "evidence": ["BR.PCT_ADVANCING"], "rationale": "Heavyweights lead."},
     "devil": {"target_candidate_id": IID, "strongest_objection_ref": "TOP_CANDIDATE.cand.max_loss",
               "conviction": "LOW", "evidence": ["OC.PUT_WALLS"], "rationale": "Loss is large vs credit."},
 }
+
+
+def risk_go(packet: dict, lots: str = "ONE") -> str:
+    """The risk officer's reply that keeps Python's drafted levels and says GO to every idea it is shown."""
+    return json.dumps({"conviction": "MED", "evidence": ["REGIME.TREND"], "rationale": "Cards as drafted.",
+                       "appetite": lots, "cards": [{"idea": r["id"], "verdict": "GO", "lots": lots,
+                                                    "why": "The drafted stop and targets hold."}
+                                                   for r in packet.get("IDEAS", [])]})
 
 
 ROLE_MARKERS = {"price": "price and futures analyst", "chain": "options-chain analyst",
@@ -130,7 +138,7 @@ def fake_trader(reply):
     return lambda system, user, schema: json.dumps(reply)
 
 
-ENTER = {"action": "ENTER", "idea_id": IID, "size_choice": "FULL",
+ENTER = {"action": "ENTER", "idea_id": IID, "size_choice": "ONE",
          "thesis": "Trend UP with puts defended at PUT_WALL_1; IV rich favours selling.",
          "invalidation": "Spot closes below PUT_WALL_1."}
 

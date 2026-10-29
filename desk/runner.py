@@ -30,14 +30,17 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
-from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, profit_level
+from desk.card import NOISE_MIN, SESSION_MIN_PER_YEAR, TradeCard, card_from_dict, manage, move_pts, pnl_at, price
+from desk.card import levels as card_levels
+from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, level_values, own_target, profit_level
 from desk.ideas import build as build_idea
+from desk.ideas import menu as idea_menu
 from desk.ideas import settings as idea_settings
 from desk.paper import PaperBroker, Position, exit_signal, valid_quote
 from desk.costs import order_charges
 from desk.marketdata import stale_limits
 from desk.regime import Trend, allowed_strategies
-from desk.risk import Decision, OpenRisk, RiskGate, RiskState
+from desk.risk import LOTS, Decision, OpenRisk, RiskGate, RiskState, capital_in_use
 from desk.shadow import ShadowBook
 from desk.snapshot import EXPIRY_TIME, Built, Inputs, build
 from desk.strategies import Candidate, Context, candidate_from_dict, generate, tradeable
@@ -54,7 +57,6 @@ Quote = Callable[[str], tuple[float, float]]
 MIN_COVERAGE = 3
 REPRICE_TOLERANCE_PCT = 10.0
 REPRICE_MIN_POINTS = 0.5          # so a near-zero net premium is not refused for a tick
-SESSION_MIN_PER_YEAR = 375 * 252  # trading minutes in a year: index vol accrues in market hours
 
 
 @dataclass
@@ -111,6 +113,7 @@ class Desk:
         self.lock = threading.RLock()
         self._latest_snapshot = None
         self.execution_health = execution_health
+        self.last_exposure: dict = {"OPEN": 0, "DIRECTION": "FLAT"}     # the book view (`exposure`), each minute
 
     # --- persistence ---------------------------------------------------------------
 
@@ -169,7 +172,7 @@ class Desk:
         with self.lock:
             return self.gate.done_for_the_day(self.state, now, self.is_expiry_day)
 
-    def context(self, built: Built, x: Inputs, lot_size: int, half: bool = False) -> Context:
+    def context(self, built: Built, x: Inputs, lot_size: int) -> Context:
         """The pricing context of the minute. Intraday: every position is closed at the force-flat
         time, so candidates also say what they do by then (desk.strategies.intraday)."""
         now = x.now.replace(tzinfo=None)
@@ -179,15 +182,15 @@ class Desk:
             intraday = {"forward": built.forward, "rate": built.risk_free_rate, "flat_at": f"{flat:%H:%M}",
                         "t_at_flat": op.year_fraction(flat, datetime.combine(x.expiry.date(), EXPIRY_TIME)),
                         "session_left": (flat - now).total_seconds() / 60 / SESSION_MIN_PER_YEAR}
+        # One lot: ideas are priced per lot and the head trader picks 1, 2 or 3 (docs/RISK_DESIGN.md).
         return Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv, lot_size=lot_size,
-                       max_loss_per_trade=self.gate.trade_limit, max_lots=self.gate.max_lots, half_size=half,
-                       **intraday)
+                       max_loss_per_trade=self.gate.expiry_cap, max_lots=1, **intraday)
 
     def offer(self, built: Built, x: Inputs, lot_size: int, streamable: set[str]) -> tuple[list[Candidate], list[Candidate]]:
         """The grid: every candidate built this round, and the tradeable ones (the shadow book's
         baseline; the head trader is offered ideas, not the grid)."""
-        allowed, half = allowed_strategies(built.regime, self.regime_cfg)
-        ctx = self.context(built, x, lot_size, half)
+        allowed, _ = allowed_strategies(built.regime, self.regime_cfg)
+        ctx = self.context(built, x, lot_size)
         direction = {"UP": "BULL", "STRONG_UP": "BULL", "DOWN": "BEAR", "STRONG_DOWN": "BEAR"}.get(
             built.regime.trend.value)
         cands = generate(allowed, built.chain, f"{x.expiry:%Y-%m-%d}", ctx, self.costs, direction,
@@ -211,17 +214,29 @@ class Desk:
         if not self.ideas:
             return []
         now = x.now
+        ctx = self.context(built, x, lot_size)
         if now.time() > self.gate.cutoff(built.is_expiry_day):
             self.ideas.close_window(now)
         else:
-            _, half = allowed_strategies(built.regime, self.regime_cfg)
-            ctx = self.context(built, x, lot_size, half)
             for idea in self.ideas.live():
                 # Wall anchors are fixed at their strikes from the first build (desk.ideas.freeze).
                 frozen = idea.frozen or freeze(idea.spec, built.flat)
-                cand, issue = build_idea(idea.spec, built.chain, {**built.flat, **frozen}, ctx, self.costs,
-                                         f"{x.expiry:%Y-%m-%d}", streamable, self.idea_cfg["min_pop_pct"])
-                self.ideas.built(idea.id, cand, issue, now, frozen=frozen)
+                values = {**built.flat, **frozen}
+                cand, issue = build_idea(idea.spec, built.chain, values, ctx, self.costs,
+                                         f"{x.expiry:%Y-%m-%d}", streamable, self.gate.per_lot_at_stop)
+                lv = None
+                if cand is not None:
+                    cand.card = self.card_for(idea, cand, ctx).row()
+                    lv_values = level_values(values)
+                    lv = card_levels(cand, lv_values, ctx, self.costs, list(lv_values))
+                self.ideas.built(idea.id, cand, issue, now, frozen=frozen, levels=lv)
+            # The strategist's MENU: the standard shapes priced now, as its ideas would be.
+            built.market["MENU"] = idea_menu(built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
+                                             streamable, self.gate.per_lot_at_stop)
+        self.last_exposure = self.exposure(ctx)
+        built.market["RISK"] = {**self.risk_section(), "NOISE_15M": round(move_pts(ctx, NOISE_MIN), 2),
+                                "EXPOSURE": self.last_exposure}
+        built.market["POSITIONS"] = self.positions_section(built.spot, now)
         events = self.ideas.evaluate(built.flat, now)
         for idea, ev in events:
             if ev == "ARMED" and self.shadow:
@@ -231,19 +246,148 @@ class Desk:
         if self.shadow:
             flat = self.gate.must_be_flat(now)
             moved = {t.id for t in self.shadow.update(now, built.flat,
-                                                      lambda p: self.exit_reason(p, now, built.spot, flat), flat)}
+                                                      lambda p: self.exit_action(p, now, built.spot, flat), flat)}
             for t in self.shadow.all():
                 if t.src == "IDEA" and (not t.closed or t.id in moved):
                     self.ideas.update(t.ref, shadow=t.summary())
         return events
 
+    def card_for(self, idea, cand: Candidate, ctx: Context) -> TradeCard:
+        """The idea's Trade Card now: the Risk Officer's (its levels, with Python's draft for any it
+        left out) once it wrote one, else Python's draft; priced on `cand`."""
+        draft_card = card_from_dict(cand.card) if cand.card else TradeCard(cand.direction)
+        cs = idea.card_set
+        if not cs:
+            return draft_card
+        card = TradeCard(direction=cand.direction, by="risk", verdict=cs.get("verdict"), why=cs.get("why"),
+                         lots=LOTS.get(cs.get("lots") or "", 1),
+                         time_limit_min=cs.get("time_limit_min", draft_card.time_limit_min),
+                         t1_pnl=draft_card.t1_pnl, t2_pnl=draft_card.t2_pnl)
+        src = dict(draft_card.src)
+        for name in ("stop_below", "stop_above", "t1", "t2"):
+            given = cs.get(name)
+            setattr(card, name, given if given is not None else getattr(draft_card, name))
+        src.update(cs.get("src") or {})
+        card.src = src
+        return price(card, cand, ctx, self.costs, self.gate.per_lot_at_stop)
+
+    def risk_section(self) -> dict:
+        """RISK in the minute's packet: the limits a new trade's card must fit, and the room left."""
+        with self.lock:
+            st, g = self.state, self.gate
+            return {"LOSS_PER_LOT_AT_STOP_MAX": g.per_lot_at_stop, "MAX_LOTS_NOW": g.lots_allowed(st, 3),
+                    "RISK_ROOM": round(g.daily_limit + min(st.realized_today, 0) - sum(o.at_stop for o in st.open), 2),
+                    "EXPIRY_WORST_CASE_MAX": g.expiry_cap,
+                    "CAPITAL_ROOM": round(g.capital_cap - sum(o.capital for o in st.open), 2),
+                    "OPEN": len(st.open), "OPEN_MAX": g.max_open}
+
+    def exposure(self, ctx: Context) -> dict:
+        """The book view: what all open trades add up to. Rupees per Nifty point (net delta), time
+        decay per hour, the trades' P&L if spot moves a normal 30 minutes or to the flat either way,
+        and how many trades lean each way. Python's numbers; no limit is set on them here (the
+        stops' total is the daily stop's), they are for the desk to weigh a new trade against."""
+        with self.lock:
+            pos = list(self.broker.open)
+        if not pos:
+            return {"OPEN": 0, "DIRECTION": "FLAT"}
+        spot = ctx.spot
+
+        def book(at: float, minutes: float = 0.0) -> float:
+            return sum(pnl_at(p.cand, at, ctx, self.costs, minutes) * p.lots for p in pos)
+        flat_min = max((ctx.session_left or 0) * SESSION_MIN_PER_YEAR, 1.0)
+        m30, mflat = move_pts(ctx, 30), move_pts(ctx, flat_min)
+        delta = (book(spot + 1) - book(spot - 1)) / 2
+        lean: dict[str, int] = {}
+        for p in pos:
+            lean[p.cand.direction] = lean.get(p.cand.direction, 0) + 1
+        return {"OPEN": len(pos), "PNL_PER_PT": round(delta, 2),
+                "DIRECTION": "LONG" if delta > 5 else "SHORT" if delta < -5 else "FLAT",
+                "DECAY_PER_HOUR": round(book(spot, 60) - book(spot), 2), "BY_DIRECTION": lean,
+                "MOVE_30M_PTS": round(m30, 2), "MOVE_TO_FLAT_PTS": round(mflat, 2),
+                "PNL_IF": {"DOWN_TO_FLAT": round(book(spot - mflat, flat_min), 2),
+                           "DOWN_30M": round(book(spot - m30, 30), 2), "NOW": round(book(spot), 2),
+                           "UP_30M": round(book(spot + m30, 30), 2),
+                           "UP_TO_FLAT": round(book(spot + mflat, flat_min), 2)}}
+
+    def positions_section(self, spot: float | None, now: datetime) -> dict:
+        """POSITIONS in the minute's packet: each open trade with its card's live state (Python's
+        numbers, for the trade manager and the head trader)."""
+        out = {}
+        with self.lock:
+            risk = {o.candidate_id: o for o in self.state.open}
+            for p in self.broker.open:
+                card = p.card or {}
+                live = card.get("live") or {}
+                d = card.get("direction")
+                stop = card.get("stop_below") if d == "BULL" else card.get("stop_above") if d == "BEAR" else None
+                nxt = card.get("t2") if live.get("t1") else card.get("t1")
+                mins = (now - p.opened_at).total_seconds() / 60
+                row = {"IDEA": p.idea, "STRATEGY": p.cand.strategy, "DIRECTION": p.cand.direction, "LOTS": p.lots,
+                       "OPENED": p.opened_at.strftime("%H:%M"), "MIN_OPEN": round(mins, 1),
+                       "NET_MTM": round(self._mark(p), 2), "PEAK": live.get("peak"), "T1_DONE": bool(live.get("t1")),
+                       "STOP": stop, "STOP_BELOW": card.get("stop_below") if d not in ("BULL", "BEAR") else None,
+                       "STOP_ABOVE": card.get("stop_above") if d not in ("BULL", "BEAR") else None,
+                       "T1": card.get("t1"), "T2": card.get("t2"), "T1_PNL": card.get("t1_pnl"),
+                       "TIME_LIMIT_MIN": card.get("time_limit_min"),
+                       "AT_STOP": getattr(risk.get(p.cand.candidate_id), "at_stop", None)}
+                if card.get("time_limit_min") and not live.get("t1"):
+                    row["TIME_LEFT_MIN"] = round(card["time_limit_min"] - mins, 1)
+                if spot is not None and stop is not None:
+                    row["TO_STOP_PTS"] = round(abs(spot - stop), 2)
+                if spot is not None and nxt is not None:
+                    row["TO_TARGET_PTS"] = round(abs(nxt - spot), 2)
+                out[p.cand.candidate_id] = {k: v for k, v in row.items() if v is not None}
+        return out
+
+    def apply_rec(self, rec: dict, now: datetime, spot: float | None) -> str:
+        """Carry out a trade-manager recommendation the head trader approved. Agents only reduce
+        risk: a stop only moves toward spot (never past it), a target only further in the trade's
+        favour, a booking is part of the lots. Returns what was done, or why not."""
+        with self.lock:
+            pos = next((p for p in self.broker.open if p.cand.candidate_id == rec["position"]), None)
+            if pos is None:
+                return "not open any more"
+            if not pos.quoted(self.quote) and rec["action"] in ("EXIT", "BOOK"):
+                return "no two-sided quote: not carried out"
+            why = f"trade manager {rec['id']} (approved): {rec['why']}"
+            act, card = rec["action"], pos.card or {}
+            if act == "EXIT" or (act == "BOOK" and (rec.get("lots") or 0) >= pos.lots):
+                self._close(pos, now, why)
+                self._save(now)
+                return "closed"
+            if act == "BOOK":
+                self._book(pos, rec["lots"], now, why)
+                self._save(now)
+                return f"booked {rec['lots']} lots"
+            d, level = card.get("direction"), rec.get("value")
+            if d not in ("BULL", "BEAR") or level is None or spot is None:
+                return f"{act} needs a directional card and a level"
+            sgn = 1 if d == "BULL" else -1
+            if act == "TIGHTEN":
+                key = "stop_below" if d == "BULL" else "stop_above"
+                old = card.get(key)
+                if (level - old) * sgn <= 0 or (spot - level) * sgn <= 0:
+                    return f"stop {level:g} is not tighter than {old:g} and short of spot {spot:g}"
+                card[key] = level
+                card.setdefault("src", {})["stop"] = rec.get("level")
+                return f"stop moved to {level:g}"
+            key = "t2" if (card.get("live") or {}).get("t1") else "t1"
+            old = card.get(key)
+            if old is None or (level - old) * sgn <= 0:
+                return f"target {level:g} is not beyond {old}"
+            card[key] = level
+            if key == "t1" and card.get("t2") is not None and (card["t2"] - level) * sgn <= 0:
+                card["t2"] = level + (level - old)
+            return f"{key.upper()} moved to {level:g}"
+
     def _shadow_idea(self, idea, now: datetime) -> None:
         """An idea armed: its virtual entry, with the exits a real position from it would have."""
         cand = idea.candidate()
-        own = cand.strategy in DEBIT_SPREADS
-        level = profit_level(cand)[1] if own and not idea.spec["target"] else None
+        own = own_target(cand.strategy, idea.spec)
+        level = profit_level(cand)[1] if cand.strategy in DEBIT_SPREADS and not idea.spec["target"] else None
         t = self.shadow.open("IDEA", idea.id, cand, now, inval=frozen_conditions(idea.spec["invalidation"], idea.frozen),
-                             target=frozen_conditions(idea.spec["target"], idea.frozen), own_target=own, target_pnl=level)
+                             target=frozen_conditions(idea.spec["target"], idea.frozen), own_target=own, target_pnl=level,
+                             card=cand.card)
         if t:
             self.ideas.update(idea.id, shadow=t.summary())
 
@@ -264,6 +408,20 @@ class Desk:
                 return
         if pos is not None:
             self.ideas.update(idea.id, target_hit=False)
+
+    def _cards_before_request(self, conductor: Conductor, built: Built, x: Inputs, lot_size: int) -> None:
+        """Every armed idea goes to the head trader with the risk officer's card, priced now."""
+        armed = [i.id for i in self.ideas.live() if i.status == "ARMED" and i.cand]
+        if not armed:
+            return
+        conductor.ensure_cards(built.market, x.now, armed)
+        ctx = self.context(built, x, lot_size)
+        for iid in armed:
+            idea = self.ideas.get(iid)
+            if idea.card_set and idea.cand:
+                cand = candidate_from_dict(idea.cand)
+                cand.card = self.card_for(idea, cand, ctx).row()
+                self.ideas.update(iid, cand=asdict(cand))
 
     def idea_offers(self, built: Built, block: str | None) -> tuple[dict[str, Candidate], dict[str, dict]]:
         """The ideas the head trader may enter now (id -> candidate), and for every live idea
@@ -287,6 +445,10 @@ class Desk:
                 why = "EVENT_RISK: no short-premium entry (playbook)"
             elif idea.cand["candidate_id"] in open_ids:
                 why = "this structure is already open"
+            elif (idea.cand.get("card") or {}).get("issues"):
+                why = "trade card: " + "; ".join(idea.cand["card"]["issues"])
+            elif not idea.card_set:
+                why = "waiting for the risk officer's card"
             else:
                 why = None
                 offered[idea.id] = candidate_from_dict(idea.cand)
@@ -311,11 +473,17 @@ class Desk:
             cands, ok = self.offer(built, x, lot_size, streamable)
             if ok and self.shadow:
                 self._shadow_grid(ok[0], now)
+        if self.ideas and not block:
+            self._cards_before_request(conductor, built, x, lot_size)
         offered, info = self.idea_offers(built, block) if self.ideas else ({}, {})
         agents = conductor.decide(trigger, built.market, info, self.open_ids(), now, book=self.book(now), entries=block)
         out = CycleOutcome(built, cands, agents, entries=block, offered=offered)
         exec_now = clock() if clock else now + timedelta(seconds=time.monotonic() - started)
         self.execute(out, offered, exec_now, built, conductor.coverage(exec_now))
+        for rec in agents.approved:
+            done = self.apply_rec(rec, exec_now, built.spot)
+            conductor.rec_done(rec["id"], done, exec_now)
+            log.info("rec %s %s %s: %s", rec["id"], rec["action"], rec["position"], done)
         if out.entered:
             idea = self.ideas.get(out.entered.idea) if self.ideas and out.entered.idea else None
             conductor.position_watches(agents.decision, out.entered.cand.candidate_id, built.market, exec_now,
@@ -417,11 +585,12 @@ class Desk:
     def _from_idea(self, pos: Position, iid: str, offered: Candidate, offered_lots: int, now: datetime) -> None:
         """The position takes its idea's profit rule: S3/S7 drop "65% of the expiry max profit"
         (out of reach intraday) for the idea's target conditions, or without any, its one-SD
-        profit level scaled to the lots held."""
+        profit level scaled to the lots held. S6 drops its premium target only for the idea's
+        target conditions."""
         idea = self.ideas.enter(iid, pos.cand.candidate_id, now)
         pos.idea = iid
+        pos.own_target = own_target(pos.cand.strategy, idea.spec)
         if pos.cand.strategy in DEBIT_SPREADS:
-            pos.own_target = True
             level = profit_level(offered)[1]
             if not idea.spec["target"] and level is not None:
                 pos.target_pnl = round(level / offered_lots * pos.lots, 2)
@@ -441,16 +610,13 @@ class Desk:
         elif d.action == Action.ENTER:
             cand = offered[d.idea_id]
             offered_lots = cand.lots
-            # Halving never goes below 1 lot.
-            if d.size_choice == Size.HALF and cand.lots > 1:
-                cand = cand.resized(cand.lots // 2, self.costs)
-            # Select the final quantity first: fixed per-order fees cannot be scaled.
-            lots = min(cand.lots, self.gate.max_lots)
-            if self.state.consecutive_losses >= self.gate.halve_after and lots > 1:
-                lots //= 2
+            # Size by conviction: 1, 2 or 3 lots (1 after a losing streak). The quantity is fixed
+            # first: per-order fees do not scale with lots.
+            lots = self.gate.lots_allowed(self.state, LOTS.get(d.size_choice.value, 0))
             if lots < 1:
-                out.blocked = "size rounds to zero lots"
+                out.blocked = "no size chosen"
                 return
+            cand = cand.resized(lots, self.costs)
             qty = lots * cand.lot_size
             slip = self.broker._slip()
             legs = []
@@ -479,16 +645,19 @@ class Desk:
                            max_profit=max_profit,
                            reward_risk=round(max_profit / max_loss, 3) if max_profit is not None and max_loss else 0.0)
             ages = [self.tick_age(l.instrument_key) for l in cand.legs]
-            margin_in_use = sum(o.max_loss for o in self.state.open)
-            # Size has already been reduced; avoid a second consecutive-loss reduction.
-            gate_state = replace(self.state, consecutive_losses=0)
-            out.gate = self.gate.check(cand, gate_state, now, built.is_expiry_day, ages,
-                                       margin_required=cand.max_loss, margin_in_use=margin_in_use)
+            # The card is per lot at the offered prices; a worse fill loses that much more at the stop.
+            card = dict(cand.card or {})
+            loss_lot = card.get("loss_at_stop")
+            if loss_lot is not None:
+                loss_lot = round(loss_lot + max(net - old_net, 0.0) * cand.lot_size, 2)
+            out.gate = self.gate.check(cand, self.state, now, built.is_expiry_day, ages, loss_lot)
             if out.gate.ok:
                 out.entered = pos = self.broker.enter(cand, cand.lots, now, quotes)
-                self.state.open.append(OpenRisk(cand.candidate_id, cand.max_loss))
-                log.info("ENTER %s x%d from idea %s (worst case %.0f)", cand.candidate_id, cand.lots, d.idea_id,
-                         cand.max_loss)
+                pos.card = {**card, "loss_at_stop": loss_lot, "lots": lots}
+                self.state.open.append(OpenRisk(cand.candidate_id, cand.max_loss, at_stop=loss_lot * lots,
+                                                capital=capital_in_use(cand, lots, self.gate.spread_margin)))
+                log.info("ENTER %s x%d from idea %s (loses %.0f at the stop, expiry worst case %.0f)",
+                         cand.candidate_id, cand.lots, d.idea_id, loss_lot * lots, cand.max_loss)
                 if self.ideas:
                     self._from_idea(pos, d.idea_id, offered[d.idea_id], offered_lots, now)
             else:
@@ -503,9 +672,11 @@ class Desk:
             return self._status(now)
 
     def _open_rows(self) -> list[dict]:
+        risk = {o.candidate_id: o for o in self.state.open}
         return [{"candidate_id": p.cand.candidate_id, "lots": p.lots, "opened": p.opened_at.isoformat(),
-                 "net_mtm": round(self._mark(p), 2), "quoted": p.quoted(self.quote), "worst_case": next(
-                     (o.max_loss for o in self.state.open if o.candidate_id == p.cand.candidate_id), None)}
+                 "net_mtm": round(self._mark(p), 2), "quoted": p.quoted(self.quote),
+                 "at_stop": getattr(risk.get(p.cand.candidate_id), "at_stop", None),
+                 "worst_case": getattr(risk.get(p.cand.candidate_id), "max_loss", None)}
                 for p in self.broker.open]
 
     def book(self, now: datetime) -> dict:
@@ -517,12 +688,16 @@ class Desk:
             return {
                 "REALISED_TODAY": round(st.realized_today, 2), "UNREALISED": round(st.unrealized, 2),
                 "DAY_PNL": round(day, 2), "DAILY_STOP": g.daily_limit, "ROOM_TO_STOP": round(g.daily_limit + day, 2),
-                "PROFIT_TARGET": g.profit_target,
-                "TO_TARGET": round(g.profit_target - st.realized_today, 2) if g.profit_target is not None else None,
+                # Room for a new trade's loss at its stop: the daily stop less realised losses and open stops.
+                "RISK_ROOM": round(g.daily_limit + min(st.realized_today, 0) - sum(o.at_stop for o in st.open), 2),
+                "LOSS_PER_LOT_AT_STOP_MAX": g.per_lot_at_stop, "MAX_LOTS_NOW": g.lots_allowed(st, 3),
+                "PROFIT_LOCK": {"AFTER": g.lock_after, "AT": g.lock_at, "DAY_PEAK": round(st.day_peak, 2)},
+                "EXPOSURE": self.last_exposure,
                 "CONSECUTIVE_LOSSES": st.consecutive_losses, "HALTED": st.halted_reason,
                 "QUOTES": self.quote_source() if self.quote_source else "FEED",
                 "OPEN": {r["candidate_id"]: {"LOTS": r["lots"], "OPENED": r["opened"][11:16], "NET_MTM": r["net_mtm"],
-                                             "WORST_CASE": r["worst_case"], "QUOTED": r["quoted"]}
+                                             "AT_STOP": r["at_stop"], "WORST_CASE": r["worst_case"],
+                                             "QUOTED": r["quoted"]}
                          for r in self._open_rows()},
             }
 
@@ -532,7 +707,8 @@ class Desk:
             "realized_today": round(self.state.realized_today, 2),
             "unrealized": round(self.state.unrealized, 2),
             "daily_stop": self.gate.daily_limit,
-            "profit_target": self.gate.profit_target,
+            "profit_lock": {"after": self.gate.lock_after, "at": self.gate.lock_at,
+                            "day_peak": round(self.state.day_peak, 2)},
             "halted": self.state.halted_reason,
             "consecutive_losses": self.state.consecutive_losses,
             "last_trend": self.last_trend.value if self.last_trend else None,
@@ -560,7 +736,7 @@ class Desk:
         return pos.last_mtm
 
     def _manage_exits(self, now: datetime, spot: float | None) -> list[Position]:
-        closed = []
+        closed, changed = [], False
         self.state.unrealized = sum(self._mark(p) for p in self.broker.open)
         was_halted = self.state.halted_reason
         halted = self.gate.update_kill_switch(self.state)
@@ -572,21 +748,55 @@ class Desk:
                     continue
                 log.error("%s: forced exit pending usable quotes; position remains unresolved", pos.cand.candidate_id)
                 continue
-            reason = self.exit_reason(pos, now, spot, flat)
+            action = self.exit_action(pos, now, spot, flat)
             if halted and flat:
-                reason = f"kill switch: {halted}"
-            if reason:
+                action = ("CLOSE", f"kill switch: {halted}")
+            if action is None:
+                continue
+            kind, reason = action
+            if kind == "CLOSE":
                 closed.append(self._close(pos, now, reason))
-        if closed or halted != was_halted:
+            elif kind == "BOOK":
+                self._book(pos, math.ceil(pos.lots / 2), now, reason)
+                changed = True
+            else:                                   # T1 on one lot: the stop is at breakeven
+                self.state.release_stop(pos.cand.candidate_id)
+                if pos.idea and self.ideas:
+                    self.ideas.note(pos.idea, reason, now)
+                changed = True
+        if closed or changed or halted != was_halted:
             self._save(now)
         self.state.unrealized = sum(self._mark(p) for p in self.broker.open)
         return closed
 
+    def exit_action(self, pos: Position, now: datetime, spot: float | None, flat: bool) -> tuple[str, str] | None:
+        """What to do with one position (real or shadow) now: ("CLOSE" | "BOOK" | "T1", reason) or
+        None. A position with a Trade Card is managed by it (desk.card.manage: the thesis stop, the
+        backstop, T1, the trail, T2, the time limit); one without (the grid's) by the playbook."""
+        if pos.card:
+            if flat:
+                return "CLOSE", "time: forced flat"
+            return manage(pos.card, pos.lots, pos.mtm(self.quote), spot, (now - pos.opened_at).total_seconds() / 60)
+        reason = self.exit_reason(pos, now, spot, flat)
+        return ("CLOSE", reason) if reason else None
+
     def exit_reason(self, pos: Position, now: datetime, spot: float | None, flat: bool) -> str | None:
-        """The playbook's exit rules for one position (real or shadow), or None to hold."""
+        """The playbook's exit rules for a position without a Trade Card, or None to hold."""
         short_delta = self._short_delta(pos, now, spot) if pos.cand.strategy == "S1" else None
         return exit_signal(pos, self.quote, now, force_flat=flat, short_strike_delta=short_delta,
                            trend_invalidated=self._trend_invalidated(pos), spot=spot)
+
+    def _book(self, pos: Position, lots: int, now: datetime, reason: str) -> Position:
+        """Book part of a position at T1: realised now, the rest runs with its stop at breakeven."""
+        part = self.broker.reduce(pos, lots, now, reason)
+        self.state.record_partial(pos.cand.candidate_id, part.pnl, pos.lots / (pos.lots + lots))
+        pos.card["lots"] = pos.lots
+        if pos.idea and self.ideas:
+            self.ideas.note(pos.idea, f"{reason}: booked {lots} lots, net {part.pnl:.2f}; {pos.lots} run", now)
+        log.info("BOOK %s x%d (%s) net %.0f, %d lots run", pos.cand.candidate_id, lots, reason, part.pnl, pos.lots)
+        if self.journal_dir:
+            self._journal_trade(part)
+        return part
 
     def _short_delta(self, pos: Position, now: datetime, spot: float | None) -> float | None:
         """Largest |delta| of the short legs, solved locally from the live quote."""
@@ -610,7 +820,7 @@ class Desk:
     def _trend_invalidated(self, pos: Position) -> bool:
         """A directional trade's trend is gone: two consecutive labels against it, so one
         noisy minute does not close it."""
-        if pos.cand.strategy not in ("S3", "S7") or len(self.trends) < self.trends.maxlen:
+        if pos.cand.strategy not in ("S3", "S6", "S7") or len(self.trends) < self.trends.maxlen:
             return False
         against = ("DOWN", "STRONG_DOWN", "RANGE") if pos.cand.direction == "BULL" else ("UP", "STRONG_UP", "RANGE")
         return all(t.value in against for t in self.trends)

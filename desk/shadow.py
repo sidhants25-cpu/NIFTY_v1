@@ -4,8 +4,8 @@ Every idea that arms gets a virtual entry at the prices the paper broker would h
 (asks for buys, bids for sells, plus slippage), at its full lots, whether or not the head
 trader takes it. The grid's top tradeable candidate gets the same at every head-trader
 request. Each one is then followed every minute (desk.runner.Desk.track_ideas) until the
-idea's invalidation or target holds, a playbook exit rule fires (the same rules as a real
-position, S3/S7 with the one-SD profit level for ideas and grid alike), or the flat.
+idea's invalidation or target holds, its exits fire (an idea's by its Trade Card, as a real
+position: the thesis stop, T1 and the trail, the time limit; the grid's by the playbook), or the flat.
 P&L is net of round-trip charges, like everything else on the desk.
 
 Trades live in the desk database (table shadow), so a restart resumes them.
@@ -49,7 +49,9 @@ class ShadowTrade:
     reason: str | None = None
     exit: dict[str, float] = field(default_factory=dict)
     gross: float | None = None
-    pnl: float | None = None              # net of every charge, once closed
+    pnl: float | None = None              # net of every charge, once closed (booked part included)
+    card: dict | None = None              # an idea's Trade Card, with its live state
+    booked: float = 0.0                   # net P&L of the part booked at T1
 
     def summary(self) -> dict:
         out = {"id": self.id, "opened": self.opened[11:16], "lots": self.lots}
@@ -91,13 +93,14 @@ class ShadowBook:
 
     def position(self, t: ShadowTrade) -> Position:
         pos = Position(candidate_from_dict(t.cand), t.lots, datetime.fromisoformat(t.opened), t.entry,
-                       t.entry_costs, self.costs, own_target=t.own_target, target_pnl=t.target_pnl)
+                       t.entry_costs, self.costs, own_target=t.own_target, target_pnl=t.target_pnl, card=t.card)
         if t.mtm is not None:
             pos.last_mtm = t.mtm
         return pos
 
     def open(self, src: str, ref: str, cand: Candidate, now: datetime, *, inval: list[dict] = (),
-             target: list[dict] = (), own_target: bool = False, target_pnl: float | None = None) -> ShadowTrade | None:
+             target: list[dict] = (), own_target: bool = False, target_pnl: float | None = None,
+             card: dict | None = None) -> ShadowTrade | None:
         """A virtual entry at the live quotes; None if the same ref is already open or a leg has
         no two-sided quote."""
         if cand.lots < 1 or any(t.ref == ref for t in self.open_trades()):
@@ -108,20 +111,20 @@ class ShadowBook:
         with self._lock:
             t = ShadowTrade(f"v{len(self.all()) + 1}", src, ref, asdict(cand), cand.lots,
                             now.isoformat(timespec="seconds"), pos.entry, round(pos.entry_costs, 2),
-                            own_target, target_pnl, list(inval), list(target))
+                            own_target, target_pnl, list(inval), list(target), card=dict(card) if card else None)
             self._save(t)
         return t
 
-    def update(self, now: datetime, values: dict, exit_reason: Callable[[Position], str | None],
+    def update(self, now: datetime, values: dict, exit_action: Callable[[Position], tuple[str, str] | None],
                flat: bool) -> list[ShadowTrade]:
-        """Advance every open trade by one snapshot; return the ones closed. `exit_reason` is the
-        desk's playbook check for a position (desk.runner.Desk.exit_reason)."""
+        """Advance every open trade by one snapshot; return the ones closed. `exit_action` is the
+        desk's exit check for a position (desk.runner.Desk.exit_action)."""
         closed = []
         for t in self.open_trades():
             pos = self.position(t)
             quoted = pos.quoted(self.quote)
             if quoted:
-                t.mtm = round(pos.mtm(self.quote), 2)
+                t.mtm = round(pos.mtm(self.quote) + t.booked, 2)
             reason = None
             for part in ("inval", "target"):
                 holds, rows = conditions(getattr(t, part), values)
@@ -129,15 +132,23 @@ class ShadowBook:
                     t.hold[part] = t.hold[part] + 1 if holds else 0
                 if t.hold[part] >= self.arm_min and reason is None:
                     reason = "idea invalidation holds" if part == "inval" else "idea target holds"
+            action = ("CLOSE", reason) if reason else None
             if quoted or flat:
-                reason = exit_reason(pos) if flat else reason or exit_reason(pos)
-            if reason and quoted:
+                action = exit_action(pos) if flat else action or exit_action(pos)
+            if action and quoted:
+                kind, why = action
                 b = self._broker()
                 b.open.append(pos)
-                b.exit(pos, now, reason)
-                t.closed, t.reason, t.exit = now.isoformat(timespec="seconds"), reason, pos.exit
-                t.gross, t.pnl, t.mtm = round(pos.gross_pnl, 2), round(pos.pnl, 2), None
-                closed.append(t)
+                if kind == "BOOK":
+                    part = b.reduce(pos, -(-pos.lots // 2), now, why)
+                    t.booked = round(t.booked + part.pnl, 2)
+                    t.lots, t.entry_costs = pos.lots, round(pos.entry_costs, 2)
+                elif kind == "CLOSE":
+                    b.exit(pos, now, why)
+                    t.closed, t.reason, t.exit = now.isoformat(timespec="seconds"), why, pos.exit
+                    t.gross, t.pnl, t.mtm = round(pos.gross_pnl, 2), round(pos.pnl + t.booked, 2), None
+                    closed.append(t)
+            t.card = pos.card
             self._save(t)
         return closed
 

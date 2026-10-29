@@ -37,6 +37,7 @@ STRATEGY_NAMES = {
     "S3": "Debit spread",
     "S4": "Credit spread",
     "S5": "Long straddle/strangle",
+    "S6": "Long call/put",
     "S7": "Opening-range breakout debit spread",
 }
 
@@ -82,6 +83,7 @@ class Candidate:
     score: float = 0.0
     rejected: list[str] = field(default_factory=list)
     today: dict | None = None            # by the force-flat time (`intraday`); None after it
+    card: dict | None = None             # its Trade Card (desk.card), per lot, for an idea's candidate
 
     def table_row(self) -> dict:
         """Flat row for the head-trader packet. Expiry-only figures carry an expiry_ prefix so no
@@ -196,13 +198,12 @@ class Context:
     t_years: float              # time to expiry
     atm_iv: float               # decimal
     lot_size: int
-    max_loss_per_trade: float   # rupees
-    max_lots: int
+    max_loss_per_trade: float   # rupees: the expiry worst case one trade may carry (risk.max_expiry_loss_per_trade)
+    max_lots: int               # 1: candidates and ideas are priced per lot; the head trader picks 1, 2 or 3
     max_spread_pct: float = 2.0     # a leg passes if within this % of mid ...
     max_spread_ticks: int = 2       # ... or within this many ticks (cheap wings)
     tick_size: float = 0.05
     min_oi: float = 50_000
-    half_size: bool = False
     # Intraday: the forward the IVs were solved on, years to expiry at the force-flat time,
     # trading-session fraction of a year left until it (for the spot distribution), its HH:MM.
     forward: float | None = None
@@ -229,8 +230,6 @@ def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
 
     # Size by worst-case loss, including costs for that size.
     lots = min(ctx.max_lots, int(ctx.max_loss_per_trade // (unit_max_loss * ctx.lot_size)))
-    if ctx.half_size and lots > 1:
-        lots //= 2      # never below 1 lot: halving must not lose a trade that fits the full limit
     while lots > 0 and (unit_max_loss * ctx.lot_size * lots
                         + round_trip_costs(legs, ctx.lot_size * lots, costs)) > ctx.max_loss_per_trade:
         lots -= 1
@@ -258,7 +257,7 @@ def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
     if not cand.liquidity_ok:
         cand.rejected.append(f"illiquid leg (spread {worst_spread:.2f}% / OI floor)")
     if lots < 1:
-        cand.rejected.append("1 lot exceeds max loss per trade")
+        cand.rejected.append("1 lot's expiry worst case exceeds the per-trade cap")
     if cand.max_profit is not None and cand.max_profit <= 0:
         cand.rejected.append("no profit after costs")
 
@@ -424,8 +423,7 @@ def generate(allowed: list[str], chain: pd.DataFrame, expiry: str, ctx: Context,
     for s in allowed:
         group = []
         for c in (x for x in built if x.strategy == s):
-            local = Context(**{**ctx.__dict__, "half_size": ctx.half_size or s == "S7"})
-            evaluate(c, local, costs)
+            evaluate(c, ctx, costs)
             if c.min_reward_risk and c.reward_risk < c.min_reward_risk:
                 c.rejected.append(f"reward:risk below {c.min_reward_risk}")
             group.append(c)

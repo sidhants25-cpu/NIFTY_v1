@@ -64,7 +64,7 @@ def test_pending_shows_the_desk_view(desk_dir, capsys):
 
 def test_decide_with_invalidation_conditions(desk_dir, capsys):
     mesh_request(desk_dir)
-    args = ["decide", "r1", "--action", "ENTER", "--idea", IID, "--size", "FULL", "--thesis", "Puts hold.",
+    args = ["decide", "r1", "--action", "ENTER", "--idea", IID, "--size", "ONE", "--thesis", "Puts hold.",
             "--invalidation", "Spot under the put wall."]
     assert tr.main(args + ["--inval", "PX.SPOT < 25300"]) == 1                 # not a number in the packet
     assert "REJECTED" in capsys.readouterr().out
@@ -73,6 +73,17 @@ def test_decide_with_invalidation_conditions(desk_dir, capsys):
     assert tr.main(args + ["--inval", "PX.SPOT < OC.PUT_WALLS.PUT_WALL_1; VOL.VIX > 13.2"]) == 0
     d = json.loads((desk_dir / "decisions" / "r1.json").read_text())
     assert d["inval"][0] == {"feature": "PX.SPOT", "op": "<", "threshold": "OC.PUT_WALLS.PUT_WALL_1"}
+
+
+def test_decide_approves_the_trade_managers_recs(desk_dir, capsys):
+    req = mesh_request(desk_dir)
+    req["packet"]["RECS"] = [{"id": "r2", "position": CID, "action": "EXIT", "why": "Breadth rolled over."}]
+    (desk_dir / "requests" / "r1.json").write_text(json.dumps(req))
+    args = ["decide", "r1", "--action", "NO_TRADE", "--thesis", "Out of the fade.", "--invalidation", "n/a"]
+    assert tr.main(args + ["--approve", "r3"]) == 1
+    assert "no such recommendation in this round: r3" in capsys.readouterr().out
+    assert tr.main(args + ["--approve", "r2"]) == 0
+    assert json.loads((desk_dir / "decisions" / "r1.json").read_text())["approve"] == ["r2"]
 
 
 def test_orders_are_checked_and_posted(desk_dir, capsys):
