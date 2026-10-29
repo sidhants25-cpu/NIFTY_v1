@@ -10,7 +10,7 @@ from desk.agents.mesh import Mesh
 from desk.agents.schemas import StrategistReply
 from desk.agents.validator import AgentOutputError, flatten, validate
 from desk.board import Board
-from desk.ideas import IdeaBook, build, conditions, spec_error
+from desk.ideas import IdeaBook, build, conditions, own_target, spec_error
 from desk.paper import Position, exit_signal
 from desk.shadow import ShadowBook
 from desk.strategies import Context, candidate_from_dict, load_costs, make_leg
@@ -110,6 +110,55 @@ def test_spec_shape_is_checked_before_any_strike(costs):
         == "S5 buys one call and one put"
 
 
+def test_s6_buys_one_call_or_one_put_on_the_ideas_side(costs):
+    call = spec("S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)])
+    assert spec_error(call) is None
+    assert spec_error(spec("S6", "BEAR", [("BUY", "PE", "OC.ATM_STRIKE", 0)])) is None
+    assert spec_error({**call, "direction": "BEAR"}) == "a BEAR S6 buys one PE and nothing else"
+    assert spec_error(spec("S6", "BULL", [("SELL", "CE", "OC.ATM_STRIKE", 0)])) == "a BULL S6 buys one CE and nothing else"
+    assert spec_error(spec("S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0), ("BUY", "CE", "OC.ATM_STRIKE", 1)])) \
+        == "a BULL S6 buys one CE and nothing else"                             # one leg only: S5 is the straddle
+    assert spec_error({**call, "direction": "LONG_VOL"}) == "S6 takes direction BULL or BEAR, not LONG_VOL"
+
+
+def test_s6_builds_within_two_strikes_of_atm_with_its_premium_exits(costs):
+    chain = synthetic_chain()
+    cand, why = build(spec("S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 2)]), chain, VALUES, ctx(), costs, "2026-11-03")
+    assert why is None and cand.candidate_id == "S6:2026-11-03:B25600CE" and cand.name == "Long call/put"
+    assert cand.max_profit is None and cand.max_loss <= 10000                    # risk is the premium; upside open
+    t = cand.today
+    premium = cand.legs[0].price * cand.lots * cand.lot_size
+    assert t["TARGET"] == round(0.5 * premium, 2) and t["STOP"] == round(-0.35 * premium, 2)
+    put, why = build(spec("S6", "BEAR", [("BUY", "PE", "PX.VWAP", 0)]), chain, VALUES, ctx(), costs, "2026-11-03")
+    assert why is None and put.candidate_id == "S6:2026-11-03:B25500PE" and put.direction == "BEAR"
+    far, why = build(spec("S6", "BULL", [("BUY", "CE", "OC.CALL_WALLS.CALL_WALL_1", 0)]), chain, VALUES, ctx(), costs,
+                     "2026-11-03")
+    assert far is None and why == "S6 buys within 2 strikes of OC.ATM_STRIKE (25500); 25700CE is 4 away"
+
+
+def test_s6_exits_premium_stop_target_and_time_stop(costs):
+    chain = synthetic_chain()
+    cand, _ = build(spec("S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)]), chain, VALUES, ctx(), costs, "2026-11-03")
+    key = cand.legs[0].instrument_key
+    pos = Position(cand, cand.lots, NOW, {key: cand.legs[0].price}, 0.0)
+    paid = cand.legs[0].price
+
+    def at_price(px):
+        return lambda k: (px, px)
+    assert exit_signal(pos, at_price(paid * 1.2), at("11:10"), False) is None
+    assert exit_signal(pos, at_price(paid * 1.51), at("11:10"), False) == "target"
+    assert exit_signal(pos, at_price(paid * 0.64), at("11:10"), False) == "stop: loss vs debit"
+    assert exit_signal(pos, at_price(paid * 0.9), at("11:29"), False) is None
+    assert exit_signal(pos, at_price(paid * 0.9), at("11:30"), False) == "time stop: 30 min without progress"
+    assert exit_signal(pos, at_price(paid * 1.1), at("11:45"), False) is None   # in profit: no time stop
+    # With target conditions of its own the idea's target replaces the +50% (the desk checks them).
+    assert not own_target("S6", spec("S6")) and own_target("S6", spec("S6", target=[{"x": 1}]))
+    assert own_target("S3", spec()) and not own_target("S5", spec("S5", target=[{"x": 1}]))
+    pos.own_target = True
+    assert exit_signal(pos, at_price(paid * 1.51), at("11:10"), False) is None
+    assert exit_signal(pos, at_price(paid * 0.64), at("11:10"), False) == "stop: loss vs debit"
+
+
 def test_the_strategists_reply_is_validated_like_every_reply():
     packet = {**MARKET, "PLAN_LEVELS": {"LEVELS": [["S1", 25400.0]]}}
     reply = {"conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "Writers defend PUT_WALL_1.",
@@ -126,6 +175,13 @@ def test_the_strategists_reply_is_validated_like_every_reply():
                      ({"invalidation": []}, "schema")):
         with pytest.raises(AgentOutputError, match=err):
             validate({**reply, "idea": {**reply["idea"], **bad}}, StrategistReply, packet)
+
+
+def test_a_one_leg_s6_idea_passes_the_schema():
+    packet = {**MARKET, "PLAN_LEVELS": {"LEVELS": [["S1", 25400.0]]}}
+    idea = {**IDEA, "family": "S6", "direction": "BULL", "legs": [{**IDEA["legs"][0], "action": "BUY", "side": "CE"}]}
+    out = validate({"conviction": "MED", "evidence": ["OC.PCR_OI"], "rationale": "r", "idea": idea}, StrategistReply, packet)
+    assert out.idea.family.value == "S6" and len(out.idea.legs) == 1
 
 
 def test_conditions_and_missing_values():

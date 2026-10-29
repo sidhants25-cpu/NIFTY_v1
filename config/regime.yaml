@@ -21,11 +21,12 @@ positioning:
   wall_window_em_mult: 2.0   # OI walls ranked only among strikes within spot +/- this x expected move
 
 # Strategy menu per (trend, vol). EVENT_RISK removes short-premium strategies.
+# S6 (a single bought call/put) comes only from strategist ideas; the grid does not build it.
 selection:
-  STRONG_UP:   {CHEAP: [S3, S7], FAIR: [S3, S7], RICH: [S4], EXPANDING: [S3]}
-  STRONG_DOWN: {CHEAP: [S3, S7], FAIR: [S3, S7], RICH: [S4], EXPANDING: [S3]}
-  UP:          {CHEAP: [S3], FAIR: [S3, S4], RICH: [S4], EXPANDING: []}
-  DOWN:        {CHEAP: [S3], FAIR: [S3, S4], RICH: [S4], EXPANDING: []}
+  STRONG_UP:   {CHEAP: [S3, S6, S7], FAIR: [S3, S6, S7], RICH: [S4], EXPANDING: [S3]}
+  STRONG_DOWN: {CHEAP: [S3, S6, S7], FAIR: [S3, S6, S7], RICH: [S4], EXPANDING: [S3]}
+  UP:          {CHEAP: [S3, S6], FAIR: [S3, S4, S6], RICH: [S4], EXPANDING: []}
+  DOWN:        {CHEAP: [S3, S6], FAIR: [S3, S4, S6], RICH: [S4], EXPANDING: []}
   RANGE:       {CHEAP: [S5], FAIR: [S1], RICH: [S1, S2], EXPANDING: []}
 short_premium: [S1, S2, S4]
 half_size_cells:             # (trend, vol) cells traded at half size

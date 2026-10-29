@@ -37,6 +37,7 @@ STRATEGY_NAMES = {
     "S3": "Debit spread",
     "S4": "Credit spread",
     "S5": "Long straddle/strangle",
+    "S6": "Long call/put",
     "S7": "Opening-range breakout debit spread",
 }
 

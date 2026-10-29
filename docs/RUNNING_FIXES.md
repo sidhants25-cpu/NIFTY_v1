@@ -63,32 +63,20 @@ stops, so hindsight): i2 +2,515 (+1,274 at 12:40), i6 +1,222, i7 +1,765.
 | N6 | **ADX is the desk's only trend gauge and it lags** | ADX_15M read 10–14 all morning, including a +110-point 30 minutes from 10:00. Every pass from 09:40 cites "drift, not trend" from ADX | Python publishes **intraday trend measures** next to ADX: move since the open in SD units, trend efficiency (net move ÷ path length), distance from VWAP in ATR units. Prompts note that ADX is slow early in the session |
 | N8 | **Watch wakes are not paced** | run5: 30 watch-fire events, 99 watches set, 45 replaced, about 23 dropped as duplicates. D2 paces conversation wakes, but a fired watch still wakes one agent at once | Batch watch fires into the next heartbeat unless the watch concerns an armed idea or an open position; cap each seat at about 3 live watches, with a minimum lifetime |
 
-## Decided: new strategy family S6 (to build)
+## Built: new strategy family S6
 
 | # | What | Detail |
 |---|---|---|
-| S6 | **Single long option, buying only.** Sidhant, 29 Oct: "only buying options, so call on uptrend and put on downtrend" | **Why:** the family list wasn't the constraint on 29 Oct (every view was expressible), but spreads are slow for an intraday move. i2's 2-lot spread made ₹11.8 per Nifty point; a near-the-money call bought ~10:20 would have caught most of the ~150-point move. Defined risk (max loss = premium + costs), so the risk gate already accepts it. **Shape:** one leg, BUY; BULL → CE, BEAR → PE. No selling, no straddle (that's S5). Strike anchored like the other families (`OC.ATM_STRIKE`, a level, `steps`) |
+| S6 | **Single long option, buying only.** Sidhant, 29 Oct: "only buying options, so call on uptrend and put on downtrend" | **Why:** spreads are slow for an intraday move. i2's 2-lot spread made ₹11.8 per Nifty point; a near-the-money call bought ~10:20 would have caught most of the ~150-point move. **Shape:** one leg, BUY; BULL → CE, BEAR → PE. No selling, no straddle (that's S5) |
 
-**Code it touches:** `schemas.Family` (+S6); `strategies.STRATEGY_NAMES` and `evaluate`
-(unbounded max profit is already handled for S5); `ideas.spec_error`, `_order`, `_strike_error`,
-`direction_for` (S6: BULL or BEAR, one leg, the side fixed by direction); `paper.EXIT_RULES`;
-`config/regime.yaml` selection matrix; the strategist and head-trader prompts (family list);
-`docs/STRATEGY_PLAYBOOK.md` (a new S6 section); tests. Whether the grid generator should also build
-S6 candidates for the shadow-book baseline is to be decided.
+Sidhant's decisions (built): stop at 35% of the premium lost, plus the idea's invalidation and the
+S3/S7 trend exit; target = the idea's target conditions, else +50% of the premium (partial
+booking waits for O2); time stop 30 minutes without profit; on the menu in UP/DOWN and
+STRONG_UP/STRONG_DOWN in CHEAP and FAIR vol, full size; strike within 2 listed strikes of
+`OC.ATM_STRIKE`; allowed on expiry day under the normal expiry-day cutoff; strategist ideas only
+(the grid and its shadow baseline do not build S6).
 
-**Decisions needed from Sidhant before building:**
-1. **Stop:** premium-based (e.g. exit at −30% to −40% of the premium paid?) and/or a spot level
-   (the idea's invalidation)?
-2. **Target:** the idea's target conditions, else a premium multiple (e.g. +50%?) or the one-SD
-   level like S3/S7? **Partial booking** once the position manager (O2) exists?
-3. **Time stop:** e.g. exit after N minutes without progress (S3 uses 60), given theta?
-4. **Regime cells:** which (trend, vol) cells allow S6? Suggested: UP and DOWN, STRONG_UP and
-   STRONG_DOWN, in CHEAP and FAIR vol (buying is costly in RICH or EXPANDING). Full or half size?
-5. **Strike:** ATM only, or allow 1–2 strikes in or out of the money (via `steps`)?
-6. **Expiry day:** allow it (fast decay and gamma), or push to the next weekly as the playbook
-   suggests?
-
-**Then:** in the next replay, compare S6 with the spreads the desk proposed on the same
+**Next:** in the next replay, compare S6 with the spreads the desk proposed on the same
 directional ideas (shadow book).
 
 ## Proposed: model calls, caching and speed

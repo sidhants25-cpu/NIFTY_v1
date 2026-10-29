@@ -218,6 +218,7 @@ class Family(str, Enum):
     S3 = "S3"
     S4 = "S4"
     S5 = "S5"
+    S6 = "S6"
     S7 = "S7"
 
 
@@ -251,8 +252,8 @@ class IdeaSpec(Strict):
     """A conditional trade idea (docs/TRADE_IDEAS_DESIGN.md). Feature ids and copied numbers only."""
     thesis: Thesis
     family: Family
-    direction: Direction = Field(description="S3/S4/S7: BULL or BEAR; S1/S2: NEUTRAL; S5: LONG_VOL")
-    legs: list[LegSpec] = Field(min_length=2, max_length=4)
+    direction: Direction = Field(description="S3/S4/S6/S7: BULL or BEAR; S1/S2: NEUTRAL; S5: LONG_VOL")
+    legs: list[LegSpec] = Field(min_length=1, max_length=4, description="S6: 1 leg; S3/S4/S5/S7: 2; S1/S2: 4")
     trigger: list[InvalCondition] = Field(default_factory=list, max_length=3,
                                           description="all must hold for 2 minutes to arm it; empty arms it at once")
     invalidation: list[InvalCondition] = Field(min_length=1, max_length=3,

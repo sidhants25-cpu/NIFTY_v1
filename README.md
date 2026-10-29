@@ -11,7 +11,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | Upstox v3 data layer (instrument master, REST, websocket feed, tick store) | done, unit-tested; not yet run against a live account |
 | Feature engine (indicators, Black-76 pricing/IV/greeks, PCR, max pain, OI walls, expected move, skew, basis, OI build-up, breadth) | done, 24 tests with hand-checked values |
 | Regime classifier (trend / vol / positioning + allowed strategies) | done, tested |
-| Strategy candidate engine (build, price, cost, size, score S1–S5, S7) | done, tested |
+| Strategy candidate engine (build, price, cost, size, score S1–S7) | done, tested |
 | Risk gate (worst-case-of-all-positions vs daily stop, time windows, naked-short block, stale quotes) + paper broker + mechanical exits | done, tested |
 | DeepSeek analysts (direct calls to the OpenCode Go gateway) + Claude head trader (your interactive Claude Code session via file handoff and /desk-round), with validators that reject invented numbers/ids | done, tested with fake models; not yet run against the live APIs |
 | Live paper desk (`scripts/run_desk.py`): feed + 15-min decision cycles 09:30-14:30 + exit checks every 10 s + kill switches | done, tested end-to-end with stand-in models; first live paper session pending |
@@ -212,7 +212,7 @@ What the head trader can enter comes from the desk's own reasoning, not a delta 
 ([docs/TRADE_IDEAS_DESIGN.md](docs/TRADE_IDEAS_DESIGN.md)):
 
 - The **strategist** (DeepSeek, in the head trader's office with the desk lead) proposes at most
-  one idea per call: a thesis, a family (S1–S5, S7), legs anchored to price-level feature ids
+  one idea per call: a thesis, a family (S1–S7), legs anchored to price-level feature ids
   (`OC.CALL_WALLS.CALL_WALL_1`, `OC.ATM_STRIKE`, `PX.OR_HIGH`, `PLAN_LEVELS.LEVELS[0]`, …) plus a
   few listed strikes up or down, and trigger, invalidation and target conditions. It wakes at
   09:20, on a stance or scenario change, when its idea is rejected or dies, and on an order

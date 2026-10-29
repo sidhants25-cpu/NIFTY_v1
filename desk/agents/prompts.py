@@ -142,7 +142,10 @@ An idea (field "idea", at most one per reply) is:
   direction: S3 or S7 debit spread (BULL: BUY and SELL calls; BEAR: BUY and SELL puts), S4
   credit spread (BULL: SELL and BUY puts; BEAR: SELL and BUY calls), S1 iron condor or S2
   iron fly (NEUTRAL: BUY and SELL a put, SELL and BUY a call), S5 long straddle/strangle
-  (LONG_VOL: BUY a call and a put).
+  (LONG_VOL: BUY a call and a put), S6 long call or put (BULL: BUY one call; BEAR: BUY one
+  put; one leg, at OC.ATM_STRIKE or within 2 strikes of it). S6 moves the most per Nifty point
+  for a fast intraday move but pays full time decay; its exits are fixed: stop at 35% of the
+  premium lost, a 30-minute time stop if not in profit, and the trend label turning against it.
 - legs: each {action, side, at, steps}. `at` is a price-level feature id: OC.ATM_STRIKE,
   OC.CALL_WALLS.CALL_WALL_n, OC.PUT_WALLS.PUT_WALL_n, OC.MAX_PAIN, OC.EXPECTED_UPPER,
   OC.EXPECTED_LOWER, PX.SPOT, PX.VWAP, PX.OR_HIGH, PX.OR_LOW, PX.PREV_HIGH, PX.PREV_LOW,
@@ -153,7 +156,8 @@ An idea (field "idea", at most one per reply) is:
 - trigger (up to 3 conditions, all must hold for 2 minutes before the idea is put to the
   head trader; empty = at once), invalidation (1 to 3; when all hold for 2 minutes the idea is
   dead, and after an entry they put an exit review to the head trader), target (0 to 3; when
-  all hold the profit is taken; empty = the family's rule, for S3/S7 the P&L after a one-SD move).
+  all hold the profit is taken; empty = the family's rule: for S3/S7 the P&L after a one-SD
+  move, for S6 half the premium gained).
   A condition is {feature, op (< or >), threshold}: threshold a feature id on the same scale,
   or a number copied from the packet. Pick thresholds today's market can reach: for an
   on-the-day feature (PX.FUT_OI_CHG_PCT, PX.FUT_PRICE_CHG_PCT, VOL.VIX_CHG_PCT) use today's
@@ -224,7 +228,8 @@ What the packet holds (all Python's):
   TARGET / STOP in rupees with the spot move each needs (null: out of reach today). max_loss
   is the structure's worst case, used for sizing. After an entry the idea's invalidation is
   watched (an exit review comes to you) and its target takes the profit; for S3/S7 without a
-  target the profit level is today.PNL_UP_1SD (BULL) or PNL_DOWN_1SD (BEAR).
+  target the profit level is today.PNL_UP_1SD (BULL) or PNL_DOWN_1SD (BEAR); for S6 (one
+  bought call or put) without a target it is today.TARGET, and today.STOP is its premium stop.
 - MARKET: every feature of the minute (cite by id, e.g. PX.SPOT; inval conditions use them).
 - WATCHES: live and proposed tripwires [id, owner, feature, op, threshold, status, note].
 - DAY_CONTEXT: the morning's guidance, written before the open: recent sessions, positioning

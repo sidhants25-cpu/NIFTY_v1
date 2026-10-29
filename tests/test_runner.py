@@ -266,6 +266,8 @@ def test_trend_exit_needs_two_consecutive_minutes(inputs):
     assert not desk._trend_invalidated(pos)            # one minute against it
     desk.observe_regime(Trend.DOWN)
     assert desk._trend_invalidated(pos)
+    assert desk._trend_invalidated(SimpleNamespace(cand=SimpleNamespace(strategy="S6", direction="BULL")))
+    assert not desk._trend_invalidated(SimpleNamespace(cand=SimpleNamespace(strategy="S6", direction="BEAR")))
     ask(desk, inputs, set())
     assert len(desk.trends) == 2 and desk.trends[-1] == Trend.DOWN   # requests do not touch the per-minute view
 

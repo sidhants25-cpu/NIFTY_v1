@@ -1,6 +1,6 @@
 """Trade ideas: the strategist's conditional trades, built, priced and watched by Python.
 
-An idea (docs/TRADE_IDEAS_DESIGN.md) names a thesis, a family (S1-S5, S7), legs anchored to
+An idea (docs/TRADE_IDEAS_DESIGN.md) names a thesis, a family (S1-S7), legs anchored to
 price-level features (`at`, then `steps` listed strikes up or down), and trigger, invalidation
 and target conditions [feature, < or >, threshold]. The strategist only writes feature ids and
 copied numbers; Python does the rest:
@@ -49,6 +49,7 @@ PLAN_LEVEL = re.compile(r"^PLAN_LEVELS\.LEVELS\[(\d+)\]$")
 DEBIT_SPREADS = ("S3", "S7")
 MIN_DEBIT_RR = 1.5            # the grid's reward:risk floor for debit spreads (gen_debit_spreads)
 MIN_CONDOR_CREDIT = 0.25      # the grid's condor credit floor, as a share of the widest wing
+S6_MAX_STEPS_FROM_ATM = 2     # an S6 buys a strike at most this many listed strikes from OC.ATM_STRIKE
 
 DEFAULTS = {"max_live": 3, "max_per_day": None, "arm_min": 2, "min_pop_pct": 30.0}
 
@@ -126,6 +127,10 @@ def spec_error(spec: dict) -> str | None:
             return f"{fam} is a bought and a sold put plus a sold and a bought call"
     elif fam == "S5" and shape != [("CE", "BUY"), ("PE", "BUY")]:
         return "S5 buys one call and one put"
+    elif fam == "S6":
+        side = "CE" if d == "BULL" else "PE"
+        if shape != [(side, "BUY")]:
+            return f"a {d} S6 buys one {side} and nothing else"
     return None
 
 
@@ -137,6 +142,8 @@ def _order(family: str, legs: list[Leg]) -> list[Leg]:
         return sorted(legs, key=lambda l: l.action != "SELL")
     if family == "S5":
         return sorted(legs, key=lambda l: l.side != "CE")
+    if family == "S6":
+        return legs
     # S1/S2: bought put, sold put, sold call, bought call
     rank = {("PE", "BUY"): 0, ("PE", "SELL"): 1, ("CE", "SELL"): 2, ("CE", "BUY"): 3}
     return sorted(legs, key=lambda l: rank[(l.side, l.action)])
@@ -161,6 +168,13 @@ def _strike_error(family: str, direction: str, legs: list[Leg]) -> str | None:
     if family == "S5":
         return None if k[0] >= k[1] else f"a long strangle's call is at or above its put ({k[0]:.0f} / {k[1]:.0f})"
     return None
+
+
+def own_target(family: str, spec: dict) -> bool:
+    """Whether a trade from this idea takes the idea's profit rule in place of the family's:
+    S3/S7 always (their expiry max-value target is out of reach intraday), S6 when the idea
+    names target conditions (else the family's premium target)."""
+    return family in DEBIT_SPREADS or family == "S6" and bool(spec["target"])
 
 
 def profit_level(cand: Candidate) -> tuple[str, float | None]:
@@ -214,6 +228,14 @@ def build(spec: dict, chain: pd.DataFrame, values: dict, ctx: Context, costs: di
         i = near + int(l.get("steps") or 0)
         if not 0 <= i < len(strikes):
             return None, f"{l['at']} ({level}) moved {l.get('steps')} strikes is off the quoted chain"
+        if fam == "S6":
+            atm = anchor_value("OC.ATM_STRIKE", values)
+            if atm is None:
+                return None, "OC.ATM_STRIKE has no value now"
+            atm_i = min(range(len(strikes)), key=lambda j: abs(strikes[j] - atm))
+            if abs(i - atm_i) > S6_MAX_STEPS_FROM_ATM:
+                return None, (f"S6 buys within {S6_MAX_STEPS_FROM_ATM} strikes of OC.ATM_STRIKE ({atm:g}); "
+                              f"{strikes[i]:.0f}{l['side']} is {abs(i - atm_i)} away")
         leg = make_leg(chain, strikes[i], l["side"], l["action"])
         if leg is None:
             return None, f"no two-sided quote at {strikes[i]:.0f}{l['side']}"

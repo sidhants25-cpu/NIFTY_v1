@@ -86,11 +86,11 @@ Trend picks the row, volatility picks the column, and the cell is the list of st
 
 | Trend \\ Vol | CHEAP | FAIR | RICH | EXPANDING |
 | --- | --- | --- | --- | --- |
-| STRONG\_UP / STRONG\_DOWN | Debit spread, ORB | Debit spread, ORB | Credit spread | Debit spread (half size) |
-| UP / DOWN | Debit spread | Debit spread, credit spread | Credit spread | none |
+| STRONG\_UP / STRONG\_DOWN | Debit spread, long call/put, ORB | Debit spread, long call/put, ORB | Credit spread | Debit spread (half size) |
+| UP / DOWN | Debit spread, long call/put | Debit spread, credit spread, long call/put | Credit spread | none |
 | RANGE | Long straddle/strangle | Iron condor | Iron condor, iron fly | none |
 
-Strategy codes: S1 iron condor, S2 iron fly, S3 debit spread, S4 credit spread, S5 long straddle/strangle, S7 opening-range breakout. Directional strategies take their side from the trend: UP rows build bull spreads, DOWN rows build bear spreads.
+Strategy codes: S1 iron condor, S2 iron fly, S3 debit spread, S4 credit spread, S5 long straddle/strangle, S6 long call/put (strategist ideas only), S7 opening-range breakout. Directional strategies take their side from the trend: UP rows build bull spreads, DOWN rows build bear spreads.
 
 The logic is to buy options when they are cheap and sell them when they are rich, and to sell premium only when the market is not trending hard. EXPANDING vol only allows a trade in a strong trend, and then at half size.
 

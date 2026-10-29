@@ -30,7 +30,7 @@ from desk.agents.schemas import Action, Size
 from desk.agents.validator import flatten
 from desk.features import options as op
 from desk.files import atomic_write
-from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, profit_level
+from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, own_target, profit_level
 from desk.ideas import build as build_idea
 from desk.ideas import settings as idea_settings
 from desk.paper import PaperBroker, Position, exit_signal, valid_quote
@@ -240,8 +240,8 @@ class Desk:
     def _shadow_idea(self, idea, now: datetime) -> None:
         """An idea armed: its virtual entry, with the exits a real position from it would have."""
         cand = idea.candidate()
-        own = cand.strategy in DEBIT_SPREADS
-        level = profit_level(cand)[1] if own and not idea.spec["target"] else None
+        own = own_target(cand.strategy, idea.spec)
+        level = profit_level(cand)[1] if cand.strategy in DEBIT_SPREADS and not idea.spec["target"] else None
         t = self.shadow.open("IDEA", idea.id, cand, now, inval=frozen_conditions(idea.spec["invalidation"], idea.frozen),
                              target=frozen_conditions(idea.spec["target"], idea.frozen), own_target=own, target_pnl=level)
         if t:
@@ -417,11 +417,12 @@ class Desk:
     def _from_idea(self, pos: Position, iid: str, offered: Candidate, offered_lots: int, now: datetime) -> None:
         """The position takes its idea's profit rule: S3/S7 drop "65% of the expiry max profit"
         (out of reach intraday) for the idea's target conditions, or without any, its one-SD
-        profit level scaled to the lots held."""
+        profit level scaled to the lots held. S6 drops its premium target only for the idea's
+        target conditions."""
         idea = self.ideas.enter(iid, pos.cand.candidate_id, now)
         pos.idea = iid
+        pos.own_target = own_target(pos.cand.strategy, idea.spec)
         if pos.cand.strategy in DEBIT_SPREADS:
-            pos.own_target = True
             level = profit_level(offered)[1]
             if not idea.spec["target"] and level is not None:
                 pos.target_pnl = round(level / offered_lots * pos.lots, 2)
@@ -610,7 +611,7 @@ class Desk:
     def _trend_invalidated(self, pos: Position) -> bool:
         """A directional trade's trend is gone: two consecutive labels against it, so one
         noisy minute does not close it."""
-        if pos.cand.strategy not in ("S3", "S7") or len(self.trends) < self.trends.maxlen:
+        if pos.cand.strategy not in ("S3", "S6", "S7") or len(self.trends) < self.trends.maxlen:
             return False
         against = ("DOWN", "STRONG_DOWN", "RANGE") if pos.cand.direction == "BULL" else ("UP", "STRONG_UP", "RANGE")
         return all(t.value in against for t in self.trends)

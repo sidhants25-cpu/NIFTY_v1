@@ -107,9 +107,9 @@ The strategist's reply (`StrategistReply` in `desk/agents/schemas.py`) carries i
 ```
 
 - **thesis** is an enum: BREAKOUT_UP, BREAKOUT_DOWN, FADE_UP, FADE_DOWN, PIN, VOL_UP, VOL_DOWN. It describes the market view, so the lead and the shadow book can group ideas.
-- **family** is S1 to S5 or S7, and **direction** must match it: S3/S7/S4 are BULL or BEAR, S1/S2 NEUTRAL, S5 LONG_VOL.
+- **family** is S1 to S7, and **direction** must match it: S3/S4/S6/S7 are BULL or BEAR, S1/S2 NEUTRAL, S5 LONG_VOL.
 - **legs** anchor each strike to a feature id that resolves to a price level. The anchors are: OC.ATM_STRIKE, OC.CALL_WALLS.* and OC.PUT_WALLS.*, OC.MAX_PAIN, OC.EXPECTED_UPPER and OC.EXPECTED_LOWER, PX.SPOT, PX.VWAP, PX.OR_HIGH, PX.OR_LOW, PX.PREV_HIGH, PX.PREV_LOW, PX.PREV_CLOSE, the CPR levels (PX.CPR_PIVOT, PX.CPR_BC, PX.CPR_TC), and the morning plan's levels as `PLAN_LEVELS.LEVELS[i]`. `steps` is a signed integer from −5 to 5: Python snaps the anchor to the nearest listed strike for that side with a two-sided quote, then moves that many listed strikes up (+) or down (−).
-- The leg shape is checked against the family when the reply arrives: a debit spread (S3/S7) is a BUY and a SELL on calls for BULL or puts for BEAR; a credit spread (S4) is a SELL and a BUY on puts for BULL or calls for BEAR; S1/S2 are a bought and a sold put plus a sold and a bought call; S5 buys a call and a put. Strike order is checked when Python builds it.
+- The leg shape is checked against the family when the reply arrives: a debit spread (S3/S7) is a BUY and a SELL on calls for BULL or puts for BEAR; a credit spread (S4) is a SELL and a BUY on puts for BULL or calls for BEAR; S1/S2 are a bought and a sold put plus a sold and a bought call; S5 buys a call and a put; S6 buys one call (BULL) or one put (BEAR), within 2 strikes of `OC.ATM_STRIKE`. Strike order is checked when Python builds it.
 - **trigger**, **invalidation** and **target** each take up to three conditions, all of which must hold (AND). A condition is `{feature, op, threshold}` with op `<` or `>`, the same form as the head trader's `--inval`. The threshold is a numeric feature id on the same scale (the watches' same-scale check), or a number copied from the packet. An empty trigger means "arm now". **The invalidation needs at least one condition**: an idea with nothing that proves it wrong cannot be tracked or watched once entered.
 - **why** is at most 300 characters. **refs** lists the feature ids the case rests on.
 - **revises** names a rejected idea of its own this one revises (once per rejected idea). **replaces** names a live idea this one replaces; it is required when 3 ideas are already live.
@@ -191,8 +191,8 @@ Who closes what, for a real position entered from an idea:
 | Rule | Who | Notes |
 |---|---|---|
 | Kill switch, daily stop, flat at 15:15 | Python, automatic | unchanged |
-| Family stop (`EXIT_RULES`), S1 short-delta and short-strike stops, S3/S7 trend exit, 60-minute time stop | Python, automatic | unchanged, the hard backstop |
-| Family profit target (S1/S2/S4/S5) | Python, automatic | unchanged |
+| Family stop (`EXIT_RULES`), S1 short-delta and short-strike stops, S3/S6/S7 trend exit, time stop (S3/S7 60 minutes, S6 30) | Python, automatic | unchanged, the hard backstop |
+| Family profit target (S1/S2/S4/S5; S6 +50% of the premium) | Python, automatic | unchanged; an S6 idea with target conditions uses them instead |
 | S3/S7 profit target | Python, automatic | The rule "65% of the at-expiry max profit" cannot be reached intraday (open item 1 in PR #11). An idea with a target uses its target instead; an idea without one uses `today.PNL_UP_1SD` (BULL) or `PNL_DOWN_1SD` (BEAR), frozen at entry and scaled to the lots held, which the head trader sees before entering. |
 | The idea's target conditions | Python, automatic | held 2 snapshots; a profit-taking rule like the family targets |
 | The idea's invalidation | **Opus** | POSITION watches: an exit review is put to the head trader at once (not held by the gap), as `--inval` does now. Whether the thesis is broken is a judgment, so the head trader makes it. |

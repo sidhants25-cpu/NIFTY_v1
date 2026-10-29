@@ -29,6 +29,7 @@ EXIT_RULES = {
     "S3": {"basis": "debit", "target_of_max": 0.65, "stop": 0.5, "time_stop_min": 60},
     "S4": {"basis": "credit", "target": 0.45, "stop": 1.5},
     "S5": {"basis": "debit", "target": 0.40, "stop": 0.25},
+    "S6": {"basis": "debit", "target": 0.50, "stop": 0.35, "time_stop_min": 30},
     "S7": {"basis": "debit", "target_of_max": 0.65, "stop": 0.5, "time_stop_min": 60},
 }
 
@@ -50,7 +51,8 @@ class Position:
     pnl: float = 0.0                           # net of every charge
     last_mtm: float = 0.0                      # latest net MTM from a full set of two-sided quotes
     # Entered from a trade idea (desk.ideas): its id, and whether it brings its own profit rule in
-    # place of the family's (S3/S7: the idea's target conditions, or `target_pnl`, its one-SD level).
+    # place of the family's (S3/S7: the idea's target conditions, or `target_pnl`, its one-SD level;
+    # S6: the idea's target conditions when it has any).
     idea: str | None = None
     own_target: bool = False
     target_pnl: float | None = None
