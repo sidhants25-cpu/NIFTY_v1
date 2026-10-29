@@ -10,7 +10,7 @@ from desk.agents.mesh import Mesh
 from desk.agents.schemas import StrategistReply
 from desk.agents.validator import AgentOutputError, flatten, validate
 from desk.board import Board
-from desk.ideas import IdeaBook, build, conditions, own_target, spec_error
+from desk.ideas import MENU_SHAPES, IdeaBook, build, conditions, menu, own_target, spec_error
 from desk.paper import Position, exit_signal
 from desk.shadow import ShadowBook
 from desk.strategies import Context, candidate_from_dict, load_costs, make_leg
@@ -96,6 +96,20 @@ def test_build_rejections_carry_the_reason_and_pythons_numbers(costs):
     target = [{"feature": "PX.SPOT", "op": ">", "threshold": "PX.OR_HIGH"}]
     cand, ok = build({**far, "target": target}, chain, VALUES, c, costs, "2026-11-03", min_pop=None)
     assert ok is None and cand.strategy == "S4"
+
+
+def test_the_menu_prices_each_standard_shape_as_its_idea_would_be_built(costs):
+    chain = synthetic_chain()
+    rows = menu(chain, VALUES, ctx(), costs, "2026-11-03")
+    assert [(r["family"], r["direction"]) for r in rows] == [(f, d) for f, d, _ in MENU_SHAPES]
+    call = rows[0]
+    assert call["legs"] == [{"action": "BUY", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 0}]
+    # A row that passes is exactly the idea built from its legs; one that fails says why.
+    cand, why = build(spec("S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)]), chain, VALUES, ctx(), costs, "2026-11-03")
+    assert call["passes"] is True and call["max_loss"] == cand.max_loss and call["POP_PCT"] == cand.today["POP_PCT"]
+    assert rows[-1]["passes"].startswith("1 lot exceeds max loss per trade")      # the straddle does not fit
+    strict = menu(chain, VALUES, ctx(), costs, "2026-11-03", min_pop=99.0)
+    assert all(r["passes"].startswith("today.POP_PCT") for r in strict[:-1]) and "lots" not in strict[0]
 
 
 def test_spec_shape_is_checked_before_any_strike(costs):
@@ -544,6 +558,7 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
         built = desk.prepare(inputs)
         desk.track_ideas(built, inputs, 65, set(quotes))
         c.observe(built.market, inputs.now, desk.open_ids(), values=built.flat)
+        assert built.market["MENU"][0]["family"] == "S6"                      # priced with the ideas
         res = c.work(built.market, inputs.now)
         c.wait_strategist()                      # its idea is built at the next minute's snapshot
         if res.trigger:

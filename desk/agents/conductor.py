@@ -1108,12 +1108,17 @@ class Conductor:
         values = self._values(market)
         read_upto = self.board.get("read_upto", {})
         shown = self.board.last_n()
-        p = round_floats(section_packet(market, STRATEGIST))
+        # Slowest-changing first, so the model's prefix cache reaches past the prompt (run6: it
+        # stopped at 4,096 of ~10,700 tokens): the plan's levels, the day's plan with its live parts
+        # (level sides, today's ranges) last, the head trader's notes, the minute's market, the desk.
+        p: dict[str, Any] = {k: market[k] for k in ("PLAN_LEVELS",) if k in market}
         if self.day:
             ctx = self.day.context()
             if ctx:
-                p["DAY_CONTEXT"] = ctx
+                live = {k: ctx.pop(k) for k in ("lv", "today") if k in ctx}
+                p["DAY_CONTEXT"] = {**ctx, **live}
             p["HEAD_TRADER"] = self.day.trader_notes()
+        p.update(round_floats(section_packet(market, STRATEGIST)))
         p["IDEAS"] = round_floats(self._strategist_ideas())
         p["DESK"] = round_floats(self.mesh.lens(STRATEGIST, market, SECTIONS[STRATEGIST], wake=reasons, values=values,
                                                 seen=read_upto.get(STRATEGIST, 0)))

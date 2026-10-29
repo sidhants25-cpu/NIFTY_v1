@@ -92,8 +92,8 @@ prompt contradicted the shared rules.
 | ST1 | Own lane: `work` starts its call in the background and never waits for it | built |
 | ST2 | Mesh member: analyst reply + `bias` (stance on the tape for specialists, lead, head trader), hypotheses in its notebook, watches that wake it, 3 posts | built |
 | ST3 | Mistake causes: show which ideas were revised (IDEAS.DONE `revisable`); plain scale rule; drop a bad condition (a trigger or invalidation keeps at least one) or a stale revises/replaces instead of rejecting the reply; every agent sees what was dropped (DESK.DROPPED) | built |
-| ST4 | Ready-priced trades in its packet (3-4 standard shapes in the leaning direction, pass/fail) | next |
-| ST5 | Lighter, cache-friendly packet (brief DAY_CONTEXT, static first) and a shorter prompt around its one job | planned |
+| ST4 | MENU: the standard shapes at the money (S6, S3, S4 each way; S5) priced every minute exactly as an idea is built (`desk.ideas.menu`), with the numbers or the reason it would be rejected | built |
+| ST5 | Packet ordered slowest-changing first (plan levels, the day's plan with its live parts last, head trader, market, ideas, desk); prompt rewritten around its one job (read the desk, then: an idea, a setup to wait for with a watch, or nothing), MENU-first | built |
 
 ## Proposed: model calls, caching and speed
 

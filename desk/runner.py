@@ -32,6 +32,7 @@ from desk.features import options as op
 from desk.files import atomic_write
 from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, own_target, profit_level
 from desk.ideas import build as build_idea
+from desk.ideas import menu as idea_menu
 from desk.ideas import settings as idea_settings
 from desk.paper import PaperBroker, Position, exit_signal, valid_quote
 from desk.costs import order_charges
@@ -222,6 +223,9 @@ class Desk:
                 cand, issue = build_idea(idea.spec, built.chain, {**built.flat, **frozen}, ctx, self.costs,
                                          f"{x.expiry:%Y-%m-%d}", streamable, self.idea_cfg["min_pop_pct"])
                 self.ideas.built(idea.id, cand, issue, now, frozen=frozen)
+            # The strategist's MENU: the standard shapes priced now, as its ideas would be.
+            built.market["MENU"] = idea_menu(built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
+                                             streamable, self.idea_cfg["min_pop_pct"])
         events = self.ideas.evaluate(built.flat, now)
         for idea, ev in events:
             if ev == "ARMED" and self.shadow:

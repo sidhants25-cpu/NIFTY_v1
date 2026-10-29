@@ -265,6 +265,39 @@ def build(spec: dict, chain: pd.DataFrame, values: dict, ctx: Context, costs: di
     return cand, None
 
 
+# The strategist's MENU: standard shapes at the money, priced every minute exactly as an idea is
+# built, so it picks a shape that passes instead of guessing at the filters (run6: 5 of 8 ideas
+# could never be built). (family, direction, [(action, side, steps from OC.ATM_STRIKE)]).
+MENU_SHAPES = (
+    ("S6", "BULL", [("BUY", "CE", 0)]),
+    ("S6", "BEAR", [("BUY", "PE", 0)]),
+    ("S3", "BULL", [("BUY", "CE", 0), ("SELL", "CE", 4)]),
+    ("S3", "BEAR", [("BUY", "PE", 0), ("SELL", "PE", -4)]),
+    ("S4", "BULL", [("SELL", "PE", -2), ("BUY", "PE", -4)]),
+    ("S4", "BEAR", [("SELL", "CE", 2), ("BUY", "CE", 4)]),
+    ("S5", "LONG_VOL", [("BUY", "CE", 0), ("BUY", "PE", 0)]),
+)
+MENU_TODAY = ("POP_PCT", "PNL_PER_PT", "PNL_UP_1SD", "PNL_DOWN_1SD", "TARGET", "TARGET_MOVE_PTS")
+
+
+def menu(chain: pd.DataFrame, values: dict, ctx: Context, costs: dict, expiry: str,
+         streamable: set[str] | None = None, min_pop: float | None = None) -> list[dict]:
+    """MENU rows: each standard shape with its legs as an idea writes them, and either its numbers
+    (`passes`: true, with the family's target) or why Python would reject it now."""
+    rows = []
+    for fam, direction, legs in MENU_SHAPES:
+        spec = {"family": fam, "direction": direction, "target": [],
+                "legs": [{"action": a, "side": s, "at": "OC.ATM_STRIKE", "steps": n} for a, s, n in legs]}
+        cand, why = build(spec, chain, values, ctx, costs, expiry, streamable, min_pop)
+        row = {"family": fam, "direction": direction, "legs": spec["legs"], "passes": True if cand else why}
+        if cand:
+            t = cand.today or {}
+            row.update({"lots": cand.lots, "net_premium": cand.net_premium, "max_loss": cand.max_loss,
+                        **{k: t.get(k) for k in MENU_TODAY}})
+        rows.append(row)
+    return rows
+
+
 # --- conditions -------------------------------------------------------------------------
 
 def _threshold(thr: str, values: dict) -> float | None:

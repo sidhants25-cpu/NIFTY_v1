@@ -19,7 +19,7 @@ SECTIONS = {
     "devil": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "TOP_CANDIDATE", "DATA"],
     # Every domain's current features (anchors and conditions), not their history; plus DAY_CONTEXT,
     # the head trader's notes and IDEAS, which the conductor adds (desk.agents.conductor).
-    "strategist": ["PX", "OC", "VOL", "BR_SUMMARY", "EV", "REGIME", "PLAN_LEVELS", "DATA"],
+    "strategist": ["PLAN_LEVELS", "REGIME", "PX", "OC", "VOL", "BR_SUMMARY", "EV", "DATA", "MENU"],
 }
 
 # The view field that is each specialist's stance in its notebook and on the tape.
