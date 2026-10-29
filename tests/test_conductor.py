@@ -390,3 +390,15 @@ def test_the_strategist_can_answer_a_challenge_that_left_its_inbox(tmp_path):
     assert ch not in {m["id"] for th in p["DESK"].get("INBOX", []) for m in th.get("msgs", [])}
     assert f"{ch} vol" in p["IDEAS"]["LIVE"][0]["unanswered"]
     assert [m for m in c.board.messages() if m["f"] == "strategist" and m["k"] == "ANSWER" and m["re"] == ch]
+
+
+def test_an_objection_to_the_strategists_idea_wakes_it_at_once(tmp_path):
+    c, d, snaps, day = make(tmp_path)                                 # reply gap 3 minutes
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")                                   # the strategist proposes i1
+    thread = c.ideas.live()[0].thread
+    ch = c.board.post("vol", "CHALLENGE", "Short vol at a discount.", at("09:21"), to="strategist", re=thread)
+    woken = minute(c, snaps, day, "09:21").woken
+    assert woken["strategist"] == [f"OBJECTION {ch} from vol on your idea: answer it (ANSWER, re {ch})"]
+    c.board.post("price", "ASK", "Is the trigger still right?", at("09:22"), to="strategist")
+    assert "strategist" not in minute(c, snaps, day, "09:22").woken  # a plain question waits for the gap

@@ -357,10 +357,12 @@ class Conductor:
         for m in self.board.messages(after=seen):
             if m["f"] == STRATEGIST:
                 continue
-            if m["to"] == STRATEGIST and m["k"] in ("ASK", "CHALLENGE"):
+            # An objection to its own idea is answered at once, not after the reply gap: run5's
+            # head trader passed on i6 twice over vol's challenge m264 while it sat unanswered.
+            if m["thread"] in threads and (m["k"] == "CHALLENGE" or (m["f"] == "devil" and m["k"] == "CLAIM")):
+                out.append(f"OBJECTION {m['id']} from {m['f']} on your idea: answer it (ANSWER, re {m['id']})")
+            elif m["to"] == STRATEGIST and m["k"] in ("ASK", "CHALLENGE"):
                 out.append(f"{m['k']} {m['id']} from {m['f']}")
-            elif m["k"] == "CHALLENGE" and m["thread"] in threads:
-                out.append(f"CHALLENGE {m['id']} from {m['f']} on your idea")
             elif m["to"] == STRATEGIST and m["k"] == "ORDER" and m["say"].upper().startswith(("TASK", "IDEA", "RESET")):
                 out.append(f"{m['say'].split(':')[0].upper()} {m['id']} from {m['f']}")
         for fid, (old, new) in changes.items():
@@ -625,6 +627,10 @@ class Conductor:
         ideas = self._lead_ideas()
         if ideas:
             packet["IDEAS"] = ideas
+        ended = self._ideas_ended(self.board.get("last_lead"))
+        if ended:
+            # run5 09:30: the lead's brief still described i1 and i2 as live after both had ended.
+            packet["IDEAS_ENDED"] = ended
         ids = {t["thread"] for t in threads} | {m[0] for t in threads for m in t["msgs"]} | \
               {row[3] for row in tape.values() if row[3]} | self.mesh.idea_ids(ideas)
         self.board.put("last_lead", now.isoformat(timespec="seconds"))
@@ -993,7 +999,9 @@ class Conductor:
                    "max_loss": c["max_loss"], "reward_risk": c["reward_risk"], "costs": c["costs"],
                    "legs": [f"{l['action']} {l['strike']:.0f}{l['side']} @{l['price']:.2f}" for l in c["legs"]],
                    "today": c["today"]},
-               "issue": idea.issue, "shadow": idea.shadow}
+               "issue": idea.issue, "shadow": idea.shadow,
+               # Wall anchors fixed at the strikes the idea was first built on (desk.ideas.freeze).
+               "walls": idea.frozen or None}
         return {k: v for k, v in row.items() if v is not None and v != []}
 
     def _strategist_ideas(self) -> dict:
@@ -1019,6 +1027,14 @@ class Conductor:
                    "shadow": i.shadow}
             out.append({k: v for k, v in row.items() if v not in (None, [])})
         return out
+
+    def _ideas_ended(self, since: str | None) -> list[list]:
+        """Ideas rejected, killed or dead since `since` (the lead's last run): [id, status, HH:MM, why]."""
+        if self.ideas is None:
+            return []
+        after = since[11:16] if since else ""
+        return [[i.id, i.status, i.history[-1][0], (i.reject or i.history[-1][2])[:160]]
+                for i in self.ideas.all() if i.status in ("REJECTED", "DEAD") and i.history and i.history[-1][0] >= after]
 
     def _run_strategist(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
         """The strategist's call: its read, then kills, at most one new idea (posted as an IDEA on

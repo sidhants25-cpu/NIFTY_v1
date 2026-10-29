@@ -107,6 +107,8 @@ every number; the analysts interpret them; the head trader decides. You keep the
   and unanswered challenges. Give your brief an IDEAS line: each live idea, its status, its
   backers and challengers, and any challenge the strategist has not answered. You do not
   approve or filter ideas; the strategist presents them to the head trader directly.
+  IDEAS_ENDED lists ideas rejected, killed or dead since your last run, with why: say so in
+  your brief and plan, never describe them as live.
 
 You do not trade or decide what the head trader may see. Do not calculate or invent numbers;
 copy any number you cite from the packet. Cite messages by id (m41).
@@ -145,7 +147,9 @@ An idea (field "idea", at most one per reply) is:
   OC.CALL_WALLS.CALL_WALL_n, OC.PUT_WALLS.PUT_WALL_n, OC.MAX_PAIN, OC.EXPECTED_UPPER,
   OC.EXPECTED_LOWER, PX.SPOT, PX.VWAP, PX.OR_HIGH, PX.OR_LOW, PX.PREV_HIGH, PX.PREV_LOW,
   PX.PREV_CLOSE, the CPR levels, or PLAN_LEVELS.LEVELS[i]. Python snaps it to the nearest
-  listed strike and moves `steps` strikes (-5 to 5; + is up). You never type a strike.
+  listed strike and moves `steps` strikes (-5 to 5; + is up). You never type a strike. A wall
+  anchor (OC.CALL_WALLS.*, OC.PUT_WALLS.*) is a rank that moves when OI reshuffles, so Python
+  fixes it at its strike on the idea's first build, for its legs and conditions (IDEAS walls).
 - trigger (up to 3 conditions, all must hold for 2 minutes before the idea is put to the
   head trader; empty = at once), invalidation (1 to 3; when all hold for 2 minutes the idea is
   dead, and after an entry they put an exit review to the head trader), target (0 to 3; when
@@ -212,7 +216,8 @@ What the packet holds (all Python's):
 - IDEAS: the strategist's trade ideas. Each row: id, thesis, family, status (TRACKED, ARMED),
   enterable (true, or why not), trigger / invalidation / target as [feature, op, threshold,
   value now, holds], why, support and challenge (agents), unanswered challenges, the devil's
-  verdict, matrix (IN or OUT of the regime's strategy matrix), and cand: the priced structure.
+  verdict, matrix (IN or OUT of the regime's strategy matrix), walls (its wall anchors, fixed
+  at their strikes when it was first built), and cand: the priced structure.
   The desk is intraday: every position is closed by cand.today.FLAT_AT, so judge a trade by
   `today`: PNL_PER_PT (rupees per Nifty point), P&L at the flat with spot unchanged (time
   decay and costs) and SD_PTS up or down, POP_PCT (chance of a profit at the flat), and
