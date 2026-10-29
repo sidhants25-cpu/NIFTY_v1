@@ -18,8 +18,11 @@ Every minute, after the snapshot, `observe` (Python only, never waits on a model
      or died, on a head-trader order or a question or challenge addressed to it, and (in
      `work`) after specialist reads that changed a stance; never after the entry cutoff
 Then `work` (the model calls; the desk runs it whenever the previous one has finished):
-     queued specialists run in parallel; then the strategist; then the desk lead summarises,
-     settles threads, briefs the head trader (with an IDEAS line) and may escalate.
+     queued specialists run in parallel; then the desk lead summarises, settles threads,
+     briefs the head trader (with an IDEAS line) and may escalate. The strategist runs in its
+     own lane: `work` starts its call in the background and never waits for it (its calls are
+     the desk's longest, 1-3 minutes); reasons that arrive while it is busy wait for its next
+     call, and its finished call makes the lead due so the next brief picks up a new idea.
      Pacing keeps the talk behind the market, not ahead of it: conversation wakes (CONVERSATION)
      wait for the agent's `reply_gap_min` and are answered together; the lead runs at most every
      `lead_every_min` (at once for a watch, and before a request when there is news) and chases
@@ -50,7 +53,7 @@ import math
 import os
 import threading
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -162,6 +165,10 @@ class Conductor:
         self._lock = threading.Lock()          # pending reasons, queued wakes, challenge
         self._run_lock = threading.Lock()      # one specialist run at a time (minute work vs a request's refresh)
         self._kv_lock = threading.Lock()       # read-modify-write of board kv values shared across threads
+        # The strategist's lane: one call at a time, in the background, so `work` never waits on it.
+        self._strat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="strategist")
+        self._strat_job: Future | None = None
+        self._strat_done: dict | str | None = None     # a finished call's reply, for the next TickResult
         # Wakes queued by `observe` for the next `work`, with the label changes behind them.
         self._wakes: dict[str, list[str]] = {}
         self._strat_wake: list[str] = []
@@ -198,6 +205,11 @@ class Conductor:
     def _since(self) -> list[str]:
         return self.board.get("since", [])
 
+    def _kv_merge(self, key: str, updates: dict) -> None:
+        """Merge into a dict on the board (per-agent bookkeeping written from several threads)."""
+        with self._kv_lock:
+            self.board.put(key, {**self.board.get(key, {}), **updates})
+
     def _note_since(self, line: str) -> None:
         with self._kv_lock:
             self.board.put("since", (self._since() + [line])[-20:])
@@ -220,8 +232,43 @@ class Conductor:
         """One minute of the desk in one call: observe, then work."""
         fired = self.observe(market, now, open_ids, quiet).fired
         out = self.work(market, now)
+        self.wait_strategist()
+        out.strategist = out.strategist if out.strategist is not None else self._take_strategist()
         out.fired = fired
         return out
+
+    # --- the strategist's lane -------------------------------------------------------------------
+
+    @property
+    def strategist_busy(self) -> bool:
+        """A strategist call is running (a replay in lockstep can wait on it: `wait_strategist`)."""
+        job = self._strat_job
+        return job is not None and not job.done()
+
+    def wait_strategist(self, timeout: float | None = None) -> None:
+        """Wait for the strategist's running call, if any (a minute in one call, tests, a replay)."""
+        job = self._strat_job
+        if job is not None:
+            job.result(timeout)
+
+    def _take_strategist(self) -> dict | str | None:
+        with self._lock:
+            done, self._strat_done = self._strat_done, None
+        return done
+
+    def _strategist_lane(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
+        """One strategist call in the background. Reasons queued again while it ran and already
+        answered by it are dropped; the lead is due so its next brief sees a new idea."""
+        try:
+            rep = self._run_strategist(market, now, reasons)
+        except Exception as exc:              # never lose the lane to one bad call
+            log.exception("strategist call failed")
+            rep = f"ABSTAIN: {exc}"
+        with self._lock:
+            self._strat_wake = [r for r in self._strat_wake if r not in reasons]
+            self._strat_done = rep
+        self.board.put("lead_due", True)
+        return rep
 
     def observe(self, market: dict, now: datetime, open_ids: set[str] = frozenset(), quiet: bool = False,
                 values: dict | None = None) -> TickResult:
@@ -394,21 +441,23 @@ class Conductor:
             strat_wake += [f"STANCE {s} {before[s]} -> {after.get(s)}" for s in SPECIALISTS
                            if isinstance(out.reviews.get(s), dict) and before.get(s) and after.get(s) != before[s]]
         strat_wake = self._paced(STRATEGIST, strat_wake, now)
-        if out.reviews or strat_wake:
+        if strat_wake and self.strategist_busy:
+            # Its call is still running: these reasons wait for its next one, nothing waits on it.
+            with self._lock:
+                self._strat_wake += [r for r in strat_wake if r not in self._strat_wake]
+            strat_wake = []
+        if out.reviews:
             self.board.put("lead_due", True)
         run_lead = bool(lead_wake) or (self.board.get("lead_due") and
                                        self._lead_age(now) >= timedelta(minutes=self.cfg.lead_every_min))
-        # The strategist and the lead both read the specialists' new reads; they run side by side.
-        # The lead's next brief (at the latest just before a request) picks up a new idea.
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            strat = pool.submit(self._run_strategist, market, now, strat_wake) if strat_wake else None
-            lead = pool.submit(self._run_lead, market, now, lead_wake) if run_lead else None
-            if strat:
-                out.woken[STRATEGIST] = strat_wake
-                out.strategist = strat.result()
-            out.lead = lead.result() if lead else None
-        if strat and lead:
-            self.board.put("lead_due", True)          # the lead ran without the strategist's reply
+        # The strategist reads the specialists' new reads in its own lane; the lead's next brief
+        # (at the latest just before a request) picks up its idea.
+        out.strategist = self._take_strategist()
+        if strat_wake:
+            out.woken[STRATEGIST] = strat_wake
+            self._kv_merge("tried", {STRATEGIST: now.isoformat(timespec="seconds")})    # its pacing starts now
+            self._strat_job = self._strat_pool.submit(self._strategist_lane, market, now, strat_wake)
+        out.lead = self._run_lead(market, now, lead_wake) if run_lead else None
         out.trigger = self._trigger(now, changes, out.lead)
         return out
 
@@ -532,8 +581,7 @@ class Conductor:
         roles = [s for s in SPECIALISTS if wakes.get(s)]
         if not roles:
             return {}
-        tried = self.board.get("tried", {})
-        self.board.put("tried", {**tried, **{r: now.isoformat(timespec="seconds") for r in roles}})
+        self._kv_merge("tried", {r: now.isoformat(timespec="seconds") for r in roles})
         read_upto = self.board.get("read_upto", {})
         shown = self.board.last_n()
         packets = {}
@@ -566,7 +614,7 @@ class Conductor:
         # Only an accepted reply marks the board read: an agent that abstained is woken again
         # by the questions it was shown and did not answer.
         answered = [r for r in roles if isinstance(views[r], dict)]
-        self.board.put("read_upto", {**self.board.get("read_upto", {}), **{r: shown for r in answered}})
+        self._kv_merge("read_upto", {r: shown for r in answered})
         values = self._values(market)
         before_opening = not self.board.get("opening_opus")
         for r in roles:
@@ -1068,8 +1116,6 @@ class Conductor:
                 err = self.ideas.check_new(reply.idea.model_dump(mode="json"), STRATEGIST, reply.kill)
                 if err:
                     raise AgentOutputError(f"idea: {err}")
-        tried = self.board.get("tried", {})
-        self.board.put("tried", {**tried, STRATEGIST: now.isoformat(timespec="seconds")})
         try:
             rep = _ask(self.strategist_llm, f"{RULES}\n\n{STRATEGIST_ROLE}", p, StrategistReply, None,
                        message_ids=self.mesh.visible_ids(p["DESK"], p["IDEAS"]["LIVE"]), check=check,
@@ -1079,7 +1125,7 @@ class Conductor:
             log.warning("strategist abstained: %s", exc)
             self.mesh.record_abstain(STRATEGIST, str(exc), now)
             return f"ABSTAIN: {exc}"
-        self.board.put("read_upto", {**self.board.get("read_upto", {}), STRATEGIST: shown})
+        self._kv_merge("read_upto", {STRATEGIST: shown})
         for k in rep["kill"]:
             try:
                 self.ideas.kill(k, now, STRATEGIST)

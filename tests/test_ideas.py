@@ -515,6 +515,7 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
         desk.track_ideas(built, inputs, 65, set(quotes))
         c.observe(built.market, inputs.now, desk.open_ids(), values=built.flat)
         res = c.work(built.market, inputs.now)
+        c.wait_strategist()                      # its idea is built at the next minute's snapshot
         if res.trigger:
             outcome = desk.request(c, res.trigger, built, inputs, 65, set(quotes))
             if outcome.entered:

@@ -35,6 +35,7 @@ def test_strategist_heartbeat_restart_failure_and_guards(tmp_path):
     assert "HEARTBEAT" in c.observe(MARKET, at("09:21")).woken["strategist"]
     d.abstain.add("strategist")
     c.work(MARKET, at("09:21"))
+    c.wait_strategist()
     assert "strategist" not in c.observe(MARKET, at("09:22")).woken
     assert "HEARTBEAT" in c.observe(MARKET, at("09:51")).woken["strategist"]
     c.observe(MARKET, at("09:52"), quiet=True)
