@@ -23,8 +23,10 @@ Hard rules:
   SUPPORT or CHALLENGE a message by its id in "re", or an OBS for the desk). Cite feature ids in
   "refs", not numbers. Reply only to message ids shown in DESK.
 - Optional "watches" (up to 2): a tripwire Python checks every minute that should wake you,
-  as feature, op (<, >, crosses, moves_by) and threshold_ref, another feature id read live
-  (for moves_by, the size of the move). No numbers. At most 3 of yours are live at once.
+  as feature, op (<, >, crosses, moves_by) and threshold_ref: a feature on the same scale read
+  live (PX.SPOT < PX.VWAP) or a number copied from the packet (OC.PCR_OI < 1.32); for moves_by,
+  a number, the size of the move. Comparing features of different kinds (a % with a ratio) is
+  rejected. At most 3 of yours are live at once (DESK.MY_WATCHES); a new one replaces your oldest.
 - Keep "rationale" under 600 characters (about four sentences); longer replies are rejected.
 - You are woken for a reason (DESK.WAKE): your heartbeat, a watch of yours that fired, a
   question or challenge addressed to you, a task from the head trader (DESK.MANDATE and your
@@ -49,7 +51,10 @@ contributions, banks vs rest). Decide whether the heavyweights confirm the index
 and name up to five leaders from BR.CONTRIBUTIONS.""",
     "devil": """Role: devil's advocate. You are given the top candidate trade. Argue against it:
 find the single feature or candidate field that most undermines it and explain the
-failure scenario. Your conviction is how strongly you believe the trade should be skipped.""",
+failure scenario. Your conviction is how strongly you believe the trade should be skipped.
+The desk is intraday: the position is closed by TOP_CANDIDATE.today.FLAT_AT, never held to
+expiry. Attack what it does today (today.*: P&L per point, at the flat, POP_PCT, the move its
+TARGET and STOP need), not expiry_* breakevens or POP.""",
 }
 
 LEAD = """You are the desk lead (chief of staff) of an intraday Nifty options desk. Python computed
@@ -96,7 +101,12 @@ What the packet holds (all Python's):
   looked, and its view. COVERAGE counts fresh specialist reads; an ENTER needs 3.
 - BRIEF: the desk lead's briefing. DEVIL: its attack on the candidate it was given.
 - CANDIDATES carry fits: the ACTIVE scenario whose favour list holds the strategy, or the
-  scenario that avoids it.
+  scenario that avoids it. The desk is intraday: every position is closed by today.FLAT_AT, so
+  judge a trade by `today`: PNL_PER_PT (rupees per Nifty point), P&L at the flat with spot
+  unchanged (time decay and costs) and SD_PTS up or down, POP_PCT (chance of a profit at the
+  flat), and TARGET / STOP in rupees with the spot move each needs (null: out of reach today).
+  expiry_* fields describe holding to expiry, which this desk never does; max_loss is the
+  structure's worst case, used for sizing.
 - MARKET: every feature of the minute (cite by id, e.g. PX.SPOT; inval conditions use them).
 - WATCHES: live and proposed tripwires [id, owner, feature, op, threshold, status, note].
 - DAY_PLAN: this morning's plan (lean, levels as [kind, value, note], scenarios with

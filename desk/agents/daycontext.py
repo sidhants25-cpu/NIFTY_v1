@@ -25,6 +25,10 @@ from desk.files import atomic_write
 log = logging.getLogger(__name__)
 
 RECENT_NOTES = 4
+# A scenario changes state only after its conditions have read the same way for this many
+# minutes in a row: with spot sitting on a trigger it flipped every minute and each flip
+# woke the desk and asked the head trader.
+CONFIRM_MIN = 3
 
 
 def load_plan(briefs_dir: str | Path, day: date) -> dict | None:
@@ -44,8 +48,8 @@ def _holds(cond: list, values: dict) -> bool | None:
 
 
 class DayContext:
-    def __init__(self, path: str | Path, day: date, plan: dict | None):
-        self.path, self.day, self.plan = Path(path), day, plan
+    def __init__(self, path: str | Path, day: date, plan: dict | None, confirm_min: int = CONFIRM_MIN):
+        self.path, self.day, self.plan, self.confirm_min = Path(path), day, plan, confirm_min
         self.state: dict[str, Any] = {"date": day.isoformat(), "view": None, "notes": [], "pos": {}, "sc": {}}
         if self.path.exists():
             saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -59,8 +63,9 @@ class DayContext:
     # --- per round ---------------------------------------------------------------
 
     def update_scenarios(self, market: dict, now: datetime, values: dict | None = None) -> None:
-        """Mark each plan scenario ACTIVE (all conditions hold now), ARMED (never held yet)
-        or OFF (held earlier today, not now). Unknown feature values leave a scenario ARMED.
+        """Mark each plan scenario ACTIVE (all conditions hold), ARMED (never held yet) or OFF
+        (held earlier today, not now); a change counts once it has read the same way for
+        `confirm_min` minutes in a row. Unknown feature values leave a scenario ARMED.
         `values`: the market already flattened (Built.flat), if the caller has it."""
         if not self.plan:
             return
@@ -69,7 +74,13 @@ class DayContext:
         for s in self.plan["sc"]:
             checks = [_holds(c, values) for c in s["if"]]
             rec = self.state["sc"].setdefault(s["id"], {"first": None, "last": None, "now": False})
-            rec["now"] = bool(checks) and all(c is True for c in checks)
+            raw = bool(checks) and all(c is True for c in checks)
+            if raw == rec["now"]:
+                rec["pend"] = 0
+            else:
+                rec["pend"] = rec.get("pend", 0) + 1
+                if rec["pend"] >= self.confirm_min:
+                    rec["now"], rec["pend"] = raw, 0
             if rec["now"]:
                 rec["first"] = rec["first"] or t
                 rec["last"] = t

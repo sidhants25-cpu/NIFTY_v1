@@ -37,7 +37,7 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
-from desk.agents.daycontext import DayContext
+from desk.agents.daycontext import CONFIRM_MIN, DayContext
 from desk.clock import hhmm as _hhmm
 from desk.agents.desk import CycleResult, _ask, _journal, guard, packet_hash, round_floats, section_packet
 from desk.agents.llm import Transport
@@ -47,13 +47,16 @@ from desk.agents.roles import DOMAIN, LABELS, SECTIONS, SPECIALISTS
 from desk.agents.schemas import ANALYST_SCHEMAS, Action, LeadReport, OnFire, Size, TraderDecision
 from desk.agents.validator import AgentOutputError, flatten
 from desk.board import Board, ThreadLimit
-from desk.watches import Watch, Watches
+from desk.watches import MAX_LIVE_PER_AGENT, Watch, Watches
 
 log = logging.getLogger(__name__)
 
 OPUS_LABELS = ("REGIME.TREND", "REGIME.VOL")
 ON_FIRE = {OnFire.OWNER.value: "owner", OnFire.OWNER_LEAD.value: "owner+lead"}
 LEAD_THREADS = 8
+LEAD_TAPE = ("PX.SPOT", "PX.VWAP", "PX.OR_HIGH", "PX.OR_LOW", "PX.ADX_15M", "PX.FUT_BUILDUP", "OC.PCR_OI",
+             "OC.MAX_PAIN", "OC.CALL_WALLS", "OC.PUT_WALLS", "OC.ATM_IV", "VOL.VIX", "VOL.VRP",
+             "BR.PCT_ADVANCING", "BR.PCT_ABOVE_VWAP")
 
 
 @dataclass
@@ -121,7 +124,7 @@ class Conductor:
         self._flat: tuple[dict, dict] | None = None
         # Bookkeeping that must survive a restart lives on the board (kv); the rest is per process.
         self.labels: dict[str, Any] = {}
-        self.pending: list[str] = []                 # head-trader reasons held back by the gap
+        self._label_pend: dict[str, tuple[Any, int]] = {}      # label -> (new value, minutes held)
         self.position_reasons: list[str] = []
         self.challenge: tuple[str, datetime] | None = None
         self.offered: list[dict] = []                # the last request's candidates, with fits
@@ -131,6 +134,16 @@ class Conductor:
     def _last_opus(self) -> datetime | None:
         t = self.board.get("last_opus")
         return datetime.fromisoformat(t) if t else None
+
+    @property
+    def pending(self) -> list[str]:
+        """Head-trader reasons held back by the gap, on the board so a restart does not lose
+        an escalation that was waiting for its request."""
+        return self.board.get("pending", [])
+
+    @pending.setter
+    def pending(self, reasons: list[str]) -> None:
+        self.board.put("pending", list(reasons))
 
     def _since(self) -> list[str]:
         return self.board.get("since", [])
@@ -177,7 +190,7 @@ class Conductor:
             self._note_since(line)
             self.board.post("python", "OBS", f"Watch {w.describe()} fired. {w.note}".strip(), now,
                             snap=self.mesh.snap(), to=w.owner if w.owner in SPECIALISTS else None,
-                            refs={f: values.get(f) for f in (w.feature, w.thr_ref) if f})
+                            refs={f: round_floats(values.get(f)) for f in (w.feature, w.thr_ref) if f})
             if w.priority == "POSITION":
                 with self._lock:
                     self.position_reasons.append(f"POSITION {w.position}: invalidation {w.describe()} holds")
@@ -270,7 +283,21 @@ class Conductor:
         return Trigger("DECISION", reasons, position=True)
 
     def _label_changes(self, values: dict) -> dict[str, tuple[Any, Any]]:
-        now = {fid: values.get(fid) for fid in LABELS}
+        """Labels that changed. A regime label counts once it has held for CONFIRM_MIN minutes
+        (it flickered UP/RANGE on a borderline score); scenarios are confirmed by the DayContext."""
+        raw = {fid: values.get(fid) for fid in LABELS}
+        now = dict(self.labels) if self.labels else dict(raw)
+        for fid, v in raw.items():
+            if v == now.get(fid):
+                self._label_pend.pop(fid, None)
+                continue
+            cand, n = self._label_pend.get(fid, (v, 0))
+            n = n + 1 if cand == v else 1
+            if n >= CONFIRM_MIN:
+                now[fid] = v
+                self._label_pend.pop(fid, None)
+            else:
+                self._label_pend[fid] = (v, n)
         if self.day:
             now.update({f"SC.{k}": v for k, v in self.day.scenario_status().items()})
         prev, self.labels = self.labels, now
@@ -332,12 +359,16 @@ class Conductor:
         tried = self.board.get("tried", {})
         self.board.put("tried", {**tried, **{r: now.isoformat(timespec="seconds") for r in roles}})
         read_upto = self.board.get("read_upto", {})
-        self.board.put("read_upto", {**read_upto, **{r: self.board.last_n() for r in roles}})
+        shown = self.board.last_n()
         packets = {}
         for r in roles:
             p = round_floats(section_packet(market, r))
             p["DESK"] = round_floats(self.mesh.lens(r, market, SECTIONS[r], wake=wakes[r], values=self._values(market),
                                                     seen=read_upto.get(r, 0)))
+            mine = [[w.id, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note]
+                    for w in self.watches.all(owner=r) if w.status in ("LIVE", "PROPOSED") and w.priority == "NORMAL"]
+            if mine:
+                p["DESK"]["MY_WATCHES"] = mine
             packets[r] = p
 
         def run(role: str):
@@ -351,6 +382,10 @@ class Conductor:
 
         with ThreadPoolExecutor(max_workers=len(roles)) as pool:
             views = dict(pool.map(run, roles))
+        # Only an accepted reply marks the board read: an agent that abstained is woken again
+        # by the questions it was shown and did not answer.
+        answered = [r for r in roles if isinstance(views[r], dict)]
+        self.board.put("read_upto", {**self.board.get("read_upto", {}), **{r: shown for r in answered}})
         values = self._values(market)
         before_opening = not self.board.get("opening_opus")
         for r in roles:
@@ -361,7 +396,18 @@ class Conductor:
             for w in views[r].get("watches") or []:
                 on_fire = ON_FIRE.get(w["on_fire"], f"ask:{w['ask']}")
                 try:
-                    self.watches.add(r, w["feature"], w["op"], values, now, thr_ref=w["threshold_ref"],
+                    num = float(w["threshold_ref"])
+                    thr: dict[str, Any] = {"threshold": num}
+                except ValueError:
+                    thr = {"thr_ref": w["threshold_ref"]}
+                live = [x for x in self.watches.all("LIVE", r) if x.priority == "NORMAL"]
+                if not before_opening and len(live) >= MAX_LIVE_PER_AGENT:
+                    # The agent's newest tripwire replaces its oldest; it sees its own in DESK.MY_WATCHES.
+                    oldest = min(live, key=lambda x: x.created)
+                    self.watches.set_status(oldest.id, "DROPPED")
+                    self.board.reject(r, f"watch {oldest.id} replaced by a new one", now)
+                try:
+                    self.watches.add(r, w["feature"], w["op"], values, now, **thr,
                                      on_fire=on_fire, note=w["note"],
                                      status="PROPOSED" if before_opening else "LIVE")
                 except ValueError as exc:
@@ -389,6 +435,8 @@ class Conductor:
                             "msgs": [[m["id"], m["t"][11:16], m["f"], m["to"], m["k"], m["say"]] for m in msgs[-3:]]})
         packet = round_floats({
             "TIME": _hhmm(now), "WAKE": reasons or ["after reviews"], "REGIME": market.get("REGIME"),
+            # The desk tape: what the lead's notes and chases may cite besides messages.
+            "MARKET": {f: v for f, v in self._values(market).items() if f in LEAD_TAPE},
             "DATA_STATUS": (market.get("DATA") or {}).get("STATUS"), "TAPE": tape, "STALE": stale,
             "THREADS": threads, "DESK_SO_FAR": self.board.desk_so_far(),
             "MANDATES": {s: notebooks.get(s, {}).get("mandate") for s in SPECIALISTS if notebooks.get(s, {}).get("mandate")},

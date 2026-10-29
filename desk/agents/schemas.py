@@ -69,11 +69,13 @@ class OnFire(str, Enum):
 
 
 class WatchProposal(Strict):
-    """A tripwire for Python to check every minute (desk.watches). No numbers: the threshold is
-    another feature, read live (e.g. PX.SPOT < PX.VWAP, or OC.PCR_OI crosses ...)."""
+    """A tripwire for Python to check every minute (desk.watches). The threshold is another feature
+    on the same scale, read live (PX.SPOT < PX.VWAP), or a number copied from the packet
+    (OC.PCR_OI < 1.32, PX.SPOT > 23000.0); moves_by takes a number, the size of the move."""
     feature: str = Field(description="numeric feature id to watch")
     op: WatchOp
-    threshold_ref: str = Field(description="numeric feature id to compare with (for moves_by: the size of the move)")
+    threshold_ref: str = Field(description="feature id on the same scale as `feature`, or a number copied from "
+                                           "the packet (for moves_by: a number, the size of the move)")
     on_fire: OnFire = OnFire.OWNER
     ask: str | None = Field(default=None, description="agent to ask when on_fire is ASK")
     note: str = Field(default="", max_length=120, description="why this matters")

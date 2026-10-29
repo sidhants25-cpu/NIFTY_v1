@@ -65,7 +65,7 @@ class Desk:
 def make(tmp_path):
     board = Board(tmp_path / "desk.db", DAY.date())
     snaps = SnapshotLog()
-    day = DayContext(tmp_path / "state.json", DAY.date(), PLAN)
+    day = DayContext(tmp_path / "state.json", DAY.date(), PLAN, confirm_min=1)
     d = Desk()
     c = Conductor(board, Mesh(board, snaps), Watches(tmp_path / "desk.db", DAY.date()), d.analyst, d.trader,
                   day, MeshConfig())
@@ -148,9 +148,11 @@ def test_questions_changes_gap_and_heartbeat(tmp_path):
     turned = json.loads(json.dumps(MARKET))
     turned["REGIME"]["TREND"] = "RANGE"
     r = minute(c, snaps, day, "09:33", turned)
-    assert set(r.woken) == {"price", "chain"} and r.trigger is None               # held: last request 09:30
+    assert r.woken == {} and r.trigger is None                                    # a label counts once it holds
+    minute(c, snaps, day, "09:34", turned)
     r = minute(c, snaps, day, "09:35", turned)
-    assert r.trigger and "REGIME.TREND UP -> RANGE" in r.trigger.reasons and r.woken == {}
+    assert set(r.woken) == {"price", "chain"}
+    assert r.trigger and "REGIME.TREND UP -> RANGE" in r.trigger.reasons
 
     d.abstain.add("vol")
     n = len(d.calls)
@@ -242,3 +244,21 @@ def test_a_refresh_waits_for_the_running_review_instead_of_calling_twice(tmp_pat
     release.set()
     t1.join(5), t2.join(5)
     assert d.called().count("price") == 1              # the refresh found a fresh read and skipped it
+
+
+def test_an_agent_that_abstained_is_asked_again(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    c.board.post("price", "ASK", "Are puts still being written?", at("10:00"), to="chain")
+    d.abstain.add("chain")
+    assert "chain" in minute(c, snaps, day, "10:01").woken
+    d.abstain.discard("chain")
+    assert any(r.startswith("ASK") for r in minute(c, snaps, day, "10:02").woken.get("chain", []))
+    assert "chain" not in minute(c, snaps, day, "10:03").woken                    # answered: not again
+
+
+def test_a_held_back_escalation_survives_a_restart(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    c.pending = ["ESCALATE: split on the active scenario"]
+    again = Conductor(c.board, c.mesh, c.watches, d.analyst, d.trader, day, MeshConfig())
+    assert again.pending == ["ESCALATE: split on the active scenario"]

@@ -44,6 +44,7 @@ Quote = Callable[[str], tuple[float, float]]
 MIN_COVERAGE = 3
 REPRICE_TOLERANCE_PCT = 10.0
 REPRICE_MIN_POINTS = 0.5          # so a near-zero net premium is not refused for a tick
+SESSION_MIN_PER_YEAR = 375 * 252  # trading minutes in a year: index vol accrues in market hours
 
 
 @dataclass
@@ -150,9 +151,19 @@ class Desk:
     def offer(self, built: Built, x: Inputs, lot_size: int, streamable: set[str]) -> tuple[list[Candidate], list[Candidate]]:
         """All candidates built this round, and the tradeable ones offered to the head trader."""
         allowed, half = allowed_strategies(built.regime, self.regime_cfg)
+        # Intraday: every position is closed at the force-flat time, so candidates also say what
+        # they do by then (desk.strategies.intraday).
+        now = x.now.replace(tzinfo=None)
+        flat = datetime.combine(now.date(), self.gate.force_flat)
+        intraday = {}
+        if now < flat:
+            intraday = {"forward": built.forward, "rate": built.risk_free_rate, "flat_at": f"{flat:%H:%M}",
+                        "t_at_flat": op.year_fraction(flat, datetime.combine(x.expiry.date(), EXPIRY_TIME)),
+                        "session_left": (flat - now).total_seconds() / 60 / SESSION_MIN_PER_YEAR}
         ctx = Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv,
                       lot_size=lot_size,
-                      max_loss_per_trade=self.gate.trade_limit, max_lots=self.gate.max_lots, half_size=half)
+                      max_loss_per_trade=self.gate.trade_limit, max_lots=self.gate.max_lots, half_size=half,
+                      **intraday)
         direction = {"UP": "BULL", "STRONG_UP": "BULL", "DOWN": "BEAR", "STRONG_DOWN": "BEAR"}.get(
             built.regime.trend.value)
         cands = generate(allowed, built.chain, f"{x.expiry:%Y-%m-%d}", ctx, self.costs, direction,

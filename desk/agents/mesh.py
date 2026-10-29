@@ -34,6 +34,9 @@ MSG_ID = re.compile(r"^m\d+$")
 
 
 def _scalar(v: Any) -> Any:
+    """A ref's value as shown to readers; a small group of numbers (OC.CALL_WALLS) is kept whole."""
+    if isinstance(v, dict) and len(v) <= 5 and all(isinstance(x, (int, float, str, bool)) for x in v.values()):
+        return {k: _round(x) for k, x in v.items()}
     return v if isinstance(v, (int, float, str, bool)) or v is None else None
 
 
