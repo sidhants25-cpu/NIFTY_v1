@@ -234,9 +234,8 @@ What the head trader can enter comes from the desk's own reasoning, not a delta 
   threads; the lead's brief has an IDEAS line.
 - An **armed idea** goes to the front of the head trader's queue (with any unanswered challenge
   from the specialist who owns its trigger). ENTER takes its id (`decide --idea i3`). Once
-  entered, its invalidation puts exit reviews to the head trader and its target takes the
-  profit; an S3/S7 idea without a target uses its one-SD profit level instead of the
-  out-of-reach 65% of the expiry maximum. `kill i3` and `arm i3` act on ideas between requests.
+  entered, it is managed by its Trade Card (docs/RISK_DESIGN.md); its invalidation puts exit
+  reviews to the head trader and its target conditions count as T1 when it is in profit. `kill i3` and `arm i3` act on ideas between requests.
 - The **shadow book** trades every armed idea virtually (entered or not) and the grid's top
   candidate at every request, and `data/desk/ideas/<date>.json` keeps the day's ideas and
   results; the summary reaches the next morning's brief. `scripts.trader show ideas` lists them.

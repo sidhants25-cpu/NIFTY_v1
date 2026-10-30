@@ -149,6 +149,34 @@ From a search of open-source agent desks (TradingAgents, Letta) and the OpenCode
 | P11 | **One OpenCode session per seat** (run id + hash of the seat's system prompt) | Go routes each session to its prompt cache; all nine seats shared one id |
 | P12 | **Log reasoning tokens and the Go allowance ($) per call**; default URL `https://opencode.ai/inference/go/openai/v1` | Cost and reasoning share per seat; the docs' current endpoint (the old `zen/go/v1` still answers). OpenCode v2 is the app and its API, not the inference URL |
 
+## Pre-live coherence audit (30 Oct, branch `claude/friendly-galileo-2v787b`)
+
+Traced regime → ideas → risk officer → head trader → gate → fill → card exits → trade manager →
+restart. Found and built (Sidhant's calls):
+
+| # | Change | Why |
+|---|---|---|
+| A1 | **An idea's target conditions count as T1** on a position with a card (book half with 2+ lots, else stop to breakeven; the trail and T2 run the rest). Not in profit or T1 done: nothing closes, the trade manager is woken (POSITIONS `TARGET_HELD`). The shadow book does the same | They closed **all lots at once**, skipping T1, the trail and T2, and never checked P&L: reproduced, a 3-lot trade fully closed before T1 at a loss |
+| A2 | **Approved TIGHTEN / RAISE_TARGET and the trail's peak are saved** to state.json | Lost on a restart: the stop went back to the wider one and the trail restarted from an old peak |
+| A3 | RISK, EXPOSURE and POSITIONS are built **after** the minute's idea events | A target taken as T1 reached the trade manager a minute late |
+| A4 | **Regime is context, not a gate** (prompts, `/desk-round`, docs). EVENT_RISK stays a hard block on short premium; the matrix keeps driving the grid (shadow baseline); label changes keep triggering head-trader rounds | Already true in code for ideas (`matrix` IN/OUT never blocked); the docs and playbook still said the matrix decides. Calibration: trend labels 34–38% balanced accuracy over 3 classes |
+
+Checked and coherent: entry needs ARMED + built + the risk officer's GO card passing Python's
+checks + 3 of 4 fresh specialist reads + re-price within 10% + fresh data + the gate (per-lot
+loss at the stop, daily stop over realised losses and every open stop, expiry cap, capital,
+streak sizing); card exits every 10 s; trade-manager recs only reduce risk and need the head
+trader's approval; kill switches and the profit lock flatten; locks are taken desk → ideas
+everywhere.
+
+Open, not built:
+- A TIGHTEN leaves the trade's `at_stop` (and so RISK_ROOM) at the old, wider stop: conservative
+  (it can only block a second trade, never allow too much risk).
+- The shadow book closes an idea's virtual trade when its invalidation holds; a real position
+  instead puts an exit review to the head trader. Intended as a proxy; note when reading
+  ideas-vs-grid results.
+- STRATEGY_PLAYBOOK's per-family "Exit" lines describe the grid's family rules; entered ideas
+  exit by their card. A note was added above the matrix; the family sections were not rewritten.
+
 ## Proposed: risk engine v2 (the numbers computed around a trade)
 
 **Today** (`desk/strategies.py` `evaluate` and `intraday`):

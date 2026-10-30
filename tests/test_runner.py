@@ -169,6 +169,30 @@ def test_restart_resumes_pnl_stop_and_open_positions(inputs, tmp_path):
     assert json.loads(state.read_text())["open_positions"] == []
 
 
+def test_a_restart_keeps_an_approved_stop_and_the_trails_peak(inputs, tmp_path):
+    inputs.events = []
+    state = tmp_path / "state.json"
+    desk, book = make_desk(inputs, sized("TWO"))
+    desk.state_path = str(state)
+    out = ask(desk, inputs, set(book))
+    pos, spot = out.entered, out.built.spot
+    stop = pos.card["stop_below"]
+    t = datetime(2026, 10, 28, 11, 2)
+    rec = {"id": "r1", "position": pos.cand.candidate_id, "why": "w", "action": "TIGHTEN", "value": stop + 10}
+    assert desk.apply_rec(rec, t, spot) == f"stop moved to {stop + 10:g}"
+    for l in pos.cand.legs:                                                        # a new peak, below T1
+        bid, ask_ = book[l.instrument_key]
+        book[l.instrument_key] = (bid + 2, ask_ + 2) if l.action == "BUY" else (bid, ask_)
+    desk.manage_exits(t, spot=spot)
+    peak = pos.card["live"]["peak"]
+
+    fresh, _ = make_desk(inputs, sized("TWO"))
+    fresh.state_path = str(state)
+    assert fresh.restore(inputs.now.date())
+    card = fresh.broker.open[0].card
+    assert card["stop_below"] == stop + 10 and card["live"]["peak"] == pytest.approx(peak)
+
+
 def test_state_from_another_day_keeps_only_the_week(inputs, tmp_path):
     from datetime import date
 

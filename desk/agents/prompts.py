@@ -173,8 +173,9 @@ An idea (field "idea", at most one per reply):
   is fixed at its strike on the idea's first build (IDEAS walls).
 - trigger (0 to 3 conditions; all holding for 2 minutes puts the idea to the head trader; empty
   = at once), invalidation (1 to 3; all holding for 2 minutes kills it, and after an entry puts
-  an exit review to the head trader), target (0 to 3; all holding takes the profit). A PX.SPOT
-  level in the invalidation becomes the card's stop and one in the target its T1.
+  an exit review to the head trader), target (0 to 3; after an entry, all holding counts as T1
+  when the trade is in profit: half booked, the stop to breakeven). A PX.SPOT level in the
+  invalidation becomes the card's stop and one in the target its T1.
   A condition is {feature, op (< or >), threshold}: threshold a feature id of the same kind (a
   price level against a price level, PX.SPOT > PX.VWAP; a % against a %), or a number copied
   from the packet. Python drops a feature-vs-feature condition whose two values are more than 3
@@ -242,7 +243,8 @@ stop and targets, the points to each, the time it has left, and what it still ri
 RISK.EXPOSURE: the trades together (net direction, rupees per point, decay per hour, P&L if spot
 moves).
 IDEAS holds each trade's idea (thesis, invalidation and target conditions with their values now,
-the desk's support and challenges). Read the desk (DESK.TAPE, DESK_PLAN, your INBOX): when a
+the desk's support and challenges). The target conditions holding count as T1 when the trade is
+in profit; POSITIONS TARGET_HELD says they held but were not taken (T1 done, or not in profit). Read the desk (DESK.TAPE, DESK_PLAN, your INBOX): when a
 specialist's read turns against a trade, ask it (ASK) whether the thesis is broken.
 
 Recommend (recs, at most 2), each for one position:
@@ -305,7 +307,8 @@ What the packet holds (all Python's):
 - IDEAS: the strategist's trade ideas. Each row: id, thesis, family, status (TRACKED, ARMED),
   enterable (true, or why not), trigger / invalidation / target as [feature, op, threshold,
   value now, holds], why, support and challenge (agents), unanswered challenges, the devil's
-  verdict, matrix (IN or OUT of the regime's strategy matrix), walls (its wall anchors, fixed
+  verdict, matrix (IN or OUT of the regime's strategy matrix: context, not a rule; the regime
+  labels are a coarse read, so weigh the specialists and the tape above them), walls (its wall anchors, fixed
   at their strikes when it was first built), and cand: the priced structure, per lot.
   cand.card is its Trade Card, per lot: the stop (the spot level where the thesis is wrong:
   stop_below for BULL, stop_above for BEAR), what a lot loses there (loss_at_stop), T1 and T2
@@ -324,7 +327,8 @@ What the packet holds (all Python's):
   it (a loss of 1.5 times the planned one too); at T1 it books half the lots (rounded up) and
   moves the stop to breakeven; the rest closes at T2, at breakeven, or when it gives back 40%
   of its peak; not in profit by the time limit, it closes. The idea's invalidation conditions
-  put an exit review to you, and its target conditions take the profit. BOOK.OPEN shows what
+  put an exit review to you; its target conditions count as T1 when the trade is in profit
+  (else the trade manager is told). BOOK.OPEN shows what
   each open trade still risks at its stop.
 - POSITIONS: each open trade's live card: lots, net P&L and its peak, T1 reached, its stop and
   targets and the points to each, the time left in its time limit, what it still risks at its

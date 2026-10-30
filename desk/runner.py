@@ -32,6 +32,7 @@ from desk.features import options as op
 from desk.files import atomic_write
 from desk.card import NOISE_MIN, SESSION_MIN_PER_YEAR, TradeCard, card_from_dict, manage, move_pts, pnl_at, price
 from desk.card import levels as card_levels
+from desk.card import target_as_t1
 from desk.ideas import DEBIT_SPREADS, IdeaBook, freeze, frozen_conditions, level_values, own_target, profit_level
 from desk.ideas import build as build_idea
 from desk.ideas import menu as idea_menu
@@ -233,16 +234,17 @@ class Desk:
             # The strategist's MENU: the standard shapes priced now, as its ideas would be.
             built.market["MENU"] = idea_menu(built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
                                              streamable, self.gate.per_lot_at_stop)
-        self.last_exposure = self.exposure(ctx)
-        built.market["RISK"] = {**self.risk_section(), "NOISE_15M": round(move_pts(ctx, NOISE_MIN), 2),
-                                "EXPOSURE": self.last_exposure}
-        built.market["POSITIONS"] = self.positions_section(built.spot, now)
         events = self.ideas.evaluate(built.flat, now)
         for idea, ev in events:
             if ev == "ARMED" and self.shadow:
                 self._shadow_idea(idea, now)
             elif ev == "TARGET":
                 self._idea_target(idea, now)
+        # The book after this minute's idea events (a target taken as T1 shows at once).
+        self.last_exposure = self.exposure(ctx)
+        built.market["RISK"] = {**self.risk_section(), "NOISE_15M": round(move_pts(ctx, NOISE_MIN), 2),
+                                "EXPOSURE": self.last_exposure}
+        built.market["POSITIONS"] = self.positions_section(built.spot, now)
         if self.shadow:
             flat = self.gate.must_be_flat(now)
             moved = {t.id for t in self.shadow.update(now, built.flat,
@@ -325,6 +327,7 @@ class Desk:
                 row = {"IDEA": p.idea, "STRATEGY": p.cand.strategy, "DIRECTION": p.cand.direction, "LOTS": p.lots,
                        "OPENED": p.opened_at.strftime("%H:%M"), "MIN_OPEN": round(mins, 1),
                        "NET_MTM": round(self._mark(p), 2), "PEAK": live.get("peak"), "T1_DONE": bool(live.get("t1")),
+                       "TARGET_HELD": live.get("target_held"),
                        "STOP": stop, "STOP_BELOW": card.get("stop_below") if d not in ("BULL", "BEAR") else None,
                        "STOP_ABOVE": card.get("stop_above") if d not in ("BULL", "BEAR") else None,
                        "T1": card.get("t1"), "T2": card.get("t2"), "T1_PNL": card.get("t1_pnl"),
@@ -370,6 +373,7 @@ class Desk:
                     return f"stop {level:g} is not tighter than {old:g} and short of spot {spot:g}"
                 card[key] = level
                 card.setdefault("src", {})["stop"] = rec.get("level")
+                self._save(now)
                 return f"stop moved to {level:g}"
             key = "t2" if (card.get("live") or {}).get("t1") else "t1"
             old = card.get(key)
@@ -378,6 +382,7 @@ class Desk:
             card[key] = level
             if key == "t1" and card.get("t2") is not None and (card["t2"] - level) * sgn <= 0:
                 card["t2"] = level + (level - old)
+            self._save(now)
             return f"{key.upper()} moved to {level:g}"
 
     def _shadow_idea(self, idea, now: datetime) -> None:
@@ -398,12 +403,25 @@ class Desk:
                          target_pnl=profit_level(cand)[1] if own else None)
 
     def _idea_target(self, idea, now: datetime) -> None:
-        """An entered idea's target held: close its position (a profit rule, automatic like the
-        family targets). Without a full quote it is tried again next minute."""
+        """An entered idea's target held. A position with a Trade Card takes it as T1 when in
+        profit (desk.card.target_as_t1: book half, the stop to breakeven, the trail and T2 run the
+        rest); otherwise (T1 done, or not in profit) the trade manager is told (POSITIONS
+        TARGET_HELD). One without a card is closed. Without a full quote it is tried again next minute."""
         with self.lock:
             pos = next((p for p in self.broker.open if p.cand.candidate_id == idea.position), None)
             if pos is not None and pos.quoted(self.quote):
-                self._close(pos, now, f"target: idea {idea.id} conditions hold")
+                why = f"idea {idea.id} target holds"
+                if not pos.card:
+                    self._close(pos, now, f"target: idea {idea.id} conditions hold")
+                elif (action := target_as_t1(pos.card, pos.lots, pos.mtm(self.quote), why)) is None:
+                    pos.card["live"]["target_held"] = f"{now:%H:%M}"
+                    self.ideas.note(idea.id, f"{why}: not taken as T1 (T1 done or not in profit); "
+                                             f"the trade manager is told", now)
+                elif action[0] == "BOOK":
+                    self._book(pos, math.ceil(pos.lots / 2), now, action[1])
+                else:
+                    self.state.release_stop(pos.cand.candidate_id)
+                    self.ideas.note(idea.id, action[1], now)
                 self._save(now)
                 return
         if pos is not None:
@@ -741,6 +759,8 @@ class Desk:
         was_halted = self.state.halted_reason
         halted = self.gate.update_kill_switch(self.state)
         flat = self.gate.must_be_flat(now) or bool(halted)
+        # The trail runs from each card's peak: a new peak is saved, so a restart keeps it.
+        peaks = [(p.card or {}).get("live", {}).get("peak") for p in self.broker.open]
         for pos in list(self.broker.open):
             if not pos.quoted(self.quote):
                 if not flat:  # stops and targets wait for real quotes
@@ -764,6 +784,8 @@ class Desk:
                 if pos.idea and self.ideas:
                     self.ideas.note(pos.idea, reason, now)
                 changed = True
+        if not changed and not closed and len(peaks) == len(self.broker.open):
+            changed = peaks != [(p.card or {}).get("live", {}).get("peak") for p in self.broker.open]
         if closed or changed or halted != was_halted:
             self._save(now)
         self.state.unrealized = sum(self._mark(p) for p in self.broker.open)

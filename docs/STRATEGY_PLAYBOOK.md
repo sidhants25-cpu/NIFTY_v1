@@ -115,7 +115,9 @@ Decided 29 Oct: "only buying options, so call on uptrend and put on downtrend". 
 - **Build:** debit spread in the nearest weekly, small size (half normal risk).
 - **Exit:** OR midpoint as stop (on the underlying), 2× OR range as target, flat by 15:10.
 
-### Selection matrix (what is allowed in each regime)
+### Selection matrix (the grid's menu; context for ideas)
+
+Since 30 Oct 2026 the matrix gates only the grid (the shadow book's baseline). The strategist's ideas show it as `matrix` IN or OUT, which never blocks an entry; EVENT_RISK still blocks short premium. Entered ideas exit by their Trade Card (docs/RISK_DESIGN.md), not by the family exit rules below, which now apply only to the grid's shadow trades; an idea's target conditions count as T1 when the trade is in profit.
 
 | Trend ↓ / Vol → | CHEAP | FAIR | RICH | EXPANDING |
 |---|---|---|---|---|

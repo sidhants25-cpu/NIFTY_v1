@@ -195,7 +195,7 @@ Who closes what, for a real position entered from an idea:
 | Family stop (`EXIT_RULES`), S1 short-delta and short-strike stops, S3/S6/S7 trend exit, time stop (S3/S7 60 minutes, S6 30) | Python, automatic | unchanged, the hard backstop |
 | Family profit target (S1/S2/S4/S5; S6 +50% of the premium) | Python, automatic | unchanged; an S6 idea with target conditions uses them instead |
 | S3/S7 profit target | Python, automatic | The rule "65% of the at-expiry max profit" cannot be reached intraday (open item 1 in PR #11). An idea with a target uses its target instead; an idea without one uses `today.PNL_UP_1SD` (BULL) or `PNL_DOWN_1SD` (BEAR), frozen at entry and scaled to the lots held, which the head trader sees before entering. |
-| The idea's target conditions | Python, automatic | held 2 snapshots; a profit-taking rule like the family targets |
+| The idea's target conditions | Python, automatic | held 2 snapshots; on a position with a Trade Card they count as T1 when it is in profit (half booked, stop to breakeven, the trail and T2 run the rest); otherwise the trade manager is told (POSITIONS TARGET_HELD). Since the risk engine, entered ideas exit by their card (docs/RISK_DESIGN.md); the family rules above apply to the grid's shadow trades |
 | The idea's invalidation | **Opus** | POSITION watches: an exit review is put to the head trader at once (not held by the gap), as `--inval` does now. Whether the thesis is broken is a judgment, so the head trader makes it. |
 | Any other early exit | **Opus** | EXIT_REQUEST |
 

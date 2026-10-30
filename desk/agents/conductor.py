@@ -513,6 +513,9 @@ class Conductor:
             once("entered", f"ENTERED {cid}: a new trade; read its thesis and card")
             if p.get("T1_DONE"):
                 once("t1", f"T1 {cid}: half booked or the stop at breakeven; manage the rest")
+            if p.get("TARGET_HELD"):
+                once("target", f"TARGET {cid}: the idea's target conditions hold, not taken as T1 "
+                               f"(T1 done or not in profit); book, exit or let it run?")
             peak, mtm = p.get("PEAK"), p.get("NET_MTM")
             if isinstance(peak, (int, float)) and peak > 0 and isinstance(mtm, (int, float)) and mtm <= peak / 2:
                 once(f"giveback{int(peak)}", f"GIVEBACK {cid}: P&L {mtm} from a peak of {peak}")

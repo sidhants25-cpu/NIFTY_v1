@@ -18,6 +18,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Callable
 
+from desk.card import target_as_t1
 from desk.clock import hhmm
 from desk.db import DeskDB, open_db
 from desk.ideas import conditions
@@ -133,6 +134,9 @@ class ShadowBook:
                 if t.hold[part] >= self.arm_min and reason is None:
                     reason = "idea invalidation holds" if part == "inval" else "idea target holds"
             action = ("CLOSE", reason) if reason else None
+            if reason == "idea target holds" and pos.card:
+                # As on a real position: the target counts as T1 when in profit, else nothing.
+                action = target_as_t1(pos.card, pos.lots, pos.mtm(self.quote), "idea target holds") if quoted else None
             if quoted or flat:
                 action = exit_action(pos) if flat else action or exit_action(pos)
             if action and quoted:

@@ -224,6 +224,19 @@ def _crossed(spot: float | None, level: float | None, up: bool) -> bool:
     return spot is not None and level is not None and (spot >= level if up else spot <= level)
 
 
+def target_as_t1(card: dict, lots: int, pnl: float, why: str) -> tuple[str, str] | None:
+    """The idea's target conditions held on a trade with a card: they count as T1 if T1 has not
+    been reached and the trade is in profit (book half with 2 or more lots, else the stop to
+    breakeven; the trail and T2 run the rest). None if T1 is done or the trade is not in profit."""
+    live = card.setdefault("live", {"peak": None, "t1": False})
+    if live["t1"] or pnl <= 0:
+        return None
+    live["t1"], live["peak"] = True, None
+    if lots >= 2:
+        return "BOOK", f"T1 ({why}): book {math.ceil(lots / 2)} of {lots} lots, stop to breakeven"
+    return "T1", f"T1 ({why}): stop to breakeven"
+
+
 def manage(card: dict, lots: int, pnl: float, spot: float | None, minutes_open: float) -> tuple[str, str] | None:
     """What the card says to do with a live trade now, Python's automatic exits:
       ("CLOSE", reason)  the thesis stop, the backstop, T2, the breakeven stop or the trail after
