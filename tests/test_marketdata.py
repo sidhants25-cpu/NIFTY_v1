@@ -47,6 +47,24 @@ def test_intraday_5m_joins_rest_history_and_feed_bars():
     assert df["close"].iloc[1] == 104.0                         # today's bar is the feed's, not REST's
 
 
+def test_intraday_5m_drops_pre_open_bars_so_the_opening_range_is_09_15_to_09_30():
+    """30 Oct (L2): the desk started at 09:12 and the pre-open bars shifted the opening range
+    to about 09:10-09:25. A pre-open extreme must not count, and the 09:25 bar must."""
+    from desk.features import indicators as ind
+    bars = BarBuilder()
+
+    def tick(h, m, ltp):
+        ms = int(datetime(2026, 10, 30, h, m, tzinfo=IST).timestamp() * 1000)
+        bars.apply({"instrument_key": "K", "recv_ts": ms, "ltp": ltp})
+    for m in (12, 13, 14):
+        tick(9, m, 200.0)                                       # pre-open, far above the session
+    for m in range(15, 35):
+        tick(9, m, 100.0 + (10.0 if m == 27 else 0.0))          # the session high is at 09:27
+    df = intraday_5m(pd.DataFrame(), bars, "K", datetime(2026, 10, 30, 9, 35))
+    assert df["ts"].iloc[0] == datetime(2026, 10, 30, 9, 15)
+    assert ind.opening_range(df, minutes=15) == (110.0, 100.0)
+
+
 def test_data_health_marks_stale_sections(monkeypatch):
     s, bars = MarketState(), BarBuilder()
     for k in ("SPOT", "VIX", "FUT", "O1", "EQ1"):

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, time as dtime, timedelta
 from typing import Callable
 
 import pandas as pd
@@ -26,6 +26,10 @@ from desk.paper import valid_quote
 # Seconds after which an input counts as stale (overridable in settings feed.stale_after_s).
 STALE_AFTER_S = {"spot": 10, "futures": 10, "vix": 30, "option_oi": 180, "chain_rest": 360,
                  "constituents": 300, "bars": 120}
+
+# The cash session opens at 09:15. The feed streams pre-open values before that (the index
+# from about 09:08) and a desk started early builds 1-minute bars from them.
+SESSION_OPEN = dtime(9, 15)
 
 
 def stale_limits(cfg: dict) -> dict[str, float]:
@@ -125,8 +129,14 @@ class QuoteBook:
 
 
 def intraday_5m(previous_5m: pd.DataFrame, bars: BarBuilder, key: str, now: datetime) -> pd.DataFrame:
-    """Previous sessions' 5-minute candles + today's, resampled from the 1-minute bars."""
-    today = resample(bars.frame(key, day=now.date()), 5)
+    """Previous sessions' 5-minute candles + today's, resampled from the 1-minute bars of the
+    session only. Bars before 09:15 are dropped: on 30 Oct the desk started at 09:12, its first
+    bar was the pre-open 09:12, and the opening range covered about 09:10-09:25 (complete at
+    09:25) instead of 09:15-09:30; VWAP and the 5-minute indicators took in the same minutes."""
+    minutes = bars.frame(key, day=now.date())
+    if not minutes.empty:
+        minutes = minutes[pd.to_datetime(minutes["ts"]).dt.time >= SESSION_OPEN]
+    today = resample(minutes, 5)
     prev = previous_5m.copy()
     if not prev.empty:
         prev["ts"] = naive_ist(prev["ts"])
