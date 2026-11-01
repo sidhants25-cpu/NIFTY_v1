@@ -120,7 +120,7 @@ target only further in the trade's favour, a booking is part of the lots.
 
 1. Python risk engine: the Trade Card, the pricer and its checks, 1/2/3-lot sizing in place
    of FULL / HALF, the new limits, and an exit engine with partial booking and trailing (the
-   paper broker and the shadow book). Until step 2, Python drafts each card from the idea
+   paper broker; also the shadow book, removed 2 Nov 2026). Until step 2, Python drafts each card from the idea
    (its invalidation and target where they are spot levels, else levels from the normal move).
 2. Risk Officer.
 3. Trade Manager, with the head trader's approve / reject.

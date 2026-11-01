@@ -18,7 +18,7 @@ Paper trading is the default. Live orders require `mode: live` in the settings *
 | Market-data layer for the agent mesh: 1-minute bars from ticks, per-minute snapshot log, history sections, data ages, tick-log replay | done, unit-tested and smoke-run with a fake feed; not yet run live |
 | Desk board for the agent mesh: messages, threads, notebooks in SQLite; each analyst's DESK section; short-form feature ids resolved | done, unit-tested and smoke-run with stand-in models |
 | Mesh desk (the only mode): event-driven wakes, watches, desk lead, the head trader's desk view and orders, invalidation watches; re-price and 3-of-4 coverage on every entry, trend exits on the per-minute regime | done, unit-tested and smoke-run with stand-in models; not yet run live |
-| Trade ideas ([design](docs/TRADE_IDEAS_DESIGN.md)): the strategist proposes conditional ideas anchored to feature ids, Python builds, prices and watches them every minute, the head trader enters armed ideas; idea exits; shadow book of every armed idea against the grid | done, unit-tested with stand-in models; not yet run live |
+| Trade ideas ([design](docs/TRADE_IDEAS_DESIGN.md)): the strategist proposes conditional ideas anchored to feature ids, Python builds, prices and watches them every minute, the head trader enters armed ideas; idea exits | done, unit-tested with stand-in models; not yet run live |
 
 ## Setup
 
@@ -79,7 +79,6 @@ desk/costs.py               Dhan charges per order (brokerage, STT, exchange, SE
 desk/strategies.py          candidate trades: payoff, POP, breakevens and sizing, all net of charges
 desk/ideas.py               trade ideas: legs anchored to feature ids built into priced candidates, conditions and
                             lifecycle (PROPOSED, TRACKED, ARMED, ENTERED, CLOSED; REJECTED, DEAD), caps
-desk/shadow.py              the shadow book: virtual trades of every armed idea and the grid's top candidate
 desk/risk.py                hard risk gate and kill switches
 desk/paper.py               paper fills (cross the spread + slippage) and playbook exit rules
 desk/persist.py             data/desk/state.json: today's P&L, loss streak, halts and positions survive a restart
@@ -115,7 +114,7 @@ Data in the packet:
 - **Constituents:** free-float weighted breadth and point contributions.
 - **FII/DII:** from scanx.trade's API, covering cash and NSE participant-wise F&O OI (FII, DII, PRO and CLIENT long and short). NSE's CSV fills in a session scanx doesn't have yet.
 - **`LIVE_SCALE`:** how large the day-cumulative live features (future price and OI % change, VIX % change) get by the close over the last 10 sessions; OI leaves out each monthly expiry day and the 2 sessions after (rollover). Intraday they start near zero.
-- **`DESK_HISTORY`:** the desk's DESK_LOG of its last 3 sessions: the day's ranges, levels crossed, trades, ideas and their shadow results, each agent's calls with spot at the time, the lead's last working plan and its lessons. Context, not rules.
+- **`DESK_HISTORY`:** the desk's DESK_LOG of its last 3 sessions: the day's ranges, levels crossed, trades, ideas and how each ended, each agent's calls with spot at the time, the lead's last working plan and its lessons. Context, not rules.
 
 Opus is reached through `BRIEF_BACKEND` (`claude_code` by default, or `anthropic_api`), with `BRIEF_MODEL` and `BRIEF_EFFORT`. `--no-llm` writes the packet only. `--packet <file>` re-runs Opus on a saved packet.
 
@@ -206,8 +205,8 @@ waiting on any model; the model calls then run whenever the previous ones have f
   Card's stop, the open trades' losses at their stops must fit the daily stop, and a structure that
   is already open is never offered again ([docs/RISK_DESIGN.md](docs/RISK_DESIGN.md)).
   Once entered, Python manages the trade by its card every 10 seconds: the thesis stop, a
-  backstop, half booked at T1 with the stop to breakeven, a trail, T2 and the time limit. Grid
-  trades (shadow book only) keep the playbook exits; trend exits read the per-minute regime and
+  backstop, half booked at T1 with the stop to breakeven, a trail, T2 and the time limit. A
+  position without a card keeps the playbook exits; trend exits read the per-minute regime and
   need two minutes in a row against them.
 
 ## Trade ideas
@@ -236,9 +235,10 @@ What the head trader can enter comes from the desk's own reasoning, not a delta 
   from the specialist who owns its trigger). ENTER takes its id (`decide --idea i3`). Once
   entered, it is managed by its Trade Card (docs/RISK_DESIGN.md); its invalidation puts exit
   reviews to the head trader and its target conditions count as T1 when it is in profit. `kill i3` and `arm i3` act on ideas between requests.
-- The **shadow book** trades every armed idea virtually (entered or not) and the grid's top
-  candidate at every request, and `data/desk/ideas/<date>.json` keeps the day's ideas and
-  results; the summary reaches the next morning's brief. `scripts.trader show ideas` lists them.
+- `data/desk/ideas/<date>.json` keeps the day's ideas and their history, with one summary line
+  per idea (when it armed, whether it was entered, how it ended) that reaches the next morning's
+  brief. `scripts.trader show ideas` lists them. (The shadow book of virtual trades and the grid
+  baseline were removed on 2 Nov 2026: see docs/TRADE_IDEAS_DESIGN.md.)
 
 ## Constituent data and breadth
 

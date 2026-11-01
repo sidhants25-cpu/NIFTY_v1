@@ -12,7 +12,6 @@ from desk.config import load_settings
 from desk.ideas import IdeaBook
 from desk.regime import load_regime_config
 from desk.runner import Desk
-from desk.shadow import ShadowBook
 from desk.strategies import load_costs
 from desk.watches import Watches
 from tests.test_agents import ROLE_MARKERS, fake_analyst, risk_go
@@ -79,7 +78,7 @@ def make_desk(inp, trader, analyst=None):
 
 def ask(desk, inp, streamable, kind="DECISION", lot_size=65, idea=S3_IDEA):
     """One head-trader request on the desk's own transports. The first call sets up a fresh board,
-    idea book and shadow book, with `idea` proposed by the strategist; every call runs the minute's
+    idea book, with `idea` proposed by the strategist; every call runs the minute's
     idea tracking (build, re-price, arm) before the request, as scripts.run_desk does."""
     if not hasattr(desk, "conductor"):
         d = Path(tempfile.mkdtemp())
@@ -87,7 +86,6 @@ def ask(desk, inp, streamable, kind="DECISION", lot_size=65, idea=S3_IDEA):
         b.put("opening_opus", inp.now.isoformat())
         desk.mesh = Mesh(b)
         desk.ideas = IdeaBook(d / "desk.db", inp.now.date(), board=b)
-        desk.shadow = ShadowBook(d / "desk.db", inp.now.date(), desk.costs, lambda k: desk.quote(k))
         desk.conductor = Conductor(b, desk.mesh, Watches(d / "desk.db", inp.now.date()), desk.analyst, desk.trader,
                                    desk.day, MeshConfig(), ideas=desk.ideas)
         if idea:
@@ -109,8 +107,6 @@ def test_cycle_enters_through_risk_gate_and_exits_at_close(inputs):
     idea = desk.ideas.get("i1")
     assert pos.idea == "i1" and pos.own_target and idea.status == "ENTERED" and idea.position == pos.cand.candidate_id
     assert pos.target_pnl == pytest.approx(idea.cand["today"]["PNL_UP_1SD"] / idea.cand["lots"] * pos.lots, abs=0.01)
-    # The idea armed, so the shadow book holds it too, beside the grid's top candidate.
-    assert {t.src for t in desk.shadow.all()} == {"IDEA", "GRID"}
     closed = desk.manage_exits(datetime(2026, 10, 28, 15, 16), spot=out.built.spot)
     assert closed and closed[0].exit_reason == "time: forced flat"
     assert not desk.broker.open and not desk.state.open
@@ -121,7 +117,6 @@ def test_legs_off_feed_are_not_offered(inputs):
     inputs.events = []
     desk, book = make_desk(inputs, picking_trader())
     out = ask(desk, inputs, set())
-    assert all("leg not on live feed" in c.rejected for c in out.candidates)
     assert desk.ideas.get("i1").status == "REJECTED" and "not on the live feed" in desk.ideas.get("i1").reject
     assert out.entered is None and out.agents.decision.action.value == "NO_TRADE"
 
@@ -354,19 +349,16 @@ def test_after_a_losing_streak_the_desk_enters_one_lot(inputs):
     assert out.blocked is None and out.entered is not None and out.entered.lots == 1
 
 
-def test_no_candidates_when_no_entry_is_possible_but_the_book_is_shown(inputs):
+def test_no_entry_when_none_is_possible_but_the_book_is_shown(inputs):
     inputs.events = []
     trader, seen = recording(picking_trader())
     desk, book = make_desk(inputs, trader)
     desk.state.halted_reason = "daily loss limit hit"
     out = ask(desk, inputs, set(book))
-    assert out.entries.startswith("desk halted") and out.candidates == [] and out.entered is None
+    assert out.entries.startswith("desk halted") and out.entered is None
     packet = seen[-1]
     assert packet["IDEAS"][0]["enterable"].startswith("no entry now: desk halted")
     assert packet["HEADER"]["ENTRIES"].startswith("desk halted")
-    # The armed idea is still traded in the shadow book (it measures the idea, not the book); the
-    # grid's baseline is taken only while an entry is possible.
-    assert [t.src for t in desk.shadow.all()] == ["IDEA"]
     assert packet["BOOK"]["HALTED"] == "daily loss limit hit" and packet["BOOK"]["DAILY_STOP"] == 20000
     assert desk.done_for_the_day(inputs.now)
 

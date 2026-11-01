@@ -136,8 +136,8 @@ Reply with a single JSON object matching the schema."""
 
 LESSONS = """You are the desk lead of an intraday Nifty options desk, at the close. DESK_LOG holds
 the day's facts, all Python's: spot, VIX, futures OI and breadth as [open, low, high], the
-levels crossed, trades, the strategist's ideas and how each would have done on paper (shadow
-book), each agent's calls with spot at the time, and the head trader's last view; DESK_PLAN
+levels crossed, trades, the strategist's ideas (when each armed, whether it was entered
+and how it ended), each agent's calls with spot at the time, and the head trader's last view; DESK_PLAN
 is your last working plan and DAY_CONTEXT the morning's guidance.
 
 Write up to 3 lessons for the next mornings: what today taught the desk (a read that was

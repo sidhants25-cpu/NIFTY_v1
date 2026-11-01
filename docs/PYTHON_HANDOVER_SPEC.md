@@ -41,7 +41,8 @@ The lead reasons to restate them, and gets some wrong.
    - `IDEAS_LIVE`: id, thesis, family, status (TRACKED / ARMED / ENTERED), backers (agent + msg id),
      challengers (agent + msg id), unanswered challenges (msg ids). Live ideas only.
    - `IDEAS_ENDED_TODAY`: id, how it ended (DEAD / KILLED / REJECTED / CLOSED) and why, in one short
-     line each, plus the shadow P&L where there is one. No unanswered-challenge list for ended ideas.
+     line each. No unanswered-challenge list for ended ideas. (Shadow trades were removed on 2 Nov
+     2026; with them gone, dead ideas no longer linger in the lead's IDEAS.)
    - `POSITIONS`: open positions (id, idea, lots, net MTM), or `none`; plus positions closed today
      with reason and net P&L.
    - `STALE`: the specialists whose view is stale (the existing list).

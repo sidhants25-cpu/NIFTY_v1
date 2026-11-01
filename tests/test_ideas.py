@@ -1,6 +1,7 @@
 """Trade ideas (desk.ideas): building from anchors, rejections, the lifecycle and caps, the
-strategist's seat in the conductor, the shadow book and the exits of a position entered from one."""
+strategist's seat in the conductor, and the exits of a position entered from one."""
 import json
+from dataclasses import asdict
 from datetime import datetime
 
 import pytest
@@ -12,7 +13,6 @@ from desk.agents.validator import AgentOutputError, flatten, validate
 from desk.board import Board
 from desk.ideas import MENU_SHAPES, IdeaBook, build, conditions, menu, own_target, spec_error
 from desk.paper import Position, exit_signal
-from desk.shadow import ShadowBook
 from desk.strategies import Context, candidate_from_dict, load_costs, make_leg
 from desk.watches import Watches
 from tests.test_agents import CAND, IDEA, MARKET, armed
@@ -456,48 +456,28 @@ def test_the_lead_is_told_which_ideas_ended_since_it_last_ran(tmp_path):
     c._run_lead(MARKET, at("09:36"), ["after reviews"])
     assert "IDEAS_ENDED" not in o.called("lead")[-1]                 # told once
 
-# --- the shadow book and a real position's idea exits -----------------------------------------------
 
-def test_shadow_book_fills_like_the_broker_and_exits_on_the_ideas_conditions(tmp_path, costs):
-    chain = synthetic_chain()
-    quotes = {r.instrument_key: (r.bid, r.ask) for r in chain.itertuples()}
-    sb = ShadowBook(tmp_path / "desk.db", NOW.date(), costs, lambda k: quotes[k])
-    cand, _ = build(spec(), chain, VALUES, ctx(), costs, "2026-11-03")
-    inval = [{"feature": "PX.SPOT", "op": "<", "threshold": "PX.VWAP"}]
-    t = sb.open("IDEA", "i1", cand, at("10:00"), inval=inval, own_target=True, target_pnl=cand.today["PNL_UP_1SD"])
-    slip = costs["extra_slippage_ticks"] * costs["tick_size"]
-    assert t.entry == {l.instrument_key: pytest.approx(quotes[l.instrument_key][1] + slip if l.action == "BUY"
-                                                       else quotes[l.instrument_key][0] - slip) for l in cand.legs}
-    assert sb.open("IDEA", "i1", cand, at("10:01")) is None                      # one open trade per idea
-    grid = sb.open("GRID", cand.candidate_id, cand, at("10:01"))
-    hold = lambda p: None                                                          # no exit fires
-    below = {"PX.SPOT": 25400.0, "PX.VWAP": 25480.0}
-    assert sb.update(at("10:02"), below, hold, flat=False) == []
-    [closed] = sb.update(at("10:03"), below, hold, flat=False)
-    assert closed.id == t.id and closed.reason == "idea invalidation holds" and closed.pnl < 0
-    [flat] = sb.update(at("15:15"), below, lambda p: ("CLOSE", "time: forced flat"), flat=True)
-    assert flat.id == grid.id and flat.reason == "time: forced flat"
-    lines = sb.summary({"i1": {"thesis": "BREAKOUT_UP"}})
-    assert lines[0].startswith("BREAKOUT_UP i1 armed 10:00, shadow -") and lines[1].startswith("grid S3 10:01")
-    assert lines[-1].startswith("ideas net -") and "grid net" in lines[-1]
+def test_a_dead_idea_leaves_the_leads_ideas_and_no_row_carries_a_paper_trade(tmp_path):
+    """30 Oct: i4 died at 10:44 but stayed in the lead's IDEAS all day through its shadow trade,
+    with chain's m314 listed as unanswered in 33 briefs. Shadow trades are gone (2 Nov)."""
+    c, o = office(tmp_path)
+    armed(c.ideas, at("10:00"))
+    c.ideas.kill("i1", at("10:05"), "strategist")
+    c._run_lead(MARKET, at("10:06"), ["after reviews"])
+    assert o.called("lead")[-1]["IDEAS"] == "none: no live ideas"
+    i = c.ideas.get("i1")
+    assert "shadow" not in c._idea_row(i)
 
 
-def test_a_shadow_trade_books_at_t1_like_a_position(tmp_path, costs):
-    chain = synthetic_chain()
-    quotes = {r.instrument_key: (r.bid, r.ask) for r in chain.itertuples()}
-    sb = ShadowBook(tmp_path / "desk.db", NOW.date(), costs, lambda k: quotes[k])
-    cand, _ = build(spec(), chain, VALUES, ctx(), costs, "2026-11-03")
-    t = sb.open("IDEA", "i1", cand.resized(3, costs), at("10:00"), card=cand.card)
-    actions = iter([("BOOK", "T1: book 2 of 3 lots"), ("CLOSE", "trail")])
-    sb.update(at("10:01"), {}, lambda p: next(actions), flat=False)
-    [t] = sb.open_trades()
-    assert t.lots == 1 and t.booked != 0 and t.card["direction"] == "BULL"
-    [closed] = sb.update(at("10:02"), {}, lambda p: next(actions), flat=False)
-    # At unchanged quotes each part loses the spread and its charges: the trade's P&L is the
-    # booked part's plus the last lot's, so it is below the booked part alone.
-    assert closed.reason == "trail" and closed.booked < 0 and closed.pnl < closed.booked
-    assert closed.pnl - closed.booked == pytest.approx(closed.booked / 2, rel=0.25)     # 1 lot vs 2 lots
+def test_an_idea_stored_with_a_shadow_trade_still_loads(tmp_path):
+    book, _ = book_with_board(tmp_path)
+    i = book.propose("strategist", IDEA, at("10:00"))
+    row = {**asdict(i), "shadow": {"id": "v1", "mtm": -10.0}}            # as an older desk saved it
+    with book._lock, book._db:
+        book._db.execute("UPDATE idea SET data=? WHERE day=? AND id=?", (json.dumps(row, default=str), book.day, i.id))
+    assert book.get(i.id).id == "i1" and [x.id for x in book.all()] == ["i1"]
 
+# --- a real position's idea exits ------------------------------------------------------------
 
 def test_own_target_replaces_the_out_of_reach_expiry_target(costs):
     chain = synthetic_chain()
@@ -536,8 +516,8 @@ def test_an_ideas_target_counts_as_t1_when_in_profit_and_writes_the_day(inputs, 
     assert desk.state.open[0].at_stop == 0.0 and desk.ideas.get("i1").status == "ENTERED"
     summary = desk.ideas_day(tmp_path / "ideas", inputs.now)
     saved = json.loads((tmp_path / "ideas" / "2026-10-28.json").read_text())
-    assert saved["summary"] == summary and saved["ideas"][0]["id"] == "i1" and len(saved["shadow"]) == 2
-    assert summary[0].startswith("BREAKOUT_UP i1 armed 11:00, shadow")
+    assert saved["summary"] == summary and saved["ideas"][0]["id"] == "i1" and "shadow" not in saved
+    assert summary[0].startswith("BREAKOUT_UP i1 S3: armed 11:00, entered; ENTERED ")
 
 
 def test_an_ideas_target_not_in_profit_closes_nothing_and_tells_the_trade_manager(inputs):
@@ -622,7 +602,7 @@ def test_a_session_from_the_strategists_reply_to_an_entry(inputs):
 
 def test_wall_anchors_are_fixed_at_their_strikes_from_the_first_build(tmp_path):
     """run5: i2's target "spot > CALL_WALL_3" fired 3 minutes after arming when OI reshuffled the
-    walls, not on price; the shadow book recorded +152 for a spread worth +2,515 by the flat."""
+    walls, not on price; the spread was worth +2,515 by the flat."""
     from desk.ideas import freeze, frozen_conditions
     book, _ = book_with_board(tmp_path)
     tgt = [{"feature": "PX.SPOT", "op": ">", "threshold": "OC.CALL_WALLS.CALL_WALL_1"}]

@@ -5,7 +5,7 @@ Needs .env (UPSTOX_ACCESS_TOKEN, OpenCode Go settings). With the default
 DESK_TRADER_BACKEND=interactive, keep a Claude Code session open in this folder
 running `/loop 1m /desk-round` so each head-trader request gets a decision.
 
-Every minute: a snapshot, then the trade ideas (built, re-priced and checked; the shadow book),
+Every minute: a snapshot, then the trade ideas (built, re-priced and checked),
 then the mesh's Python side (orders, watches, wakes; never waits on a model), then its model
 calls whenever the previous ones have finished. Every 10 seconds:
 marks, stops, targets and kill switches. The feed is supervised: restarted if it dies, and
@@ -37,7 +37,6 @@ from desk.marketdata import (ChainCache, QuoteBook, candles, data_health, intrad
                              previous_5m, seed_today, stale_limits)
 from desk.regime import load_regime_config
 from desk.runner import Desk
-from desk.shadow import ShadowBook
 from desk.snapshot import Inputs
 from desk.store import MarketState, TickLog
 from desk.strategies import load_costs
@@ -132,15 +131,14 @@ async def main() -> None:
     trader = trader_transport_from_env()
     decide_within = float(getattr(trader, "deadline_s", None) or getattr(trader, "timeout_s", None)
                           or os.environ.get("DESK_TRADER_DEADLINE_S", "300"))
-    # The strategist's trade ideas and the shadow book live in the same database.
+    # The strategist's trade ideas live in the desk database.
     ideas = IdeaBook.from_cfg(db, now.date(), cfg, board=board)
     costs = load_costs()
-    shadow = ShadowBook(db, now.date(), costs, quotes, arm_min=ideas.arm_min)
     desk = Desk(cfg, regime_cfg, costs, analyst_transport_from_env(), trader,
                 quote=quotes, tick_age=state.quote_age_s, delta=lambda k: (state.get(k) or {}).get("greek_delta"),
                 journal_dir=str(store / "journal"), state_path=str(store / "desk" / "state.json"), day=day,
                 extra_sections=history, mesh=Mesh(board, snapshots), decide_within_s=decide_within,
-                ideas=ideas, shadow=shadow)
+                ideas=ideas)
     desk.quote_source = quotes.source
     if desk.restore(now.date()):
         log.info("restart: resumed today's P&L, daily stop and open positions from disk")

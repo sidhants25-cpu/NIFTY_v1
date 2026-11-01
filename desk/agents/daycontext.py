@@ -8,8 +8,8 @@ backend (`claude -p`) and a desk restart:
                 each live feature's range so far today. Nothing in it gates a trade.
   TRADER_STATE  the head trader's latest working view, its last few round notes, and the
                 entry thesis/invalidation of every open position
-  DESK_LOG      written at the close (`close_day`): the day's facts, trades, ideas and how they
-                would have done, each agent's calls, the lead's working plan and lessons. The next
+  DESK_LOG      written at the close (`close_day`): the day's facts, trades, ideas and how each
+                ended, each agent's calls, the lead's working plan and lessons. The next
                 mornings' briefs read the last HISTORY_DAYS of them (`desk_history`) as context.
 
 Stored in data/desk/trader_state/<date>.json, rewritten atomically after every round.
@@ -173,7 +173,7 @@ class DayContext:
     def close_day(self, closed: list[dict], ideas: list[str] | None = None, calls: dict | None = None,
                   plan: dict | None = None, lessons: list[str] | None = None) -> None:
         """The DESK_LOG, read by the next mornings' briefs: the day's facts (Python), trades, ideas
-        and the shadow book (desk.runner.Desk.ideas_day), each agent's calls with spot at the time
+        and how each ended (desk.runner.Desk.ideas_day), each agent's calls with spot at the time
         (desk.agents.mesh.Mesh.calls), the lead's last working plan and its lessons. Lessons are
         context for later days, not rules."""
         today = self.state["today"]

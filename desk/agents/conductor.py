@@ -1311,7 +1311,7 @@ class Conductor:
                    "max_loss": c["max_loss"], "costs": c["costs"],
                    "legs": [f"{l['action']} {l['strike']:.0f}{l['side']} @{l['price']:.2f}" for l in c["legs"]],
                    "today": c["today"], "card": c.get("card")},
-               "issue": idea.issue, "shadow": idea.shadow,
+               "issue": idea.issue,
                # Wall anchors fixed at the strikes the idea was first built on (desk.ideas.freeze).
                "walls": idea.frozen or None}
         return {k: v for k, v in row.items() if v is not None and v != []}
@@ -1336,12 +1336,11 @@ class Conductor:
             return []
         out = []
         for i in self.ideas.all():
-            if i.status not in (*LIVE, "ENTERED") and not i.shadow:
+            if i.status not in (*LIVE, "ENTERED"):
                 continue
             support, challenge, unanswered = self._stances(i)
             row = {"id": i.id, "thesis": i.spec["thesis"], "family": i.spec["family"], "status": i.status,
-                   "thread": i.thread, "support": support, "challenge": challenge, "unanswered": unanswered,
-                   "shadow": i.shadow}
+                   "thread": i.thread, "support": support, "challenge": challenge, "unanswered": unanswered}
             out.append({k: v for k, v in row.items() if v not in (None, [])})
         return out
 

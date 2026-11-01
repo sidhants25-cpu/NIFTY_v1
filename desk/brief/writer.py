@@ -99,7 +99,7 @@ futures (front-month price vs all-month OI build-up, basis), the weekly option c
 OI walls, max pain, ATM IV, straddle move), the 50 constituents (weighted breadth, point
 contributions), FII/DII cash, NSE participant-wise F&O open interest (positions, not
 turnover), LIVE_SCALE (how large the day-cumulative live features usually get) and
-DESK_HISTORY (the desk's last sessions: what it did, its ideas and how they would have done,
+DESK_HISTORY (the desk's last sessions: what it did, its ideas and how each ended,
 what each agent called, and the lessons its lead wrote). Lessons are context from earlier
 days, not rules for today.
 
