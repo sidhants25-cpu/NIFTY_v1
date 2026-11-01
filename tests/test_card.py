@@ -157,3 +157,13 @@ def test_the_broker_books_part_of_a_position(costs):
     assert pos.entry_costs == pytest.approx(entry_costs / 3)
     with pytest.raises(ValueError):
         broker.reduce(pos, 1, datetime(2026, 10, 28, 11, 21), "all of it")    # that is an exit
+
+
+def test_the_card_carries_its_distances_from_spot(costs):
+    """30 Oct: the risk officer and the devil worked out "53.1 pts, 1.35 normal moves" themselves."""
+    cand, s = built(costs, "S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)])
+    card = draft(cand, s, VALUES, ctx(), costs)
+    assert card.spot == SPOT and card.stop_pts == round(SPOT - card.stop_below, 2)
+    assert card.stop_moves == round(card.stop_pts / card.noise_pts, 2)
+    assert card.t1_pts == round(card.t1 - SPOT, 2) and card.t2_pts == round(card.t2 - SPOT, 2)
+    assert {"stop_pts", "stop_moves", "t1_pts", "t2_pts"} <= set(card.row())

@@ -188,14 +188,29 @@ def cmd_decide(args) -> int:
         print(f"REJECTED: no such recommendation in this round: {', '.join(sorted(unknown))}")
         return 1
     decision = {k: v for k, v in decision.items() if v is not None or k == "candidate_id"}
+    raw = json.loads(json.dumps(decision))
     try:
         validate(decision, TraderDecision, packet, ids)
     except AgentOutputError as exc:
         print(f"REJECTED: {exc}")
+        _keep_fault(args.request_id, str(exc), raw)
         return 1
     write_decision(args.request_id, decision, DESK_DIR)
     print(f"decision written for {args.request_id}: {args.action} {args.idea or args.candidate or ''}")
     return 0
+
+
+def _keep_fault(request_id: str, fault: str, decision: dict) -> None:
+    """A rejected decision, whole, next to the agents' faults (the packet is the request file)."""
+    try:
+        path = DESK_DIR / "faults" / f"{datetime.now():%Y-%m-%d}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        row = {"ts": datetime.now().isoformat(timespec="seconds"), "schema": "TraderDecision (decide)",
+               "request": request_id, "fault": fault, "reply": decision}
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, default=str) + "\n")
+    except OSError:
+        pass
 
 
 # --- mesh desk: drill-down -------------------------------------------------------------

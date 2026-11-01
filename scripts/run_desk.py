@@ -25,6 +25,7 @@ from desk.agents.daycontext import DayContext, load_plan
 from desk.agents.handoff import write_status
 from desk.agents.llm import analyst_transport_from_env, trader_transport_from_env
 from desk.agents.conductor import Conductor, MeshConfig, Trigger
+from desk.agents.desk import set_fault_log
 from desk.agents.mesh import Mesh
 from desk.bars import BarBuilder
 from desk.config import access_token, load_events, load_free_float_shares, load_groups, load_settings
@@ -112,6 +113,8 @@ async def main() -> None:
     quotes = QuoteBook(state, feed_live)
 
     store = Path(cfg["storage"]["dir"])
+    # Every agent reply that fails a check, whole, with its packet (desk.agents.desk.set_fault_log).
+    set_fault_log(store / "desk" / "faults" / f"{now:%Y-%m-%d}.jsonl")
     snapshots = SnapshotLog(store / "desk" / "snapshots" / f"{now:%Y-%m-%d}.jsonl")
     if snapshots.items:
         log.info("restart: %d snapshots from earlier today reloaded", len(snapshots.items))

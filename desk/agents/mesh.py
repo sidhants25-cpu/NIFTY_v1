@@ -4,12 +4,14 @@ lens()    the DESK section added to an agent's packet on every call:
             WAKE               why it was called (its heartbeat, a watch, a question, a change)
             MANDATE            the head trader's standing instruction to it, if any
             NOTEBOOK           its own stance, conviction, hypotheses and last review time
-            SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now]
+            SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now,
+                               change] (change only when both are numbers)
             TAPE               every other analyst's latest stance: [stance, conviction, time, msg id, view]
             DESK_PLAN          the lead's working plan: the day so far and what the desk watches
             MY_RECORD          the agent's own calls today, each with spot (and VIX for vol) then
                                and now, so it can judge its record itself
-            INBOX              open threads it is in; each ref printed as [value then, value now]
+            INBOX              open threads it is in; each ref printed as [value then, value now,
+                               change]
           A section the prompts point to that is empty (NOTEBOOK, TAPE, DESK_PLAN, INBOX) says so
           in words (EMPTY) rather than being left out.
 record_*  after the call: the review becomes a CLAIM on the board and updates the notebook;
@@ -55,6 +57,20 @@ def _scalar(v: Any) -> Any:
 
 def _round(v: Any) -> Any:
     return round(v, 2) if isinstance(v, float) else v
+
+
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def then_now(then: Any, now: Any) -> list:
+    """[then, now], and the change (now - then) when both are numbers: agents compared the two
+    and typed the difference themselves (30 Oct: "PUT_WALL_1 lost 626340 OI", "RELIANCE subtracts
+    9.83"), a number no packet held, so it was redacted. Python gives it to copy instead."""
+    then, now = _round(then), _round(now)
+    if _is_num(then) and _is_num(now):
+        return [then, now, _round(now - then)]
+    return [then, now]
 
 
 def _first_sentence(text: str, limit: int = 200) -> str:
@@ -116,7 +132,7 @@ class Mesh:
                 for f, v in m["refs"].items():
                     then, now = _round(v), _round(_scalar(now_values.get(f)))
                     if then is not None or now is not None:
-                        refs[f] = then if then == now else [then, now]
+                        refs[f] = then if then == now else then_now(then, now)
                 m["refs"] = refs
                 for k in ("snap", "thread"):
                     m.pop(k, None)
@@ -140,7 +156,7 @@ class Mesh:
                 return abs(new / old - 1)
             return float("inf")
         kept = sorted(diff.items(), key=size, reverse=True)[:CHANGES_KEPT]
-        return {"FROM": since, **{f: [_round(a), _round(b)] for f, (a, b) in kept}}
+        return {"FROM": since, **{f: then_now(a, b) for f, (a, b) in kept}}
 
     @staticmethod
     def visible_ids(lens: dict, ideas: list[dict] = ()) -> set[str]:

@@ -84,11 +84,16 @@ def test_validator_rejects_invented_numbers_and_ids():
         validate({**ok, "price_target": 25800}, PriceView, MARKET)  # extra fields forbidden
 
 
-def test_validator_trims_long_text_and_drops_null_extras():
+def test_validator_keeps_long_text_whole_and_drops_null_extras():
+    """A length in a schema is guidance shown to the agent: Python never rejects or cuts for it."""
     ok = {"bias": "BULL", "conviction": "MED", "evidence": ["PX.VWAP"],
           "rationale": "Spot holds above VWAP. " * 40 + "Long build-up."}
     v = validate({**ok, "evidence_note": None}, PriceView, MARKET)
-    assert len(v.rationale) <= 600 and v.rationale.endswith("VWAP.")
+    assert v.rationale == ok["rationale"] and len(v.rationale) > 600
+    d = validate({"action": "NO_TRADE", "size_choice": "NONE", "thesis": "Flat. " * 300, "invalidation": "n/a",
+                  "watch": "PX.SPOT against PX.VWAP " * 20}, TraderDecision, MARKET)
+    assert len(d.thesis) == 1800 and len(d.watch) > 200                       # the head trader too
+    assert '"maxLength": 800' in json.dumps(TraderDecision.model_json_schema())  # still shown to the agent
     with pytest.raises(AgentOutputError, match="schema"):  # a long text does not excuse a real error
         validate({**ok, "bias": "VERY_BULL"}, PriceView, MARKET)
 
@@ -353,7 +358,7 @@ def test_an_extra_field_copied_from_the_board_is_dropped_not_fatal():
     reply = _view(rationale="x " * 400, post=[{"k": "OBS", "to": None, "re": None, "refs": ["PX.SPOT"], "say": "ok",
                                                "c": "LOW"}])
     v = validate(reply, PriceView, MARKET)
-    assert len(v.rationale) <= 600 and v.post[0].say == "ok"
+    assert len(v.rationale) == 800 and v.post[0].say == "ok"
 
 
 def test_the_team_charter_and_the_to_field_name_every_addressable_seat():
@@ -366,3 +371,31 @@ def test_the_team_charter_and_the_to_field_name_every_addressable_seat():
     to = Note.model_fields["to"].description
     for a in AGENTS:
         assert f"\n- {a}: " in RULES and a in to
+
+
+def test_a_number_shortened_from_the_packet_passes_a_worked_out_one_does_not():
+    """30 Oct: "my BULL calls at 23088-23107" for spot 23087.5 / 23107.3 was redacted; with 4 or
+    more significant digits a copy cut or rounded to the digits written passes."""
+    allowed = packet_numbers({"SPOT": [23107.3, 23087.5, 22809.35], "NOISE": 39.43, "SKEW": 1.34})
+    assert foreign_numbers("my BULL calls at 23088-23107 were wrong; CPR 22809 held", allowed) == []
+    assert foreign_numbers("spot 23109 next", allowed) == ["23109"]          # not within a unit of a value
+    assert foreign_numbers("VWAP 1.35 normal moves away, 55 points", allowed) == ["1.35", "55"]  # short: exact only
+
+
+def test_a_reply_that_fails_a_check_is_kept_whole_with_its_packet(tmp_path):
+    from desk.agents.desk import _ask, set_fault_log
+    log = tmp_path / "faults.jsonl"
+    set_fault_log(log)
+    try:
+        bad = {"bias": "BULL", "conviction": "MED", "evidence": ["PX.SPOT"], "rationale": "Spot 26000 next."}
+        dropped = []
+        v = _ask(lambda s, u, j: json.dumps(bad), "sys", MARKET, PriceView, None, dropped=dropped)
+        assert "26000" not in v.rationale
+        with pytest.raises(AgentOutputError):
+            _ask(lambda s, u, j: json.dumps(bad), "sys", MARKET, PriceView, None)   # strict: rejected twice
+    finally:
+        set_fault_log(None)
+    rows = [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines()]
+    assert [r["attempt"] for r in rows] == [1, 1, 2] and all(r["schema"] == "PriceView" for r in rows)
+    assert all("26000" in r["reply"] for r in rows) and rows[0]["packet"] == MARKET   # as written, not redacted
+    assert "redacted" in rows[0]["fault"][0] and "numbers not present" in rows[1]["fault"]

@@ -17,6 +17,7 @@ Without the list (the head trader) any fault rejects the reply.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import re
 from typing import Any
@@ -70,13 +71,48 @@ def packet_numbers(packet: Any) -> set[float]:
     return nums
 
 
+# A number written with this many significant digits or more may be a shortened copy of a packet
+# value (23107 for 23107.3, 22809 for 22809.35). 30 Oct: 19 of the 47 numbers redacted or rejected
+# were such copies of spot levels. Shorter numbers (55, 1.35) must match exactly: too many packet
+# values sit near them for a match to show the number was copied (with 3 digits the risk
+# officer's own 53.1 / 39.43 = 1.35 passed against an unrelated 1.34).
+SHORTENED_MIN_DIGITS = 4
+
+
+def _sig_digits(s: str) -> int:
+    return len(s.replace(",", "").replace("+", "").replace("-", "").replace(".", "").lstrip("0"))
+
+
+def _decimals(s: str) -> int:
+    return len(s.split(".", 1)[1]) if "." in s else 0
+
+
+def _shortened_copy(s: str, v: float, values: list[float]) -> bool:
+    """True if `v` (as written in `s`) is a packet value cut or rounded to the digits written:
+    within one unit of its last digit."""
+    if _sig_digits(s) < SHORTENED_MIN_DIGITS:
+        return False
+    unit = 10.0 ** -_decimals(s)
+    for x in {v, abs(v)}:
+        i = bisect.bisect_left(values, x - unit + 1e-9)
+        if i < len(values) and values[i] < x + unit - 1e-9:
+            return True
+    return False
+
+
 def foreign_numbers(text: str, allowed: set[float]) -> list[str]:
     bad = []
+    values = None
     for m in NUM.findall(CLOCK.sub(" ", text)):
-        v = float(m.replace(",", ""))
+        s = m.rstrip(",")
+        v = float(s.replace(",", ""))
         if v.is_integer() and int(v) in FREE_INTEGERS:
             continue
-        if round(v, 6) not in allowed and round(abs(v), 6) not in allowed:
+        if round(v, 6) in allowed or round(abs(v), 6) in allowed:
+            continue
+        if values is None:
+            values = sorted(allowed)
+        if not _shortened_copy(s, v, values):
             bad.append(m)
     return bad
 
@@ -133,18 +169,8 @@ def _resolve_all(fids: list[str], keys: set[str], what: str) -> list[str]:
     return out
 
 
-def _trim(text: str, limit: int) -> str:
-    """Cut to `limit` characters at the last sentence end, else the last space."""
-    cut = text[:limit]
-    end = cut.rfind(". ")
-    if end >= limit // 2:
-        return cut[:end + 1]
-    return cut[:cut.rfind(" ")] if " " in cut else cut
-
-
 def _repair(data: Any, exc: ValidationError, dropped: list[str] | None = None) -> bool:
-    """Fix in place what costs a whole read for nothing: an over-long string (trimmed at a
-    sentence end), an extra key set to null, an extra key inside a post, watch or hypothesis
+    """Fix in place what costs a whole read for nothing: an extra key set to null, an extra key inside a post, watch or hypothesis
     (dropped), and a number where a string is due (a threshold copied as 1.32, not "1.32").
     A top-level extra with a value is still an error (it may carry an invented number).
     With `dropped`, any other fault inside an optional list item drops that item, and one
@@ -159,10 +185,7 @@ def _repair(data: Any, exc: ValidationError, dropped: list[str] | None = None) -
         except (KeyError, IndexError, TypeError):
             return False
         loc = err["loc"]
-        if err["type"] == "string_too_long" and isinstance(parent[last], str):
-            limit = err["ctx"]["max_length"]
-            fixes.append(lambda p=parent, k=last, n=limit: p.__setitem__(k, _trim(p[k], n)))
-        elif err["type"] == "extra_forbidden" and (err["input"] is None or path):
+        if err["type"] == "extra_forbidden" and (err["input"] is None or path):
             # Agents copy fields they see on the board (a post's "c"); nothing reads them.
             fixes.append(lambda p=parent, k=last: p.pop(k))
         elif err["type"] == "string_type" and isinstance(err["input"], (int, float)) \
