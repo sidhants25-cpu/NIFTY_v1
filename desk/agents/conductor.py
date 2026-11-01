@@ -512,7 +512,8 @@ class Conductor:
                     out.append(reason)
             once("entered", f"ENTERED {cid}: a new trade; read its thesis and card")
             if p.get("T1_DONE"):
-                once("t1", f"T1 {cid}: half booked or the stop at breakeven; manage the rest")
+                once("t1", f"T1 {cid}: stop at breakeven (half booked if it had 2 or more lots; "
+                                   f"with 1 lot nothing booked, the whole lot still runs); manage it")
             if p.get("TARGET_HELD"):
                 once("target", f"TARGET {cid}: the idea's target conditions hold, not taken as T1 "
                                f"(T1 done or not in profit); book, exit or let it run?")

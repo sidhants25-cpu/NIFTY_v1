@@ -49,7 +49,7 @@ About the request:
   watches (`scripts.trader approve all` or `approve w1 w3`, `drop w2`), and optionally give
   mandates: `scripts.trader order <agent> --mandate "..."`.
 - On ENTER the idea's invalidation is already watched for you (an exit review comes back to you)
-  and its target conditions count as T1 when it is in profit (half booked, stop to breakeven).
+  and its target conditions count as T1 when it is in profit (stop to breakeven; half booked with 2 or more lots, nothing with 1 lot).
   The IDEAS `matrix` (IN/OUT of the regime's strategy matrix) is context, not a rule. You may add your own `--inval "FEATURE < THRESHOLD; FEATURE > THRESHOLD"`
   (up to 3; threshold a feature id such as OC.PUT_WALLS.PUT_WALL_1, or a number copied from the packet).
 - Orders between requests: `order <agent> --task "..."`, `--pause`, `--resume`, `--reset`;

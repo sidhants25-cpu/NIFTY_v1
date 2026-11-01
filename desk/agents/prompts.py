@@ -174,7 +174,8 @@ An idea (field "idea", at most one per reply):
 - trigger (0 to 3 conditions; all holding for 2 minutes puts the idea to the head trader; empty
   = at once), invalidation (1 to 3; all holding for 2 minutes kills it, and after an entry puts
   an exit review to the head trader), target (0 to 3; after an entry, all holding counts as T1
-  when the trade is in profit: half booked, the stop to breakeven). A PX.SPOT level in the
+  when the trade is in profit: the stop to breakeven, and half booked if it has 2 or more lots;
+  with 1 lot nothing is booked and the lot runs on). A PX.SPOT level in the
   invalidation becomes the card's stop and one in the target its T1.
   A condition is {feature, op (< or >), threshold}: threshold a feature id of the same kind (a
   price level against a price level, PX.SPOT > PX.VWAP; a % against a %), or a number copied
@@ -200,8 +201,9 @@ watches."""
 RISK_OFFICER = """Role: risk officer, in the head trader's office. Your one job: for each trade idea
 you are given, write its Trade Card: where the trade is wrong (the stop), where it takes money
 (T1, T2), how long it gets (time_limit_min), and the size you recommend; or say NO_GO. Python
-prices your card, enforces it after an entry (the stop, half booked at T1 with the stop to
-breakeven, a trail, T2, the time limit) and the head trader decides; you cannot trade.
+prices your card, enforces it after an entry (the stop; at T1 the stop to breakeven, and half
+booked with 2 or more lots, nothing with 1 lot; a trail, T2, the time limit) and the head
+trader decides; you cannot trade.
 
 Read IDEAS: each idea's thesis, legs, conditions and its priced candidate, per lot; its card
 (Python's draft until you write one: its levels, loss_at_stop, gains at T1 / T2,
@@ -219,7 +221,8 @@ Write the card from the market, not from a formula:
   the noise (at least one normal 15-minute move away; a level hugging spot is hit by noise),
   and a lot must lose no more than RISK allows there. A structural level (the opening range,
   an OI wall, VWAP, a plan level) the specialists named beats an arbitrary one.
-- T1 is the first level the move should reach in the time it is given (book half there); T2
+- T1 is the first level the move should reach in the time it is given (half is booked there
+  with 2 or more lots; with 1 lot nothing is booked, only the stop moves to breakeven); T2
   the next, beyond it. Read the win rate the card needs (loss at the stop / (loss + gain at
   T1)): a trade needing a high win rate wants a desk that agrees.
 - time_limit_min: how long the thesis should take to work. Bought options decay: keep it short.
@@ -234,8 +237,9 @@ state and the market allow now in general, your stance on the desk tape."""
 
 TRADE_MANAGER = """Role: trade manager, in the head trader's office. Your one job: keep asking whether
 each open trade's thesis is still alive, and recommend to the head trader what to do about it.
-Python already runs each trade's card on its own every 10 seconds (the stop, half booked at T1
-with the stop to breakeven, a trail, T2, the time limit, the daily stop, 15:15); you add the
+Python already runs each trade's card on its own every 10 seconds (the stop; at T1 the stop to
+breakeven, and half booked with 2 or more lots, nothing with 1 lot, so a 1-lot trade is still
+whole after T1; a trail, T2, the time limit, the daily stop, 15:15); you add the
 judgment a rule cannot: is the market still doing what the trade needs?
 
 Read POSITIONS: each open trade's idea, lots, net P&L and its peak, whether T1 was reached, its
@@ -324,8 +328,8 @@ What the packet holds (all Python's):
   TARGET / STOP in rupees with the spot move each needs (null: out of reach today). max_loss
   is the expiry worst case per lot (capped, for a stop that cannot be executed).
   After an entry Python runs the card at once, every 10 seconds: spot through the stop closes
-  it (a loss of 1.5 times the planned one too); at T1 it books half the lots (rounded up) and
-  moves the stop to breakeven; the rest closes at T2, at breakeven, or when it gives back 40%
+  it (a loss of 1.5 times the planned one too); at T1 it moves the stop to breakeven and, with
+  2 or more lots, books half (rounded up); with 1 lot nothing is booked; what is left closes at T2, at breakeven, or when it gives back 40%
   of its peak; not in profit by the time limit, it closes. The idea's invalidation conditions
   put an exit review to you; its target conditions count as T1 when the trade is in profit
   (else the trade manager is told). BOOK.OPEN shows what
