@@ -45,7 +45,8 @@ ANALYST_KINDS = {Kind.OBS, Kind.CLAIM, Kind.SUPPORT, Kind.CHALLENGE, Kind.ASK, K
 class Note(Strict):
     """A message an analyst posts to the board. Python adds id, time and snapshot."""
     k: Kind
-    to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, devil, lead, opus), or null for the whole desk")
+    to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, strategist, risk, manager, devil, lead, "
+                                                               "opus), or null for the whole desk")
     re: str | None = Field(default=None, description="id of the board message this replies to, e.g. 'm38'")
     refs: list[str] = Field(default_factory=list, max_length=6, description="feature ids the point rests on")
     say: str = Field(max_length=400, description="the point and its reason; numbers only if copied from the packet")

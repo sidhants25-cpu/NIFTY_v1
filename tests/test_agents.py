@@ -354,3 +354,15 @@ def test_an_extra_field_copied_from_the_board_is_dropped_not_fatal():
                                                "c": "LOW"}])
     v = validate(reply, PriceView, MARKET)
     assert len(v.rationale) <= 600 and v.post[0].say == "ok"
+
+
+def test_the_team_charter_and_the_to_field_name_every_addressable_seat():
+    """Q3: the shared rules say who is on the desk and what each owns, and a post's `to` field
+    lists every seat the validator accepts."""
+    from desk.agents.prompts import RULES
+    from desk.agents.roles import AGENTS
+    from desk.agents.schemas import Note
+
+    to = Note.model_fields["to"].description
+    for a in AGENTS:
+        assert f"\n- {a}: " in RULES and a in to

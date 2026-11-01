@@ -253,7 +253,7 @@ validation.", `conductor.py:1088`).
 
 ---
 
-## Q3. Team charter in the shared prompt
+## Q3. Team charter in the shared prompt (BUILT 2 Nov)
 
 ### Problem
 
@@ -450,7 +450,7 @@ change started.
 
 ### Found during the test (not built; next candidate)
 
-- **Lead and risk officer time out at 90 s.** Live 30 Oct: the lead abstained on timeout 4 times
+- **Lead and risk officer time out at 90 s.** BUILT 2 Nov: both get their own 180 s (`DESK_LEAD_TIMEOUT_S`, `DESK_RISK_TIMEOUT_S`), like the strategist. Live 30 Oct: the lead abstained on timeout 4 times
   (09:27, 10:01, 10:08, 13:58) and the risk officer once (09:56); replay A: risk 3 times, lead
   once. A timeout wastes 90 s and produces nothing; risk sits on the entry path. Options to test:
   their own longer timeout (as D3 did for the strategist), or lower reasoning effort for these
