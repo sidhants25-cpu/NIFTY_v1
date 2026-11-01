@@ -182,6 +182,8 @@ def trader_transport_from_env() -> Transport:
         from desk.agents.handoff import InteractiveTraderTransport
 
         return InteractiveTraderTransport(deadline_s=float(os.environ.get("DESK_TRADER_DEADLINE_S", "300")))
+    if backend == "deepseek":  # same gateway and model as the analysts
+        return analyst_transport_from_env()
     if backend == "claude_code":
         return ClaudeCodeTransport(model, effort)
     if backend == "anthropic_api":

@@ -77,6 +77,20 @@ def test_inbox_drops_threads_already_read_unless_a_question_is_owed(tmp_path):
     assert b.inbox("price", seen=3) == [] and [t["thread"] for t in b.inbox("price", seen=0)] == [obs, ask]
 
 
+
+def test_a_watch_notice_stays_out_of_its_owners_inbox(tmp_path):
+    b = board(tmp_path)
+    w = b.post("python", "OBS", "Watch PX.SPOT < PX.VWAP fired. Bull view wrong below VWAP.", at("10:00"), to="price")
+    assert b.inbox("price") == []                                    # the owner reads it in its WAKE
+    assert [m["id"] for m in b.messages()] == [w]                     # still on the board
+    idea = b.post("python", "OBS", "i1 ARMED.", at("10:01"))          # other Python notes still reach it
+    assert [t["thread"] for t in b.inbox("price")] == [idea]
+    b.post("chain", "ASK", "Does the VWAP break hold?", at("10:02"), to="price", re=w)
+    box = {t["thread"]: t for t in b.inbox("price")}
+    assert [m["k"] for m in box[w]["msgs"]] == ["ASK"]                # a reply on its thread still shows
+    late = b.post("python", "OBS", "Watch OC.PCR_OI < 0.9 fired.", at("10:03"))   # a desk-wide one is not the owner's
+    assert late in {t["thread"] for t in b.inbox("price")}
+
 def test_notebooks_and_summary_survive_a_restart(tmp_path):
     b = board(tmp_path)
     b.save_notebook("price", {"stance": "BULL", "c": "MED"}, at("10:00"))

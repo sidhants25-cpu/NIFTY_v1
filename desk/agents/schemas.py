@@ -90,7 +90,8 @@ class AnalystBase(Strict):
     hypotheses: list[Hypothesis] | None = Field(default=None, max_length=3,
                                                 description="replaces your notebook hypotheses; omit to keep them")
     post: list[Note] = Field(default_factory=list, max_length=2,
-                             description="messages to other agents: ASK, ANSWER, SUPPORT, CHALLENGE, OBS")
+                             description="messages to other agents: ANSWER every ASK or CHALLENGE addressed to you, "
+                                         "ASK, SUPPORT, CHALLENGE; OBS only for news your review does not say")
     watches: list[WatchProposal] = Field(default_factory=list, max_length=2,
                                          description="tripwires that should wake you; at most 3 live per agent")
 
@@ -274,7 +275,8 @@ class StrategistReply(AnalystBase):
     idea: IdeaSpec | None = Field(default=None, description="a new idea, or null")
     kill: list[str] = Field(default_factory=list, max_length=3, description="ids of your live ideas to drop")
     post: list[Note] = Field(default_factory=list, max_length=3,
-                             description="messages: ANSWER each challenge on your idea, ASK an agent, OBS")
+                             description="messages: ANSWER every ASK or CHALLENGE addressed to you (each challenge "
+                                         "on your idea), ASK an agent; OBS only for news your review does not say")
 
 
 class Verdict(str, Enum):

@@ -435,10 +435,18 @@ def test_the_strategist_keeps_a_notebook_sits_on_the_tape_and_is_woken_by_its_wa
         woken = minute(c, snaps, day, t, market=below).woken
         if "strategist" in woken:
             break
-    assert woken["strategist"] == [f"WATCH {w.describe()} fired"]
+    wake = f"WATCH {w.describe()} fired. {w.note}" if w.note else f"WATCH {w.describe()} fired"
+    assert woken["strategist"] == [wake]
     packet = [p for r, p in d.calls if r == "strategist"][-1]
     assert packet["DESK"]["NOTEBOOK"]["hyp"] == [[hyp[0]["text"], "PX.ADX_15M"]]
-    assert packet["DESK"]["WAKE"] == [f"WATCH {w.describe()} fired"]
+    assert packet["DESK"]["WAKE"] == [wake]
+    # The board's "Watch ... fired" post is not repeated in its INBOX (WAKE already says it) ...
+    inbox = packet["DESK"]["INBOX"]
+    assert not any(m["say"].startswith("Watch ") for th in (inbox if isinstance(inbox, list) else [])
+                   for m in th.get("msgs", []))
+    # ... but it stays on the board for the head trader, the lead and the log.
+    assert any(m["f"] == "python" and m["say"].startswith("Watch ") and m["to"] == "strategist"
+               for m in c.board.messages())
 
 
 def test_the_risk_officer_sits_on_the_tape_and_answers_a_challenge_on_its_card(tmp_path):

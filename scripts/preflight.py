@@ -65,6 +65,8 @@ def check(day: date, smoke: bool = False, trader_smoke: bool = False) -> tuple[l
         warnings.append('Interactive trader requires an open Claude Code session running /loop 1m /desk-round; availability and quota are not checked')
         if not (ROOT / '.claude/commands/desk-round.md').exists():
             fail('Install /desk-round: python -m scripts.install_claude_commands')
+    elif backend == 'deepseek':
+        pass  # same transport as the analysts, checked above
     elif backend == 'claude_code':
         if not shutil.which('claude'):
             fail('Claude Code executable not found on PATH for headless trader')
@@ -76,7 +78,7 @@ def check(day: date, smoke: bool = False, trader_smoke: bool = False) -> tuple[l
         except ImportError:
             fail('Install anthropic for the configured trader')
     else:
-        fail('Unknown DESK_TRADER_BACKEND; use interactive, claude_code or anthropic_api')
+        fail('Unknown DESK_TRADER_BACKEND; use interactive, deepseek, claude_code or anthropic_api')
     storage = ROOT / cfg.get('storage', {}).get('dir', 'data')
     state = storage / 'desk/state.json'
     if state.exists():

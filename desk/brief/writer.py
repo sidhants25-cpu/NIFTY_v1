@@ -311,6 +311,10 @@ def brief_transport_from_env() -> Transport:
     backend = os.environ.get("BRIEF_BACKEND", "claude_code").lower()
     model = os.environ.get("BRIEF_MODEL", "claude-opus-5-5")
     effort = os.environ.get("BRIEF_EFFORT", "high")
+    if backend == "deepseek":  # same gateway and model as the analysts
+        from desk.agents.llm import analyst_transport_from_env
+
+        return analyst_transport_from_env()
     if backend == "claude_code":
         return ClaudeCodeTransport(model, effort, timeout_s=float(os.environ.get("BRIEF_TIMEOUT_S", "900")))
     if backend == "anthropic_api":

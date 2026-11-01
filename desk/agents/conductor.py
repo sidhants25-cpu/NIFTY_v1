@@ -94,6 +94,12 @@ def day_sd(spot: float, atm_iv: float) -> float:
     return spot * atm_iv / 100 / math.sqrt(252)
 
 
+def _watch_wake(w: Watch) -> str:
+    """The owner's WAKE line for its fired watch, with the note it set the watch with. The board's
+    "Watch ... fired" post is kept out of the owner's INBOX (Board.inbox), so this is where it reads it."""
+    return f"WATCH {w.describe()} fired. {w.note}" if w.note else f"WATCH {w.describe()} fired"
+
+
 def _no_devil(trigger: "Trigger", case: str | None) -> str:
     """What the head trader's DEVIL says when the devil did not run, so an empty field is not
     read as an argument to answer (or supplied)."""
@@ -452,7 +458,7 @@ class Conductor:
                     wakes[s].append(f"TASK {m['id']} from {m['f']}")
         for w in out.fired:
             if w.owner in SPECIALISTS:
-                wakes[w.owner].append(f"WATCH {w.describe()} fired")
+                wakes[w.owner].append(_watch_wake(w))
             if w.on_fire == "owner+lead":
                 lead_wake.append(f"watch {w.id} fired")
             elif w.on_fire.startswith("ask:") and w.on_fire[4:] in SPECIALISTS:
@@ -512,7 +518,8 @@ class Conductor:
                     out.append(reason)
             once("entered", f"ENTERED {cid}: a new trade; read its thesis and card")
             if p.get("T1_DONE"):
-                once("t1", f"T1 {cid}: half booked or the stop at breakeven; manage the rest")
+                once("t1", f"T1 {cid}: stop at breakeven (half booked if it had 2 or more lots; "
+                                   f"with 1 lot nothing booked, the whole lot still runs); manage it")
             if p.get("TARGET_HELD"):
                 once("target", f"TARGET {cid}: the idea's target conditions hold, not taken as T1 "
                                f"(T1 done or not in profit); book, exit or let it run?")
@@ -594,7 +601,7 @@ class Conductor:
         """Why the strategist should look this minute (its stance-change wake is added in `work`)."""
         if self.ideas is None or paused or now.time() > self.cfg.last_decision:
             return []
-        out = [f"WATCH {w.describe()} fired" for w in fired if w.owner == STRATEGIST]
+        out = [_watch_wake(w) for w in fired if w.owner == STRATEGIST]
         if opening:
             out.append("OPENING: the desk's first reads and the day's context; propose an idea if a setup is clear")
         tried = self.board.get("tried", {}).get(STRATEGIST)

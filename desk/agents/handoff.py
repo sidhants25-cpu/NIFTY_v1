@@ -11,6 +11,7 @@ arrives before the deadline the round is NO_TRADE.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -20,6 +21,7 @@ from desk.config import ROOT
 from desk.files import atomic_write
 
 DESK_DIR = ROOT / "data" / "desk"
+log = logging.getLogger(__name__)
 
 
 def _atomic_write(path: Path, data: dict) -> None:
@@ -82,5 +84,13 @@ def write_decision(request_id: str, decision: dict, root: str | Path = DESK_DIR)
     return path
 
 
-def write_status(status: dict, root: str | Path = DESK_DIR) -> None:
-    _atomic_write(Path(root) / "status.json", status)
+def write_status(status: dict, root: str | Path = DESK_DIR) -> bool:
+    """Write status.json for readers (scripts.trader status). It is a convenience copy that is
+    rewritten every few seconds, so a write that still fails after atomic_write's retries is
+    logged and skipped, never allowed to stop the desk. True when written."""
+    try:
+        _atomic_write(Path(root) / "status.json", status)
+        return True
+    except OSError as e:
+        log.warning("status.json not written this cycle (%s); the next write retries", e)
+        return False

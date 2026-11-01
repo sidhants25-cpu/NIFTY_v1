@@ -165,6 +165,9 @@ class Board:
                 continue
             if not (agent in t["members"] or (root["to"] is None and root["k"] in DESK_WIDE)):
                 continue
+            msgs = [m for m in msgs if not _own_watch_notice(m, agent)]
+            if not msgs:
+                continue
             answered = {m["re"] for m in msgs if m["f"] == agent}
             owed = any(m["to"] == agent and m["k"] in ("ASK", "CHALLENGE") and m["id"] not in answered
                        for m in msgs)
@@ -257,3 +260,10 @@ def _row(r: sqlite3.Row) -> dict:
 def _thread(r: sqlite3.Row) -> dict:
     return {"id": r["id"], "topic": r["topic"], "members": json.loads(r["members"]), "status": r["status"],
             "state": r["state"], "opened": r["opened"], "updated": r["updated"]}
+
+
+def _own_watch_notice(m: dict, agent: str) -> bool:
+    """Python's "Watch ... fired" post to the watch's owner: the owner already reads it in its
+    DESK.WAKE (with the watch's note), so it does not take one of the owner's INBOX slots. It stays
+    on the board for the head trader, the lead and the log."""
+    return m["f"] == "python" and m["k"] == "OBS" and m["to"] == agent and m["say"].startswith("Watch ")
