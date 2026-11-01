@@ -95,6 +95,9 @@ def _mesh_view(r: dict, left: float) -> None:
     print(f"DESK_PLAN (the lead's working plan)  {_compact(p.get('DESK_PLAN'))}")
     b = p.get("BRIEF")
     print(f"BRIEF ({b['t']} {b['id']})  {b['text']}" if b else "BRIEF  none yet")
+    f = p.get("DESK_FACTS")
+    if f:
+        print("DESK_FACTS  " + "  ".join(f"{k}: {json.dumps(v)}" for k, v in f.items()))
     print("DEVIL  " + (json.dumps(p["DEVIL"]) if p.get("DEVIL") else "none"))
     for w in p.get("WATCHES") or []:
         print(f"WATCH  {' '.join(str(x) for x in w)}")

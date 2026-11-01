@@ -183,9 +183,10 @@ class LeadReport(Strict):
     and chases; it does not trade."""
     desk_plan: DeskPlan = Field(description="the working plan (replaces the last)")
     threads: list[ThreadUpdate] = Field(default_factory=list, max_length=6)
-    brief: str = Field(max_length=600, description="for the head trader, this request only: open splits with both "
-                                                   "sides and message ids, unanswered questions, stale views (the "
-                                                   "story is in desk_plan)")
+    brief: str = Field(max_length=400, description="for the head trader, this request only: the open splits that "
+                                                   "matter for a decision now, both sides with message ids, and why "
+                                                   "they matter. Python lists ideas, positions, ended ideas, stale "
+                                                   "views and unanswered questions: do not repeat them")
     escalate: str | None = Field(default=None, max_length=200,
                                  description="why the head trader must look now; null if nothing needs it")
     chase: list[Note] = Field(default_factory=list, max_length=2, description="ASKs chasing unanswered questions")
@@ -337,6 +338,9 @@ class Rec(Strict):
 
 class ManagerReply(AnalystBase):
     """The trade manager: its read of the open trades (health, on the tape) and its recommendations."""
+    rationale: str = Field(max_length=400, description="whether each thesis is alive and why, citing the features "
+                                                       "that decide it; Python prints the position's numbers next to "
+                                                       "it, so do not restate them")
     health: Health = Field(description="GREEN, AMBER or RED: the open trades' theses as you read them now")
     recs: list[Rec] = Field(default_factory=list, max_length=2)
     post: list[Note] = Field(default_factory=list, max_length=3,

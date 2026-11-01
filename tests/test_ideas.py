@@ -440,13 +440,16 @@ def test_the_lead_sees_ideas_and_who_backs_them(tmp_path):
     c.board.post("chain", "SUPPORT", "Writers add at the wall.", at("10:01"), re=c.ideas.get("i1").thread)
     c.board.post("breadth", "CHALLENGE", "Banks lag.", at("10:02"), re=c.ideas.get("i1").thread)
     c._run_lead(MARKET, at("10:03"), ["after reviews"])
-    ideas = o.called("lead")[0]["IDEAS"]
-    assert ideas == [{"id": "i1", "thesis": "FADE_DOWN", "family": "S4", "status": "ARMED", "thread": "m1",
-                      "support": ["chain"], "challenge": ["breadth"], "unanswered": ["m3 breadth"]}]
+    [row] = o.called("lead")[0]["IDEAS"]
+    trigger = row.pop("trigger")                     # its conditions with the values now (H1)
+    assert trigger and all(len(c) == 5 for c in trigger)
+    assert row == {"id": "i1", "thesis": "FADE_DOWN", "family": "S4", "status": "ARMED", "thread": "m1",
+                   "support": ["chain"], "challenge": ["breadth"], "unanswered": ["m3 breadth"]}
+    assert o.called("lead")[0]["POSITIONS"] == "none: no open trade"
 
 
 
-def test_the_lead_is_told_which_ideas_ended_since_it_last_ran(tmp_path):
+def test_the_lead_is_told_every_idea_that_ended_today(tmp_path):
     c, o = office(tmp_path)
     c._run_lead(MARKET, at("09:28"), ["after reviews"])
     i = c.ideas.propose("strategist", IDEA, at("09:29"))
@@ -454,7 +457,20 @@ def test_the_lead_is_told_which_ideas_ended_since_it_last_ran(tmp_path):
     c._run_lead(MARKET, at("09:30"), ["after reviews"])
     assert o.called("lead")[-1]["IDEAS_ENDED"] == [["i1", "REJECTED", "09:29", "today.POP_PCT 0.0 is under the floor 30.0"]]
     c._run_lead(MARKET, at("09:36"), ["after reviews"])
-    assert "IDEAS_ENDED" not in o.called("lead")[-1]                 # told once
+    # Every run, not once: the lead's packet is its only memory of the day's ideas (H1).
+    assert o.called("lead")[-1]["IDEAS_ENDED"] == o.called("lead")[-2]["IDEAS_ENDED"]
+
+
+def test_an_armed_reason_says_when_its_idea_has_since_ended(tmp_path):
+    """Replay 30 Oct (2 Nov): i4 armed 10:26; the strategist's kill landed while the 10:28 request
+    was being prepared, and the head trader was still told "IDEA i4 ARMED"."""
+    c, o = office(tmp_path)
+    armed(c.ideas, at("10:00"))
+    reason = "IDEA i1 ARMED: FADE_DOWN S4"
+    assert c._as_of_now(reason) == reason
+    c.ideas.kill("i1", at("10:01"), "strategist")
+    assert c._as_of_now(reason) == reason + " [since then DEAD: killed by strategist]"
+    assert c._as_of_now("REGIME.TREND UP -> RANGE") == "REGIME.TREND UP -> RANGE"
 
 
 def test_a_dead_idea_leaves_the_leads_ideas_and_no_row_carries_a_paper_trade(tmp_path):

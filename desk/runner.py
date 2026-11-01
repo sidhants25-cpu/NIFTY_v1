@@ -220,6 +220,12 @@ class Desk:
         built.market["RISK"] = {**self.risk_section(), "NOISE_15M": round(move_pts(ctx, NOISE_MIN), 2),
                                 "EXPOSURE": self.last_exposure}
         built.market["POSITIONS"] = self.positions_section(built.spot, now)
+        with self.lock:
+            closed = [[p.cand.candidate_id, p.idea, p.closed_at.strftime("%H:%M"), p.lots, p.exit_reason,
+                       round(p.pnl, 2)] for p in self.broker.closed]
+        if closed:
+            # For the lead and the head trader: [position, idea, HH:MM, lots, reason, net].
+            built.market["CLOSED_TODAY"] = closed
         return events
 
     def card_for(self, idea, cand: Candidate, ctx: Context) -> TradeCard:
@@ -294,7 +300,9 @@ class Desk:
                 mins = (now - p.opened_at).total_seconds() / 60
                 row = {"IDEA": p.idea, "STRATEGY": p.cand.strategy, "DIRECTION": p.cand.direction, "LOTS": p.lots,
                        "OPENED": p.opened_at.strftime("%H:%M"), "MIN_OPEN": round(mins, 1),
-                       "NET_MTM": round(self._mark(p), 2), "PEAK": live.get("peak"), "T1_DONE": bool(live.get("t1")),
+                       "NET_MTM": round(self._mark(p), 2),
+                       "PEAK": round(live["peak"], 2) if live.get("peak") is not None else None,
+                       "T1_DONE": bool(live.get("t1")),
                        "TARGET_HELD": live.get("target_held"),
                        "STOP": stop, "STOP_BELOW": card.get("stop_below") if d not in ("BULL", "BEAR") else None,
                        "STOP_ABOVE": card.get("stop_above") if d not in ("BULL", "BEAR") else None,
@@ -795,6 +803,8 @@ class Desk:
     def _close(self, pos: Position, now: datetime, reason: str) -> Position:
         self.broker.exit(pos, now, reason)
         self.state.record_close(pos.cand.candidate_id, pos.pnl)
+        if not self.broker.open and self.mesh is not None:
+            self._manager_stands_down(pos, now, reason)
         if pos.idea and self.ideas:
             self.ideas.closed(pos.idea, pos.pnl, reason, now)
         log.info("EXIT %s (%s) net %.0f = gross %.0f - charges %.0f", pos.cand.candidate_id, reason, pos.pnl,
@@ -802,6 +812,22 @@ class Desk:
         if self.journal_dir:
             self._journal_trade(pos)
         return pos
+
+    def _manager_stands_down(self, pos: Position, now: datetime, reason: str) -> None:
+        """The last open trade closed. The trade manager's last view (on every TAPE and the head
+        trader's DESK) becomes the close, and the threads it started are settled, so a late reply
+        to them does not read as a live split. 30 Oct: the manager's 11:51 view stayed on the tape
+        after the 11:58 close, breadth answered its 11:43 post at 12:03, and the lead escalated it."""
+        board = self.mesh.board
+        what = f"no open trade: {pos.idea or pos.cand.candidate_id} closed {now:%H:%M} ({reason}), net {pos.pnl:.2f}"
+        nb = board.notebook("manager")
+        if nb.get("t"):
+            nb.update(stance="FLAT", view=what[:200], t=now.strftime("%H:%M"))
+            board.save_notebook("manager", nb, now)
+        for th in board.threads(status="OPEN"):
+            msgs = board.messages(thread=th["id"])
+            if msgs and msgs[0]["f"] == "manager":
+                board.set_thread(th["id"], status="SETTLED", state=what[:160])
 
     def _journal_trade(self, pos: Position) -> None:
         path = Path(self.journal_dir) / f"trades-{pos.closed_at:%Y-%m-%d}.jsonl"

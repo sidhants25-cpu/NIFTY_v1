@@ -143,6 +143,8 @@ class MeshConfig:
     # a timeout gives nothing back), so they get the strategist's longer budget.
     lead_timeout_s: float = float(os.environ.get("DESK_LEAD_TIMEOUT_S", "180"))
     risk_timeout_s: float = float(os.environ.get("DESK_RISK_TIMEOUT_S", "180"))
+    # The trade manager timed out at 90 s in the 30 Oct replay (2 Nov), on the open-trade path.
+    manager_timeout_s: float = float(os.environ.get("DESK_MANAGER_TIMEOUT_S", "180"))
     manager_every_min: int = 15     # the trade manager's heartbeat while a trade is open
     rec_expiry_min: int = 15        # a recommendation not decided by then lapses
 
@@ -189,6 +191,7 @@ class Conductor:
         self.strategist_llm = timed(self.cfg.strategist_timeout_s) if timed else analyst
         self.lead_llm = timed(self.cfg.lead_timeout_s) if timed else analyst
         self.risk_llm = timed(self.cfg.risk_timeout_s) if timed else analyst
+        self.manager_llm = timed(self.cfg.manager_timeout_s) if timed else analyst
         self.journal_dir = journal_dir
         self._lock = threading.Lock()          # pending reasons, queued wakes, challenge
         self._run_lock = threading.Lock()      # one specialist run at a time (minute work vs a request's refresh)
@@ -720,6 +723,11 @@ class Conductor:
     def position_trigger(self) -> Trigger | None:
         """A position's invalidation fired: ask the head trader now, without waiting for `work`."""
         with self._lock:
+            # A rec already ruled on in a request that showed it (replay 30 Oct, 2 Nov: r1 approved
+            # at 11:15 still raised a request at 11:16).
+            pending = {r["id"] for r in self.recs() if r["status"] == "PENDING"}
+            self.position_reasons = [r for r in self.position_reasons
+                                     if not r.startswith("MANAGER ") or r.split()[1].rstrip(":") in pending]
             if not self.position_reasons:
                 return None
             position, self.position_reasons = self.position_reasons, []
@@ -889,14 +897,10 @@ class Conductor:
 
     def _run_lead(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
         notebooks = self.board.notebooks()
-        stale_after = timedelta(minutes=self.cfg.heartbeat_min + 5)
-        tape, stale = {}, []
+        tape, stale = {}, self._stale_specialists(now)
         for s in SPECIALISTS:
             nb = notebooks.get(s, {})
-            at = datetime.fromisoformat(nb["at"]) if nb.get("at") else None
             tape[s] = [nb.get("stance"), nb.get("c"), nb.get("t"), nb.get("msg"), nb.get("view")]
-            if nb.get("failure") or at is None or now - at > stale_after:
-                stale.append(s)
         for seat in (STRATEGIST, RISK, MANAGER):
             nb = notebooks.get(seat, {})
             if nb.get("t"):
@@ -922,10 +926,15 @@ class Conductor:
         })
         ideas = self._lead_ideas()
         packet["IDEAS"] = ideas or "none: no live ideas"
-        ended = self._ideas_ended(self.board.get("last_lead"))
+        ended = self._ideas_ended()
         if ended:
             # run5 09:30: the lead's brief still described i1 and i2 as live after both had ended.
             packet["IDEAS_ENDED"] = ended
+        # 30 Oct: with no positions in its packet the lead escalated a trade that had closed at
+        # 11:58 five times (12:03 to 14:27); it saw the manager's last view, not the close.
+        packet["POSITIONS"] = round_floats(market.get("POSITIONS") or {}) or "none: no open trade"
+        if market.get("CLOSED_TODAY"):
+            packet["CLOSED_TODAY"] = market["CLOSED_TODAY"]
         ids = {t["thread"] for t in threads} | {m[0] for t in threads for m in t["msgs"]} | \
               {row[3] for row in tape.values() if row[3]} | self.mesh.idea_ids(ideas)
         self.board.put("last_lead", now.isoformat(timespec="seconds"))
@@ -1198,7 +1207,8 @@ class Conductor:
         stale = [k for k, v in status.items() if v != "OK"]
         live = [w for w in self.watches.all() if w.status in ("LIVE", "PROPOSED")]
         packet = {
-            "HEADER": {"KIND": trigger.kind, "TIME": _hhmm(now), "SNAP": self.mesh.snap(), "TRIGGER": trigger.reasons,
+            "HEADER": {"KIND": trigger.kind, "TIME": _hhmm(now), "SNAP": self.mesh.snap(),
+                       "TRIGGER": [self._as_of_now(r) for r in trigger.reasons],
                        "DATA_HEALTH": "STALE: " + ", ".join(stale) if stale else "OK",
                        "ENTRIES": entries or "OPEN"},
             # Python's P&L and positions: day P&L against the stop and the target, each position's MTM.
@@ -1209,6 +1219,7 @@ class Conductor:
             "DESK": {**desk, "COVERAGE": self.coverage(now)},
             "DESK_PLAN": self.board.desk_plan(),
             "BRIEF": {"t": brief["t"][11:16], "id": brief["id"], "text": brief["say"]} if brief else None,
+            "DESK_FACTS": self._desk_facts(market, now),
             "DEVIL": devil,
             "WATCHES": [[w.id, w.owner, w.feature, w.op, w.thr_ref or w.threshold, w.status, w.note] for w in live],
             "REGIME": market.get("REGIME"),
@@ -1220,12 +1231,58 @@ class Conductor:
             # Every feature of the minute, for citing and for invalidation conditions (scripts.trader
             # show feature gives its history).
             "MARKET": {k: v for k, v in market.items() if not k.startswith("HIST_")
-                       and k not in ("REGIME", "DATA", "VENDOR", "MENU", "POSITIONS")},
+                       and k not in ("REGIME", "DATA", "VENDOR", "MENU", "POSITIONS", "CLOSED_TODAY")},
             "OPEN_POSITIONS": sorted(open_ids),
         }
         if self.day:
             packet.update(self.day.round_context(set(open_ids)))
         return round_floats(packet)
+
+    def _as_of_now(self, reason: str) -> str:
+        """A trigger reason as of the packet: an idea's ARMED reason says so if the idea has since
+        left ARMED (replay 30 Oct, 2 Nov: i4 armed 10:26, the request started 10:28, and the
+        strategist's kill landed while the desk was refreshing for it)."""
+        if self.ideas is None or not reason.startswith("IDEA ") or " ARMED" not in reason:
+            return reason
+        idea = self.ideas.get(reason.split()[1])
+        if idea is None or idea.status == "ARMED" or not idea.history:
+            return reason
+        t, st, note = idea.history[-1]
+        return f"{reason} [since then {st}: {note[:80]}]"
+
+    def _stale_specialists(self, now: datetime) -> list[str]:
+        """Specialists with no read, a failed one, or none for a heartbeat and 5 minutes."""
+        notebooks = self.board.notebooks()
+        stale_after = timedelta(minutes=self.cfg.heartbeat_min + 5)
+        out = []
+        for s in SPECIALISTS:
+            nb = notebooks.get(s, {})
+            at = datetime.fromisoformat(nb["at"]) if nb.get("at") else None
+            if nb.get("failure") or at is None or now - at > stale_after:
+                out.append(s)
+        return out
+
+    def _unanswered_asks(self, now: datetime) -> list[list]:
+        """ASKs to one agent on an open thread, older than chase_after_min, with nothing posted by
+        that agent on the thread since: [id, HH:MM, from, to] (the last 6)."""
+        young = now - timedelta(minutes=self.cfg.chase_after_min)
+        out = []
+        for th in self.board.threads(status="OPEN"):
+            msgs = self.board.messages(thread=th["id"])
+            for m in msgs:
+                if m["k"] != "ASK" or not m["to"] or datetime.fromisoformat(m["t"]) > young:
+                    continue
+                if not any(int(x["id"][1:]) > int(m["id"][1:]) and x["f"] == m["to"] for x in msgs):
+                    out.append([m["id"], m["t"][11:16], m["f"], m["to"]])
+        return out[-6:]
+
+    def _desk_facts(self, market: dict, now: datetime) -> dict:
+        """The facts the head trader used to get only through the lead's brief (H1): ideas that
+        ended today, trades closed today, stale specialists, questions left unanswered."""
+        return {"IDEAS_ENDED_TODAY": self._ideas_ended() or "none",
+                "CLOSED_TODAY": market.get("CLOSED_TODAY") or "none",
+                "STALE": self._stale_specialists(now) or "none",
+                "UNANSWERED_ASKS": self._unanswered_asks(now) or "none"}
 
     def _move(self, market: dict, now: datetime) -> dict | None:
         """Spot now against the day's first snapshot and the last request, in points and in a day's
@@ -1339,18 +1396,19 @@ class Conductor:
             if i.status not in (*LIVE, "ENTERED"):
                 continue
             support, challenge, unanswered = self._stances(i)
+            trig = i.trig or [[x["feature"], x["op"], x["threshold"], None, None] for x in i.spec["trigger"]]
             row = {"id": i.id, "thesis": i.spec["thesis"], "family": i.spec["family"], "status": i.status,
+                   "trigger": trig or "none: arms at once",
                    "thread": i.thread, "support": support, "challenge": challenge, "unanswered": unanswered}
             out.append({k: v for k, v in row.items() if v not in (None, [])})
         return out
 
-    def _ideas_ended(self, since: str | None) -> list[list]:
-        """Ideas rejected, killed or dead since `since` (the lead's last run): [id, status, HH:MM, why]."""
+    def _ideas_ended(self) -> list[list]:
+        """Every idea that ended today (REJECTED, DEAD, CLOSED): [id, status, HH:MM, why]."""
         if self.ideas is None:
             return []
-        after = since[11:16] if since else ""
-        return [[i.id, i.status, i.history[-1][0], (i.reject or i.history[-1][2])[:160]]
-                for i in self.ideas.all() if i.status in ("REJECTED", "DEAD") and i.history and i.history[-1][0] >= after]
+        return [[i.id, i.status, i.history[-1][0], (i.reject or i.history[-1][2])[:120]]
+                for i in self.ideas.all() if i.status in ("REJECTED", "DEAD", "CLOSED") and i.history]
 
     def _run_manager(self, market: dict, now: datetime, reasons: list[str]) -> dict | str:
         """The trade manager's call: its read of the open trades and up to 2 recommendations, each
@@ -1378,7 +1436,7 @@ class Conductor:
             p["DESK"]["MY_PENDING_RECS"] = pending
         dropped: list[str] = []
         try:
-            rep = _ask(self.analyst, f"{RULES}\n\n{TRADE_MANAGER}", p, ManagerReply, None,
+            rep = _ask(self.manager_llm, f"{RULES}\n\n{TRADE_MANAGER}", p, ManagerReply, None,
                        message_ids=self.mesh.visible_ids(p["DESK"], rows), dropped=dropped).model_dump(mode="json")
         except AgentOutputError as exc:
             self._dropped(MANAGER, dropped, now)
@@ -1386,6 +1444,8 @@ class Conductor:
             self.mesh.record_abstain(MANAGER, str(exc), now)
             return f"ABSTAIN: {exc}"
         self._kv_merge("read_upto", {MANAGER: shown})
+        # The numbers are Python's, stamped next to the review; the manager writes the thesis read.
+        rep["rationale"] = f"{rep['rationale']} " + " ".join(position_line(c, pos) for c, pos in positions.items())
         self.mesh.record_view(MANAGER, rep, p, now)
         known = level_values(values)
         allowed = packet_numbers(p)
@@ -1424,13 +1484,14 @@ class Conductor:
         if rec["action"] == "BOOK":
             lots = positions[rec["position"]].get("LOTS", 1)
             if not rec.get("lots") or lots < 2:
-                raise ValueError("BOOK needs lots, and a trade of 2 or more lots")
+                raise ValueError("BOOK needs lots, and a trade of 2 or more lots (on a 1-lot trade, use EXIT)")
             out["lots"] = rec["lots"]
         with self._kv_lock:
             recs = self.board.get("recs", [])
             rid = f"r{len(recs) + 1}"
             idea = next((i for i in (self.ideas.all() if self.ideas else []) if i.position == rec["position"]), None)
-            mid = self.board.post(MANAGER, "CLAIM", f"{rid} {rec['action']} {rec['position']}: {rec['why']}", now,
+            mid = self.board.post(MANAGER, "CLAIM", f"{rid} {rec['action']} {rec['position']}: {rec['why']} "
+                                  f"{position_line(rec['position'], positions[rec['position']])}", now,
                                   snap=self.mesh.snap(), re=idea.thread if idea else None)
             recs.append({"id": rid, **out, "status": "PENDING", "at": now.isoformat(timespec="seconds"), "msg": mid})
             self.board.put("recs", recs)
@@ -1638,3 +1699,19 @@ class Conductor:
             except ValueError as exc:
                 self.board.reject(STRATEGIST, f"idea dropped: {exc}", now)
         return rep
+
+
+def position_line(cid: str, p: dict) -> str:
+    """A position's numbers in one fixed line (Python's), stamped next to the trade manager's
+    review and recommendations, e.g. "[i6 1 lot | net 545.75 peak 1454.0 | T1 28.1 pts | stop
+    41.95 pts | 6.1 min left | T1 done: no]"."""
+    nxt = "T2" if p.get("T1_DONE") else "T1"
+    parts = [f"{p.get('IDEA') or cid} {p.get('LOTS')} lot", f"net {p.get('NET_MTM')} peak {p.get('PEAK')}"]
+    if p.get("TO_TARGET_PTS") is not None:
+        parts.append(f"{nxt} {p['TO_TARGET_PTS']} pts")
+    if p.get("TO_STOP_PTS") is not None:
+        parts.append(f"stop {p['TO_STOP_PTS']} pts")
+    if p.get("TIME_LEFT_MIN") is not None:
+        parts.append(f"{p['TIME_LEFT_MIN']} min left")
+    parts.append(f"T1 done: {'yes' if p.get('T1_DONE') else 'no'}")
+    return "[" + " | ".join(parts) + "]"

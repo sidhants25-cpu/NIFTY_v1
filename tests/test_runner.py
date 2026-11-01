@@ -555,6 +555,48 @@ def test_the_trade_manager_recommends_and_the_head_trader_approves(inputs):
     assert desk.conductor.recs()[0]["status"] == "APPROVED" and desk.conductor.recs()[0]["done"] == "closed"
 
 
+def test_the_managers_numbers_are_pythons_and_a_closed_trade_ends_its_story(inputs):
+    """H3: Python's position line beside the manager's words. H2: once the last trade closes, the
+    manager's view says so, its threads are settled, a rec already ruled on raises no new request,
+    and the head trader's DESK_FACTS lists the close."""
+    inputs.events = []
+    trader, seen = approving(sized("TWO"))
+    exit_rec = lambda pos: [{"position": cid, "action": "EXIT", "why": "Breadth has rolled over."} for cid in pos]
+    desk, book = make_desk(inputs, trader, analyst=managed(exit_rec))
+    cid = ask(desk, inputs, set(book)).entered.cand.candidate_id
+    manager_minute(desk, inputs, book, datetime(2026, 10, 28, 11, 1))
+    board = desk.mesh.board
+    review, rec = [m for m in board.messages() if m["f"] == "manager" and m["k"] == "CLAIM"]
+    assert review["say"].startswith("The trade. [i1 2 lot | net ") and "T1 done: no]" in review["say"]
+    assert rec["say"].startswith(f"r1 EXIT {cid}: Breadth has rolled over. [i1 2 lot | net ")
+    board.post("manager", "OBS", "Tighten?", datetime(2026, 10, 28, 11, 1))      # a thread it started
+    ask(desk, inputs, set(book))                   # r1 shown, approved and carried out: the trade closes
+    assert not desk.broker.open
+    assert desk.conductor.position_trigger() is None              # r1 was ruled on: no second request
+    nb = board.notebook("manager")
+    assert nb["stance"] == "FLAT" and nb["view"].startswith("no open trade: i1 closed 11:01 (trade manager r1")
+    assert not [t for t in board.threads(status="OPEN") if board.messages(thread=t["id"])[0]["f"] == "manager"]
+    built = desk.prepare(inputs)
+    desk.track_ideas(built, inputs, 65, set(book))
+    [row] = built.market["CLOSED_TODAY"]
+    assert row[:4] == [cid, "i1", "11:01", 2] and row[4].startswith("trade manager r1")
+    ask(desk, inputs, set(book))
+    facts = seen[-1]["DESK_FACTS"]
+    assert facts["CLOSED_TODAY"][0][0] == cid and facts["IDEAS_ENDED_TODAY"][0][:2] == ["i1", "CLOSED"]
+    assert "CLOSED_TODAY" not in seen[-1]["MARKET"]
+
+
+def test_a_one_lot_trade_is_told_to_exit_not_book(inputs):
+    inputs.events = []
+    trader, seen = recording(sized("ONE"))
+    desk, book = make_desk(inputs, trader, analyst=managed(
+        lambda pos: [{"position": cid, "action": "BOOK", "lots": 1, "why": "The move stalls."} for cid in pos]))
+    ask(desk, inputs, set(book))
+    manager_minute(desk, inputs, book, datetime(2026, 10, 28, 11, 1))
+    assert not desk.conductor.recs()
+    assert any("on a 1-lot trade, use EXIT" in r["error"] for r in desk.mesh.board.rejects("manager"))
+
+
 def test_a_rec_shown_and_not_approved_is_rejected(inputs):
     inputs.events = []
     trader, seen = recording(sized("TWO"))
