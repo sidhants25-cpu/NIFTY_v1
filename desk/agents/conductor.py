@@ -139,6 +139,10 @@ class MeshConfig:
     # / sqrt(252)) from the last request. run5 sat out +110 points in 30 minutes, 0.54 of an SD.
     move_sd: float = 0.5
     strategist_timeout_s: float = float(os.environ.get("DESK_STRATEGIST_TIMEOUT_S", "180"))
+    # The lead and the risk officer timed out at the analysts' 90 s (30 Oct: lead 4 times, risk once;
+    # a timeout gives nothing back), so they get the strategist's longer budget.
+    lead_timeout_s: float = float(os.environ.get("DESK_LEAD_TIMEOUT_S", "180"))
+    risk_timeout_s: float = float(os.environ.get("DESK_RISK_TIMEOUT_S", "180"))
     manager_every_min: int = 15     # the trade manager's heartbeat while a trade is open
     rec_expiry_min: int = 15        # a recommendation not decided by then lapses
 
@@ -183,6 +187,8 @@ class Conductor:
         # useful reply comes back instead of timing out.
         timed = getattr(analyst, "with_timeout", None)
         self.strategist_llm = timed(self.cfg.strategist_timeout_s) if timed else analyst
+        self.lead_llm = timed(self.cfg.lead_timeout_s) if timed else analyst
+        self.risk_llm = timed(self.cfg.risk_timeout_s) if timed else analyst
         self.journal_dir = journal_dir
         self._lock = threading.Lock()          # pending reasons, queued wakes, challenge
         self._run_lock = threading.Lock()      # one specialist run at a time (minute work vs a request's refresh)
@@ -926,7 +932,7 @@ class Conductor:
         self.board.put("lead_due", False)
         try:
             dropped: list[str] = []
-            rep = _ask(self.analyst, LEAD, packet, LeadReport, None, message_ids=ids,
+            rep = _ask(self.lead_llm, LEAD, packet, LeadReport, None, message_ids=ids,
                        dropped=dropped).model_dump(mode="json")
             # A question gets time to be answered before it is chased (a chase wakes its agent).
             young = now - timedelta(minutes=self.cfg.chase_after_min)
@@ -960,7 +966,7 @@ class Conductor:
         packet = round_floats({"TIME": _hhmm(now), "DESK_LOG": eod, "DESK_PLAN": self.board.desk_plan(),
                                "DAY_CONTEXT": self.day.context() if self.day else None})
         try:
-            rep = _ask(self.analyst, LESSONS, packet, LeadLessons, None)
+            rep = _ask(self.lead_llm, LESSONS, packet, LeadLessons, None)
         except AgentOutputError as exc:
             log.warning("lessons not written: %s", exc)
             return None
@@ -1491,7 +1497,7 @@ class Conductor:
         self._kv_merge("risk_tried", {i.id: now.isoformat(timespec="seconds") for i in ideas if not i.card_set})
         dropped: list[str] = []
         try:
-            rep = _ask(self.analyst, f"{RULES}\n\n{RISK_OFFICER}", p, RiskOfficerReply, None,
+            rep = _ask(self.risk_llm, f"{RULES}\n\n{RISK_OFFICER}", p, RiskOfficerReply, None,
                        message_ids=self.mesh.visible_ids(p["DESK"], rows), dropped=dropped).model_dump(mode="json")
         except AgentOutputError as exc:
             self._dropped(RISK, dropped, now)

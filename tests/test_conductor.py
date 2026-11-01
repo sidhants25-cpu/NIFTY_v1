@@ -484,7 +484,7 @@ def test_the_lead_runs_in_its_own_lane_and_its_escalation_counts_at_the_next_wor
             gate.wait(5)
         return inner(system, user, schema)
 
-    c.analyst = slow_lead
+    c.analyst = c.lead_llm = slow_lead                               # the lead has its own transport (its timeout)
     d.lead = {"escalate": "Price and chain split on the wall."}
     c.board.put("lead_due", True)
     r = c.work(MARKET, at("09:40"))                                  # returns with the lead still writing
@@ -509,8 +509,27 @@ def test_before_a_request_the_devil_runs_while_the_lead_writes(tmp_path):
             both.wait()                                              # each waits for the other: only if parallel
         return inner(system, user, schema)
 
-    c.analyst = meet
+    c.analyst = c.lead_llm = meet                                      # the lead has its own transport (its timeout)
     c.board.put("lead_due", True)
     n = len(d.calls)
     c.decide(Trigger("DECISION", ["HEARTBEAT"]), MARKET, offers(c.ideas), set(), at("09:31"))
     assert {"lead", "devil"} <= set(d.called(n)) and not c.lead_busy and c._take_lead() is None
+
+
+def test_the_lead_and_the_risk_officer_get_their_own_longer_timeout(tmp_path):
+    """30 Oct: the lead timed out 4 times and the risk officer once at the analysts' 90 s. They now
+    get their own budget like the strategist; the specialists keep the analysts' transport."""
+    class Timed:
+        def __init__(self, seconds=None):
+            self.seconds = seconds
+
+        def with_timeout(self, seconds):
+            return Timed(seconds)
+
+    analyst = Timed()
+    cfg = MeshConfig(lead_timeout_s=180, risk_timeout_s=180, strategist_timeout_s=180)
+    c = Conductor(Board(tmp_path / "desk.db", DAY.date()), Mesh(Board(tmp_path / "desk.db", DAY.date()), SnapshotLog()),
+                  Watches(tmp_path / "desk.db", DAY.date()), analyst, Desk().trader, None, cfg)
+    assert (c.lead_llm.seconds, c.risk_llm.seconds, c.strategist_llm.seconds) == (180, 180, 180)
+    assert c.analyst is analyst and analyst.seconds is None
+    assert (MeshConfig().lead_timeout_s, MeshConfig().risk_timeout_s) == (180.0, 180.0)
