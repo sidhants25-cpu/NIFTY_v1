@@ -59,6 +59,13 @@ class TradeCard:
     gain_t2: float | None = None
     win_rate_needed: float | None = None  # % of trades that must win for it to pay: loss / (loss + gain at T1)
     noise_pts: float | None = None       # the normal 15-minute move, in points
+    # Where the card stands from spot when priced, so no agent works it out (30 Oct: the risk
+    # officer and the devil typed "53.1 pts, 1.35 normal moves" and "159.01 pts of headroom"):
+    spot: float | None = None            # spot the card was priced at
+    stop_pts: float | None = None        # points from spot to the stop (the nearer one for NEUTRAL)
+    stop_moves: float | None = None      # ... in normal 15-minute moves (stop_pts / noise_pts)
+    t1_pts: float | None = None          # points from spot to T1 (directional)
+    t2_pts: float | None = None          # points from spot to T2 (directional)
     issues: list[str] = field(default_factory=list)       # what fails the plan checks
 
     def row(self) -> dict:
@@ -147,6 +154,7 @@ def price(card: TradeCard, cand: Candidate, ctx: Context, costs: dict, per_lot_l
     """The card's rupees per lot and its plan checks (in place; returned for chaining)."""
     spot = ctx.spot
     card.noise_pts = round(move_pts(ctx, NOISE_MIN), 2)
+    _distances(card, spot)
     after = STOP_PRICED_AFTER_MIN
     issues = []
     if card.direction in DIRECTIONAL:
@@ -197,6 +205,16 @@ def price(card: TradeCard, cand: Candidate, ctx: Context, costs: dict, per_lot_l
         card.win_rate_needed = round(100 * card.loss_at_stop / (card.loss_at_stop + card.gain_t1), 1)
     card.issues = issues
     return card
+
+
+def _distances(card: TradeCard, spot: float) -> None:
+    """The card's levels as points from spot (and the stop in normal moves), in place."""
+    card.spot = round(spot, 2)
+    stops = [abs(spot - x) for x in (card.stop_below, card.stop_above) if x is not None]
+    card.stop_pts = round(min(stops), 2) if stops else None
+    card.stop_moves = round(card.stop_pts / card.noise_pts, 2) if card.stop_pts is not None and card.noise_pts else None
+    card.t1_pts = round(abs(card.t1 - spot), 2) if card.t1 is not None else None
+    card.t2_pts = round(abs(card.t2 - spot), 2) if card.t2 is not None else None
 
 
 def levels(cand: Candidate, values: dict, ctx: Context, costs: dict, ids: list[str], span_sd: float = 1.5) -> list[list]:

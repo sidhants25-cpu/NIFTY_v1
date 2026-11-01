@@ -20,6 +20,32 @@ from desk.agents.validator import AgentOutputError, validate
 
 log = logging.getLogger(__name__)
 
+# Where a reply that failed a check is kept whole, with the packet it answered (set_fault_log).
+# 30 Oct: only the offending number reached the log, so a dropped post or a rejected head-trader
+# reply could not be read afterwards, nor the packet it was written from.
+_fault_log: Path | None = None
+
+
+def set_fault_log(path: str | Path | None) -> None:
+    """Keep every reply that failed a check (rejected, or kept with parts dropped or redacted),
+    one JSON line each: time, schema, attempt, what failed, the raw reply and its packet. None
+    turns it off (the default, so tests write nothing)."""
+    global _fault_log
+    _fault_log = Path(path) if path else None
+
+
+def _keep_fault(schema: type[BaseModel], attempt: int, fault: str | list[str], reply: Any, packet: dict) -> None:
+    if _fault_log is None:
+        return
+    try:
+        _fault_log.parent.mkdir(parents=True, exist_ok=True)
+        row = {"ts": datetime.now().isoformat(timespec="seconds"), "schema": schema.__name__, "attempt": attempt,
+               "fault": fault, "reply": reply, "packet": packet}
+        with _fault_log.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, default=str) + "\n")
+    except Exception as exc:  # a record for review: never let it cost the call
+        log.warning("fault log not written: %s", exc)
+
 
 
 def round_floats(x: Any, nd: int = 2) -> Any:
@@ -60,22 +86,27 @@ def _ask(transport: Transport, system: str, packet: dict, schema: type[BaseModel
     user = json.dumps(packet, default=str)
     json_schema = schema.model_json_schema()
     err = None
-    for _ in range(retries + 1):
+    for n in range(retries + 1):
         prompt = user if err is None else f"{user}\n\nYour previous reply was rejected: {err}. Fix it."
+        raw = None
         try:
             reply = transport(system, prompt, json_schema)
             _log_usage(transport, schema, system, prompt)
             attempt = [] if dropped is not None else None
+            # validate() repairs in place: keep the reply as the model wrote it.
+            raw = json.loads(json.dumps(reply)) if isinstance(reply, dict) else reply
             obj = validate(reply, schema, packet, candidate_ids, message_ids, dropped=attempt)
             if check:
                 check(obj)
             if attempt:
                 dropped.extend(attempt)
                 log.info("llm %s kept, dropped: %s", schema.__name__, "; ".join(attempt))
+                _keep_fault(schema, n + 1, attempt, raw, packet)
             return obj
         except AgentOutputError as exc:
             err = str(exc)
             log.info("llm %s reply rejected: %s", schema.__name__, err)
+            _keep_fault(schema, n + 1, err, raw, packet)
         except Exception as exc:  # network/API failure: no retry storm, abstain
             raise AgentOutputError(f"transport: {exc}") from exc
     raise AgentOutputError(err or "unknown")

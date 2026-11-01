@@ -124,3 +124,49 @@ timeouts (whole calls lost), and 93 items repaired or dropped inside replies tha
    challenges), and the watch and "python" mistakes.
 5. **Timeouts:** the 90 s limit against the lead's reasoning length, and fix the 11:07 label so a
    timeout is not reported as a failed check.
+
+### Cause 1 (numbers): re-read from the logs and fixed (2 Nov, built uncommitted, not yet replayed)
+
+Re-read every faulty number in the three 30 Oct logs against the board text and the snapshots:
+43 redacted in 30 analyst replies, 4 in 3 rejected head-trader replies. Not hallucination; the
+prompts and the packet invited them:
+- **A. Own record as a rounded spot range (17-18):** "my BULL calls at 23088-23107 were wrong",
+  every value a MY_RECORD spot with the decimals dropped (23087.5, 23107.3). Asked for by the
+  rule "judge your own record from MY_RECORD".
+- **B. Distances worked out (12, plus the head trader's +55 / +128):** risk "VWAP 53.1 pts below
+  spot (1.35 normal moves)" = PX.SPOT 23008.6 - PX.VWAP 22955.5, / noise 39.43; devil "159.01
+  pts of headroom to its STOP".
+- **C. Changes worked out (4):** chain "PUT_WALL_1 lost 626340 OI", breadth "RELIANCE subtracts 9.83".
+- **D/E. Other rounding (22809 for 22809.35) and a strike Python had not given (23150).**
+- Not recoverable: the 17 dropped posts and hypotheses, 3 watches, the head trader's rejected
+  texts (only the bad numbers were logged); 34.65 (head trader 11:30) could not be traced.
+
+Built:
+1. **Fault log:** every reply that fails a check (rejected, or kept with parts dropped or
+   redacted) is kept whole with its packet in `data/desk/faults/<date>.jsonl`
+   (`desk.agents.desk.set_fault_log`, set by `run_desk`); `scripts.trader decide` keeps its
+   rejected decisions there too.
+2. **Rounded copies pass:** a number of 4 or more significant digits within one unit of its last
+   digit of a packet value passes (`validator.SHORTENED_MIN_DIGITS`). On 30 Oct this accepts 19 of
+   the 47 (all of A and D's 22809) and no worked-out number. With 3 digits the risk officer's own
+   1.35 passed against an unrelated value, so 3 was rejected.
+3. **Prompt:** name your calls by time, not by spot (RULES, MY_RECORD line).
+4. **Changes given:** SINCE_LAST_REVIEW and INBOX refs are `[then, now, change]` for numbers
+   (`mesh.then_now`); RULES says to copy the change, never subtract.
+5. **Distances given:** the Trade Card carries `spot`, `stop_pts`, `stop_moves`, `t1_pts`,
+   `t2_pts` (`card._distances`); the risk officer, devil and head-trader prompts point to them and
+   to LEVELS.
+
+Still open: what happens to a number that still fails (step 6), decided from the fault log after
+a replay of 30 Oct. Note: `_repair` trims over-long text for every seat, the head trader
+included (since 29 Oct), not only D1; this belongs to cause 2.
+
+### Cause 2 (length): no reply is rejected or cut for length (2 Nov, built uncommitted)
+
+Sidhant's call: the length guidance stays in the prompts as it is, but Python accepts whatever
+length comes. Free-text fields keep their `maxLength` in the schema the agents see (byte-identical
+to before, via `schemas._text`), but pydantic no longer enforces it; `_repair`'s trimming
+(`_trim`, in place since 29 Oct for every seat, the head trader and `scripts.trader decide`
+included) is removed. On 30 Oct at least 9 of 31 head-trader watches had been cut mid-sentence.
+Unchanged: id lengths (12), the item counts (posts, watches, ...), and the TAPE's first-sentence
+`view` of a review (a separate question: other seats see about a third of each review).

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 
 
 class Conviction(str, Enum):
@@ -16,6 +17,15 @@ class Bias(str, Enum):
     BULL = "BULL"
     BEAR = "BEAR"
     NEUTRAL = "NEUTRAL"
+
+
+def _text(n: int):
+    """Free text with a length the agent is shown (maxLength in its schema) but that Python does
+    not enforce: a long reply is kept whole, never rejected or cut."""
+    return Annotated[str, WithJsonSchema({"maxLength": n, "type": "string"})]
+
+
+Text120, Text160, Text200, Text300, Text400, Text600, Text800 = (_text(n) for n in (120, 160, 200, 300, 400, 600, 800))
 
 
 class Strict(BaseModel):
@@ -49,11 +59,11 @@ class Note(Strict):
                                                                "opus), or null for the whole desk")
     re: str | None = Field(default=None, description="id of the board message this replies to, e.g. 'm38'")
     refs: list[str] = Field(default_factory=list, max_length=6, description="feature ids the point rests on")
-    say: str = Field(max_length=400, description="the point and its reason; numbers only if copied from the packet")
+    say: Text400 = Field(description="the point and its reason; numbers only if copied from the packet")
 
 
 class Hypothesis(Strict):
-    text: str = Field(max_length=200, description="what you expect; numbers only if copied")
+    text: Text200 = Field(description="what you expect; numbers only if copied")
     kill_ref: str = Field(description="feature id whose change would prove it wrong")
 
 
@@ -80,13 +90,13 @@ class WatchProposal(Strict):
                                            "the packet (for moves_by: a number, the size of the move)")
     on_fire: OnFire = OnFire.OWNER
     ask: str | None = Field(default=None, description="agent to ask when on_fire is ASK")
-    note: str = Field(default="", max_length=120, description="why this matters")
+    note: Text120 = Field(default="", description="why this matters")
 
 
 class AnalystBase(Strict):
     conviction: Conviction
     evidence: list[str] = Field(description="feature ids from the packet that support the view", min_length=1)
-    rationale: str = Field(max_length=600, description="Plain words. Any number must be copied from the packet.")
+    rationale: Text600 = Field(description="Plain words. Any number must be copied from the packet.")
     # Optional: kept in the agent's notebook (DESK.NOTEBOOK) and on the desk board.
     hypotheses: list[Hypothesis] | None = Field(default=None, max_length=3,
                                                 description="replaces your notebook hypotheses; omit to keep them")
@@ -154,7 +164,7 @@ class ThreadStatus(str, Enum):
 class ThreadUpdate(Strict):
     thread: str = Field(description="thread id (the id of its first message)")
     status: ThreadStatus
-    state: str = Field(max_length=160, description="one line: where the thread stands; both positions if unresolved")
+    state: Text160 = Field(description="one line: where the thread stands; both positions if unresolved")
 
 
 class PlanStatus(str, Enum):
@@ -167,13 +177,13 @@ class PlanStatus(str, Enum):
 class PlanItem(Strict):
     id: str = Field(max_length=12, description="a DAY_CONTEXT watch id, or a new short upper-case id")
     status: PlanStatus
-    note: str = Field(max_length=160, description="what today's data says about it, citing features or message ids")
+    note: Text160 = Field(description="what today's data says about it, citing features or message ids")
 
 
 class DeskPlan(Strict):
     """The desk's working plan, kept by the lead through the day. Seeded from DAY_CONTEXT.watch;
     a guide for the desk, not a rule: nothing is enforced."""
-    story: str = Field(max_length=400, description="the day so far on the market and the desk")
+    story: Text400 = Field(description="the day so far on the market and the desk")
     items: list[PlanItem] = Field(default_factory=list, max_length=5,
                                   description="the things the desk is watching, with their status today")
 
@@ -183,12 +193,11 @@ class LeadReport(Strict):
     and chases; it does not trade."""
     desk_plan: DeskPlan = Field(description="the working plan (replaces the last)")
     threads: list[ThreadUpdate] = Field(default_factory=list, max_length=6)
-    brief: str = Field(max_length=400, description="for the head trader, this request only: the open splits that "
+    brief: Text400 = Field(description="for the head trader, this request only: the open splits that "
                                                    "matter for a decision now, both sides with message ids, and why "
                                                    "they matter. Python lists ideas, positions, ended ideas, stale "
                                                    "views and unanswered questions: do not repeat them")
-    escalate: str | None = Field(default=None, max_length=200,
-                                 description="why the head trader must look now; null if nothing needs it")
+    escalate: Text200 | None = Field(default=None, description="why the head trader must look now; null if nothing needs it")
     chase: list[Note] = Field(default_factory=list, max_length=2, description="ASKs chasing unanswered questions")
 
 
@@ -264,7 +273,7 @@ class IdeaSpec(Strict):
                                                description="all holding for 2 minutes proves it wrong")
     target: list[InvalCondition] = Field(default_factory=list, max_length=3,
                                          description="all holding takes the profit; empty uses the family's rule")
-    why: str = Field(max_length=300, description="the case in plain words; numbers only if copied")
+    why: Text300 = Field(description="the case in plain words; numbers only if copied")
     refs: list[str] = Field(default_factory=list, max_length=6, description="feature ids the case rests on")
     revises: str | None = Field(default=None, description="id of your rejected idea this one revises")
     replaces: str | None = Field(default=None, description="id of your live idea this one replaces")
@@ -300,7 +309,7 @@ class CardSpec(Strict):
     t2: str | None = Field(default=None, description="BULL / BEAR: the stretch target, beyond T1")
     time_limit_min: int | None = Field(default=None, ge=10, le=240, description="minutes the trade gets to work")
     lots: Size = Field(description="the size you recommend: ONE, TWO or THREE (NONE with NO_GO)")
-    why: str = Field(max_length=300, description="the card in plain words; numbers only if copied")
+    why: Text300 = Field(description="the card in plain words; numbers only if copied")
 
 
 class RiskOfficerReply(AnalystBase):
@@ -333,12 +342,12 @@ class Rec(Strict):
     level: str | None = Field(default=None, description="TIGHTEN: the new stop; RAISE_TARGET: the new target; a "
                                                         "price-level feature id or a number copied from the packet")
     lots: int | None = Field(default=None, ge=1, le=2, description="BOOK: how many lots to book now")
-    why: str = Field(max_length=300, description="the case in plain words; numbers only if copied")
+    why: Text300 = Field(description="the case in plain words; numbers only if copied")
 
 
 class ManagerReply(AnalystBase):
     """The trade manager: its read of the open trades (health, on the tape) and its recommendations."""
-    rationale: str = Field(max_length=400, description="whether each thesis is alive and why, citing the features "
+    rationale: Text400 = Field(description="whether each thesis is alive and why, citing the features "
                                                        "that decide it; Python prints the position's numbers next to "
                                                        "it, so do not restate them")
     health: Health = Field(description="GREEN, AMBER or RED: the open trades' theses as you read them now")
@@ -358,12 +367,11 @@ class TraderDecision(Strict):
     candidate_id: str | None = Field(default=None, description="EXIT_REQUEST: the open position's candidate id")
     idea_id: str | None = Field(default=None, description="ENTER: the id of an enterable idea in IDEAS, e.g. 'i3'")
     size_choice: Size = Field(description="ENTER: ONE, TWO or THREE lots by conviction; NONE otherwise")
-    thesis: str = Field(max_length=800, description="why, citing analyst views and feature ids; numbers only if copied")
-    invalidation: str = Field(max_length=400, description="what observation would make this trade wrong")
+    thesis: Text800 = Field(description="why, citing analyst views and feature ids; numbers only if copied")
+    invalidation: Text400 = Field(description="what observation would make this trade wrong")
     # Carried to later rounds in TRADER_STATE (desk.agents.daycontext); optional.
-    working_view: str | None = Field(default=None, max_length=300,
-                                     description="your current read of the day, replaces the previous one")
-    watch: str | None = Field(default=None, max_length=200, description="what to check next round")
+    working_view: Text300 | None = Field(default=None, description="your current read of the day, replaces the previous one")
+    watch: Text200 | None = Field(default=None, description="what to check next round")
     plan_item: str | None = Field(default=None, max_length=12,
                                   description="the DESK_PLAN or DAY_CONTEXT watch id you act on, if any")
     # Mesh desk: the invalidation as up to 3 conditions Python checks every minute (desk.watches).

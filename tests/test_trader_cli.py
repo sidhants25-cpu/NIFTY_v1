@@ -107,3 +107,11 @@ def test_orders_are_checked_and_posted(desk_dir, capsys):
     assert "m1 10:00 opus->chain ORDER: TASK" in capsys.readouterr().out
     assert tr.main(["show", "thread", "m2"]) == 0
     assert "PAUSE" in capsys.readouterr().out
+
+
+def test_a_rejected_decision_is_kept_whole(desk_dir, capsys):
+    mesh_request(desk_dir)
+    assert tr.main(["decide", "r1", "--action", "NO_TRADE", "--thesis", "Spot 25999 is the line.",
+                    "--invalidation", "n/a"]) == 1
+    rows = [json.loads(l) for f in (desk_dir / "faults").glob("*.jsonl") for l in f.read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["request"] == "r1" and "25999" in rows[0]["reply"]["thesis"]

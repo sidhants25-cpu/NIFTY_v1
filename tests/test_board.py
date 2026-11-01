@@ -173,7 +173,7 @@ def test_requests_keep_reviews_notebooks_and_messages(tmp_path):
                                   "say": "Spot 25512.35 is now below VWAP 25530.0; buyers are not there."}]}}
     request(b, mesh, analyst_with(second, seen), moved, at("11:00"), tmp_path)
     desk = seen["chain"]["DESK"]
-    assert desk["NOTEBOOK"]["stance"] == "BULL" and desk["SINCE_LAST_REVIEW"]["OC.PCR_OI"] == [1.18, 0.92]
+    assert desk["NOTEBOOK"]["stance"] == "BULL" and desk["SINCE_LAST_REVIEW"]["OC.PCR_OI"] == [1.18, 0.92, -0.26]
     assert desk["TAPE"]["price"][:3] == ["BULL", "MED", "10:45"] and "chain" not in desk["TAPE"]
     assert seen["price"]["DESK"]["NOTEBOOK"]["hyp"] == [["Trend holds", "PX.VWAP"]]   # kept when not resent
     challenge = [m for m in b.messages() if m["k"] == "CHALLENGE"][0]
@@ -182,7 +182,7 @@ def test_requests_keep_reviews_notebooks_and_messages(tmp_path):
     request(b, mesh, analyst_with({}, seen), moved, at("11:15"), tmp_path)
     thread = seen["chain"]["DESK"]["INBOX"][0]
     assert thread["thread"] == chain_claim and thread["msgs"][-1]["refs"] == {"PX.VWAP": 25530.0}  # unchanged: one value
-    assert thread["msgs"][0]["refs"]["OC.PCR_OI"] == [1.18, 0.92]   # value then, value now
+    assert thread["msgs"][0]["refs"]["OC.PCR_OI"] == [1.18, 0.92, -0.26]   # value then, value now, change
     assert [t["thread"] for t in seen["price"]["DESK"]["INBOX"]] == [chain_claim]
 
 
@@ -237,3 +237,10 @@ def test_board_and_watches_share_one_connection(tmp_path):
     b.close(), w.close()                      # neither closes the shared connection
     assert b.messages()[0]["say"] == "Spot above VWAP." and w.all()[0].feature == "PX.SPOT"
     db.close()
+
+
+def test_then_now_carries_the_change_for_numbers_only():
+    from desk.agents.mesh import then_now
+    assert then_now(1.18, 0.92) == [1.18, 0.92, -0.26]
+    assert then_now(1200, 1500) == [1200, 1500, 300]
+    assert then_now("RANGE", "UP") == ["RANGE", "UP"] and then_now(None, 3.0) == [None, 3.0]
