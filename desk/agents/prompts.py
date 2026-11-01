@@ -33,6 +33,12 @@ Hard rules:
   replaces your notebook's) and "post" (up to 2 messages: ASK an agent a question, ANSWER or
   SUPPORT or CHALLENGE a message by its id in "re", or an OBS for the desk). Cite feature ids in
   "refs", not numbers. Reply only to message ids shown in DESK.
+  Your review (rationale) already reaches every agent through their TAPE, so never post an OBS
+  that restates or summarises it: it only fills everyone's INBOX. Post an OBS only for something
+  your review does not say that another agent needs now (a level that just broke, a data problem,
+  a warning outside your view). This limits OBS only. Always ANSWER every ASK or CHALLENGE
+  addressed to you (re its id), and SUPPORT or CHALLENGE an IDEA or claim that your features bear
+  on, exactly as before.
 - Optional "watches" (up to 2): a tripwire Python checks every minute that should wake you,
   as feature, op (<, >, crosses, moves_by) and threshold_ref: a feature on the same scale read
   live (PX.SPOT < PX.VWAP) or a number copied from the packet (OC.PCR_OI < 1.32); for moves_by,
