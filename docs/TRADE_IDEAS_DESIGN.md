@@ -45,11 +45,11 @@ From 11:30 to the close of the session the desk took no trades, and every NO_TRA
 |---|---|---|---|
 | 1 | Who proposes ideas | The strategist only. Specialists SUPPORT or CHALLENGE on the idea's thread. One owner per idea, bounded token cost. | — |
 | 2 | Structures | S1–S5 and S7, the families `desk/strategies.py` already prices. No single legs or ratios. | — |
-| 3 | The grid | Shadow book only. The head trader's table holds only what the desk argued for; the grid's top candidate is traded virtually at every request as the baseline. | — |
+| 3 | The grid | Removed (2 Nov 2026, with the shadow book). The head trader's table holds only what the desk argued for. | — |
 | 4 | Arming confirmation | The trigger must hold for 2 snapshots in a row. `arm i3` lets the head trader ask early. | `ideas.arm_min` |
-| 5 | Intraday floor | Three checks on every build: `today.POP_PCT` at or above a floor; the family's TARGET reachable by the flat (TARGET_MOVE_PTS not null) unless the idea has its own target; for S3/S7 without a target, a profit after a one-SD move its way. The POP floor is computed on a zero-drift distribution, the same bias that got the EV filter removed, so it starts low (30) and is Sidhant's to raise once the shadow book has data. | `ideas.min_pop_pct` |
+| 5 | Intraday floor | Three checks on every build: `today.POP_PCT` at or above a floor; the family's TARGET reachable by the flat (TARGET_MOVE_PTS not null) unless the idea has its own target; for S3/S7 without a target, a profit after a one-SD move its way. The POP floor is computed on a zero-drift distribution, the same bias that got the EV filter removed, so it starts low (30) and is Sidhant's to raise. | `ideas.min_pop_pct` |
 | 6 | Morning brief proposing ideas | No. At 08:45 there is no live chain, so no leg can be priced or checked. The strategist's 09:20 opening wake turns the plan's scenarios (and the specialists' first reads) into ideas instead. | — |
-| 7 | Exit authority | See **Exits**: risk and profit rules stay automatic as today; an idea's invalidation puts an exit review to Opus, as `--inval` does now. The shadow book, which has no Opus, follows every rule automatically. | — |
+| 7 | Exit authority | See **Exits**: risk and profit rules stay automatic as today; an idea's invalidation puts an exit review to Opus, as `--inval` does now. | — |
 
 ## Core idea
 
@@ -63,7 +63,7 @@ From 11:30 to the close of the session the desk took no trades, and every NO_TRA
                                                                  ▼
                          devil attacks it ──▶ head trader: ENTER idea / pass
                                                                  │
-                                    entered: idea's exits watched │ armed: shadow book (entered or not)
+                                    entered: idea's exits watched
 ```
 
 An idea is a hypothesis about **today**. It names a market view, the structure that expresses it, where its strikes sit relative to levels the desk cares about, what must happen before it is worth entering, and what would prove it wrong. Python turns that into a priced candidate, using the same engine and the same `today` block as now. Python then keeps the candidate current until the idea arms, dies or expires.
@@ -76,7 +76,7 @@ An idea is a hypothesis about **today**. It names a market view, the structure t
 4. **Track.** A built idea waits on the board. Python re-prices it and checks its trigger and invalidation each minute. The specialists can support or challenge it, and the chief of staff can surface their disagreement. If its invalidation holds before entry, the idea dies.
 5. **Decision.** If the trigger holds for two snapshots, the idea arms and is brought directly to Opus with its current candidate and context. Opus decides to enter at full or half size, or pass. Opus can also request early consideration using `arm`.
 6. **Execution and monitoring.** An ENTER decision goes through the existing re-pricing, coverage and risk checks before the paper broker can open the position. Python then watches the position's conditions and exit rules (see **Exits**).
-7. **Review.** The shadow book records a virtual trade for every armed idea, including ones Opus passes, and for the mechanical grid as a comparison baseline.
+7. **Review.** `data/desk/ideas/<date>.json` keeps every idea's history: when it armed, whether it was entered and how it ended.
 
 For example, Opus may be interested in an upside breakout only if participation improves. The chief of staff follows up with price, chain and breadth; the strategist expresses the view as a conditional bullish spread; and Python watches for the trigger. Opus makes the entry decision when the idea is brought back.
 
@@ -174,9 +174,9 @@ It does not wake when the desk is quiet or after the entry cutoff.
 
 **Devil.** It attacks, in order: an idea the head trader challenged (`order devil --challenge i3`), else the most recently ARMED idea, else the TRACKED idea closest to arming (most trigger conditions holding, then the longest hold). Its attack is posted on the idea's thread and kept on the idea. With no live idea there is no attack.
 
-**Chief of staff (existing desk lead).** A direct report to Opus, it coordinates specialist work and follows up on Opus's priorities and unanswered questions. Its packet gains IDEAS (each live idea, its status, who backs and who challenges it, unanswered challenges, shadow results), and its brief an IDEAS line. When an idea arms with an unanswered CHALLENGE from the specialist who owns its trigger's domain, Python adds it to the arming reason ("unanswered CHALLENGE m52 from price"), so the escalation never depends on a model noticing. The strategist communicates directly with Opus; the chief of staff does not approve or filter its ideas.
+**Chief of staff (existing desk lead).** A direct report to Opus, it coordinates specialist work and follows up on Opus's priorities and unanswered questions. Its packet gains IDEAS (each live idea, its status, who backs and who challenges it, unanswered challenges), and its brief an IDEAS line. When an idea arms with an unanswered CHALLENGE from the specialist who owns its trigger's domain, Python adds it to the arming reason ("unanswered CHALLENGE m52 from price"), so the escalation never depends on a model noticing. The strategist communicates directly with Opus; the chief of staff does not approve or filter its ideas.
 
-**Head trader (Opus).** It can direct and question the chief of staff and strategist independently, and retains the final entry decision. The request's CANDIDATES table becomes **IDEAS** (shown only while ENTRIES is OPEN). Each row holds the id, thesis, family, status, `enterable` (true, or why not), the trigger, invalidation and target with values now, who supports and challenges, the devil's verdict, `fits` and `matrix`, the built candidate with its `today` block, and its shadow trade. New orders:
+**Head trader (Opus).** It can direct and question the chief of staff and strategist independently, and retains the final entry decision. The request's CANDIDATES table becomes **IDEAS** (shown only while ENTRIES is OPEN). Each row holds the id, thesis, family, status, `enterable` (true, or why not), the trigger, invalidation and target with values now, who supports and challenges, the devil's verdict, `fits` and `matrix`, and the built candidate with its `today` block. New orders:
 - `scripts.trader order strategist --idea "<plain words>"`: ask for an idea, which the strategist must express in the schema;
 - `scripts.trader kill i3`;
 - `scripts.trader arm i3`: ask now even though the trigger hasn't fired; the trader takes responsibility. The idea must have a built candidate.
@@ -199,16 +199,19 @@ Who closes what, for a real position entered from an idea:
 | The idea's invalidation | **Opus** | POSITION watches: an exit review is put to the head trader at once (not held by the gap), as `--inval` does now. Whether the thesis is broken is a judgment, so the head trader makes it. |
 | Any other early exit | **Opus** | EXIT_REQUEST |
 
-The playbook's rule holds: Claude may request an early exit, never delay one. The shadow book has no Opus, so it exits on the invalidation automatically; that is the only place its rules differ from a real position's.
+The playbook's rule holds: Claude may request an early exit, never delay one.
 
-## Shadow book
+## Shadow book (removed 2 Nov 2026)
 
-Every idea that reaches ARMED gets a virtual entry at the prices it would have filled at (asks for buys, bids for sells, plus slippage, as the paper broker does), at its full lots. The grid's top tradeable candidate gets the same at every head-trader request while entries are open, unless the same structure is already open in the shadow book. Python follows each one every minute until:
-- the idea's invalidation or target holds for 2 snapshots;
-- an exit rule of the table above fires (S3/S7 use the same one-SD profit level, for the grid too, so both are judged alike);
-- the flat at 15:15.
-
-The result is the P&L net of round-trip costs. `scripts.trader show ideas` lists it during the day. At the close `data/desk/ideas/<date>.json` holds every idea with its history, the shadow book and a short summary, for example "BREAKOUT_UP i2 armed 13:52, shadow +1410; grid S3 13:30 shadow -380; ideas net +1410, grid net -380". The summary goes into the day's end-of-session record, which tomorrow's morning brief reads (DESK_YESTERDAY), and the lead sees the shadow results in its IDEAS during the day. Over a few weeks this answers whether the mesh's ideas beat the grid, which nothing can answer today.
+The desk used to trade every armed idea, and the grid's top candidate at each request, virtually
+("shadow trades") to measure whether the ideas beat the grid. Sidhant removed it on 2 Nov 2026,
+with the grid: on 30 Oct the shadow results reached the agents (the lead's IDEAS, every idea
+row, the end-of-day record the morning brief reads) and misled them. A dead idea with a shadow
+trade stayed in the lead's IDEAS all day; the lead reported i6's shadow P&L as its result and
+escalated a shadow trade as if it were a position; the lessons read the grid's losses as
+"mean-reversion grids" though S3 is trend-following. Nothing that decides or executes a trade
+used it. `data/desk/ideas/<date>.json` now keeps each idea's history and a summary line per idea
+(when it armed, whether it was entered, how it ended).
 
 ## Tokens and time
 
@@ -227,13 +230,13 @@ The result is the P&L net of round-trip costs. `scripts.trader show ideas` lists
 
 1. **Ideas and the strategist.** The schema and validator, `desk/ideas.py` (build, store in `desk.db` table `idea`, lifecycle, re-price each minute), the strategist seat and prompt, the IDEAS section in the head-trader packet, `ENTER --idea`, and the `kill`/`arm`/`--idea` orders. The grid leaves the trader's table.
 2. **Debate on ideas.** Idea threads in inboxes, support/challenge per idea, the devil on the arming idea, IDEAS in the lead's packet and brief, the unanswered-challenge escalation.
-3. **Shadow book and idea exits.** Virtual fills and exits (`desk/shadow.py`, table `shadow`), the grid baseline, the end-of-day file and summary, and idea-driven exits for entered positions.
+3. **Shadow book and idea exits.** Virtual fills and exits (`desk/shadow.py`, table `shadow`), the grid baseline, the end-of-day file and summary, and idea-driven exits for entered positions. The shadow book and the grid were removed on 2 Nov 2026 (see **Shadow book**).
 
-Tests cover building from anchors on a synthetic chain, each rejection reason, each lifecycle transition, the caps, arming through the conductor to an ENTER, the strategist's wakes, the shadow book's fills and exits, and the idea exits of a real position.
+Tests cover building from anchors on a synthetic chain, each rejection reason, each lifecycle transition, the caps, arming through the conductor to an ENTER, the strategist's wakes, and the idea exits of a real position.
 
 Before a live paper session, check it against the 29 Oct board and snapshots (`data/desk/snapshots/2026-10-29.jsonl`): the snapshots hold every feature, so the conditions, anchors and arming times of the ideas the desk argued for (a BREAKOUT_UP idea anchored at CALL_WALL_1 with an OI trigger) can be replayed; pricing needs the chain, which the snapshots do not keep, so the PIN credit rejection is checked in the first paper session instead.
 
 ## Left for Sidhant
 
-- The POP floor (`ideas.min_pop_pct`, 30 to start): raise it once the shadow book shows where losing ideas sat.
+- The POP floor (`ideas.min_pop_pct`, 30 to start).
 - Whether the strategist should also wake on a slow heartbeat on days when nothing changes its inputs.

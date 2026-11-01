@@ -106,7 +106,7 @@ All strategies are **defined-risk**. No naked short options, ever. Strikes are c
 ### S6. Long call / long put (intraday directional, buying only)
 Decided 29 Oct: "only buying options, so call on uptrend and put on downtrend". Replaces the dropped calendar/diagonal (it needed positions carried across days).
 - **When:** Trend `UP/STRONG_UP` (call) or `DOWN/STRONG_DOWN` (put), Vol `CHEAP/FAIR`. Meant for a fast intraday move, where a spread's capped delta makes too little per Nifty point.
-- **Build:** strategist ideas only (the grid does not build S6). One leg, BUY: BULL buys a CE, BEAR buys a PE. Strike anchored like the other families, within 2 listed strikes of `OC.ATM_STRIKE`. Nearest weekly, expiry day included (under the expiry-day entry cutoff).
+- **Build:** strategist ideas only. One leg, BUY: BULL buys a CE, BEAR buys a PE. Strike anchored like the other families, within 2 listed strikes of `OC.ATM_STRIKE`. Nearest weekly, expiry day included (under the expiry-day entry cutoff).
 - **Risk:** defined: max loss is the premium plus costs, and lots are sized on that.
 - **Exit:** the idea's target conditions; without any, +50% of the premium. Stop at 35% of the premium lost, the idea's invalidation (exit review to the head trader), or the trend label turning against it for two minutes; time stop after 30 minutes without profit; flat by 15:15.
 
@@ -115,9 +115,9 @@ Decided 29 Oct: "only buying options, so call on uptrend and put on downtrend". 
 - **Build:** debit spread in the nearest weekly, small size (half normal risk).
 - **Exit:** OR midpoint as stop (on the underlying), 2× OR range as target, flat by 15:10.
 
-### Selection matrix (the grid's menu; context for ideas)
+### Selection matrix (context for ideas)
 
-Since 30 Oct 2026 the matrix gates only the grid (the shadow book's baseline). The strategist's ideas show it as `matrix` IN or OUT, which never blocks an entry; EVENT_RISK still blocks short premium. Entered ideas exit by their Trade Card (docs/RISK_DESIGN.md), not by the family exit rules below, which now apply only to the grid's shadow trades; an idea's target conditions count as T1 when the trade is in profit.
+Since 30 Oct 2026 the matrix gates nothing (the grid it drove, the shadow book's baseline, was removed on 2 Nov 2026). The strategist's ideas show it as `matrix` IN or OUT, which never blocks an entry; EVENT_RISK still blocks short premium. Entered ideas exit by their Trade Card (docs/RISK_DESIGN.md), not by the family exit rules below, which now apply only to a position without a card; an idea's target conditions count as T1 when the trade is in profit.
 
 | Trend ↓ / Vol → | CHEAP | FAIR | RICH | EXPANDING |
 |---|---|---|---|---|

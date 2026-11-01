@@ -84,7 +84,7 @@ def test_the_desk_log_feeds_the_next_three_mornings(tmp_path):
         ctx.update(_m(22600), datetime.combine(d, t(9, 20).time()))
         ctx.update(_m(22800), datetime.combine(d, t(10, 0).time()))
         ctx.record({"action": "NO_TRADE", "working_view": "weak tape"}, datetime.combine(d, t(10, 45).time()))
-        ctx.close_day([{"candidate_id": "x", "net_pnl": pnl}], ideas=["i1 S3 shadow +1"],
+        ctx.close_day([{"candidate_id": "x", "net_pnl": pnl}], ideas=["BREAKOUT_UP i1 S3: armed 10:00, not entered; DEAD 10:30: killed by strategist"],
                       calls={"price": {"cols": ["t", "stance", "c", "PX.SPOT"], "calls": [["10:00", "BULL", "LOW", 22800]]}},
                       plan={"story": "trend up", "items": []}, lessons=["price was right at LOW conviction"])
     hist = desk_history(tmp_path / "trader_state", date(2026, 10, 29))

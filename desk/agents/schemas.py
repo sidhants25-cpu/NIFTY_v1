@@ -45,7 +45,8 @@ ANALYST_KINDS = {Kind.OBS, Kind.CLAIM, Kind.SUPPORT, Kind.CHALLENGE, Kind.ASK, K
 class Note(Strict):
     """A message an analyst posts to the board. Python adds id, time and snapshot."""
     k: Kind
-    to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, devil, lead, opus), or null for the whole desk")
+    to: str | None = Field(default=None, description="agent addressed (price, chain, vol, breadth, strategist, risk, manager, devil, lead, "
+                                                               "opus), or null for the whole desk")
     re: str | None = Field(default=None, description="id of the board message this replies to, e.g. 'm38'")
     refs: list[str] = Field(default_factory=list, max_length=6, description="feature ids the point rests on")
     say: str = Field(max_length=400, description="the point and its reason; numbers only if copied from the packet")
@@ -182,9 +183,10 @@ class LeadReport(Strict):
     and chases; it does not trade."""
     desk_plan: DeskPlan = Field(description="the working plan (replaces the last)")
     threads: list[ThreadUpdate] = Field(default_factory=list, max_length=6)
-    brief: str = Field(max_length=600, description="for the head trader, this request only: open splits with both "
-                                                   "sides and message ids, unanswered questions, stale views (the "
-                                                   "story is in desk_plan)")
+    brief: str = Field(max_length=400, description="for the head trader, this request only: the open splits that "
+                                                   "matter for a decision now, both sides with message ids, and why "
+                                                   "they matter. Python lists ideas, positions, ended ideas, stale "
+                                                   "views and unanswered questions: do not repeat them")
     escalate: str | None = Field(default=None, max_length=200,
                                  description="why the head trader must look now; null if nothing needs it")
     chase: list[Note] = Field(default_factory=list, max_length=2, description="ASKs chasing unanswered questions")
@@ -336,6 +338,9 @@ class Rec(Strict):
 
 class ManagerReply(AnalystBase):
     """The trade manager: its read of the open trades (health, on the tape) and its recommendations."""
+    rationale: str = Field(max_length=400, description="whether each thesis is alive and why, citing the features "
+                                                       "that decide it; Python prints the position's numbers next to "
+                                                       "it, so do not restate them")
     health: Health = Field(description="GREEN, AMBER or RED: the open trades' theses as you read them now")
     recs: list[Rec] = Field(default_factory=list, max_length=2)
     post: list[Note] = Field(default_factory=list, max_length=3,

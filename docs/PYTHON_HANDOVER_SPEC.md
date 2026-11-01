@@ -15,6 +15,10 @@ board's `t` is the **snapshot** time, not the post time; time a call from the lo
 
 ## H1. Python writes the facts in the lead's brief; the lead writes only the judgment
 
+**BUILT 2 Nov**, after the replay test below (see **Replay test of H1-H3**). Built as tested: the
+head trader gets only the missing facts (`DESK_FACTS`), not a full DESK_STATE that would repeat
+IDEAS, POSITIONS and RECS.
+
 ### Problem
 
 The lead's `brief` (`LeadReport.brief`, `desk/agents/schemas.py:184`) is asked to list, every run:
@@ -41,7 +45,8 @@ The lead reasons to restate them, and gets some wrong.
    - `IDEAS_LIVE`: id, thesis, family, status (TRACKED / ARMED / ENTERED), backers (agent + msg id),
      challengers (agent + msg id), unanswered challenges (msg ids). Live ideas only.
    - `IDEAS_ENDED_TODAY`: id, how it ended (DEAD / KILLED / REJECTED / CLOSED) and why, in one short
-     line each, plus the shadow P&L where there is one. No unanswered-challenge list for ended ideas.
+     line each. No unanswered-challenge list for ended ideas. (Shadow trades were removed on 2 Nov
+     2026; with them gone, dead ideas no longer linger in the lead's IDEAS.)
    - `POSITIONS`: open positions (id, idea, lots, net MTM), or `none`; plus positions closed today
      with reason and net P&L.
    - `STALE`: the specialists whose view is stale (the existing list).
@@ -80,6 +85,10 @@ matter, `escalate`, `chase`.
 ---
 
 ## H2. Python checks the lead's escalations against the facts
+
+**BUILT 2 Nov: design steps 1 and 3, plus settling the manager's threads on a close.** Step 2 (the
+escalation drop-check) is **not built**: in the replay a log-only version passed every escalation
+and would have dropped none once the lead had the facts.
 
 ### Problem
 
@@ -133,6 +142,9 @@ the trade closed, because the manager is only woken while a position is open.
 
 ## H3. Python carries the position numbers; the manager writes only the thesis read
 
+**BUILT 2 Nov**, without the "recommended in text but not filed" check, which the replay showed
+to be harmful (see **Replay test of H1-H3**).
+
 ### Problem
 
 The manager posted 32 messages while i6 was open (11:19 to 11:58), roughly every two minutes.
@@ -173,6 +185,52 @@ Health (GREEN / AMBER / RED), the thesis read, the questions to specialists, and
 
 - Manager reasoning tokens and wall time per call.
 - Time from a manager rec to the head trader's ruling (30 Oct: r1 about 4 min, r2 about 4 min).
+
+---
+
+## Replay test of H1-H3 (2 Nov)
+
+30 Oct replayed twice through the real desk (`data/replay_harness`), every seat on DeepSeek at high
+effort, the head trader included: A on the current code, B with H1-H3 in a scratch copy. Stopped
+around 11:30 (A) and 12:55 (B), once Sidhant had seen enough. Both entered the same trade at
+11:09 (S3 B23000CE/S23200CE, 1 lot).
+
+| | A (current) | B (H1-H3) |
+| --- | --- | --- |
+| Lead briefs copying the IDEAS table | 26 of 34 | 0 of 41 |
+| Briefs with "stale views: none" boilerplate | 29 of 34 | 3 of 41 |
+| Median brief | 484 chars | 356 chars |
+| Lead seconds per call, median / p90 | 54 / 77 | 37 / 52 |
+| Escalations / requests raised by one | 14 / 1 | 10 / 0 |
+| Head trader seconds per call (median) | 13.9 | 13.2 |
+
+- H1: the briefs became judgment ("Taking i2 now is off-gate…"); the lead settled an "is it
+  armed?" question from the trigger values instead of escalating it (A escalated the same
+  question at 10:28); the head trader used DESK_FACTS correctly (10:28, 10:45, 10:50).
+- H2: after B's trade closed (11:31) the manager's view read "no open trade: i6 closed…", its
+  threads were settled, the lead's next brief said "Book is flat (i6 closed 11:31)", and no
+  escalation or late reply about the closed trade followed up to 12:55.
+- H3: on the same trade, A's manager re-typed the numbers ("gave back a 459.82 peak to -140.35;
+  T1 23100.0 needs 91.4 pts in 38.0 min…"); B's wrote the thesis read with Python's line beside it.
+- **The "rec not filed" text check was harmful and is not built.** It read the word EXIT in the
+  manager's question to vol ("does the bleed make EXIT the cleaner risk cut?") as an unfiled
+  recommendation and told the manager so. Same packet sent 8 times each way: with that note the
+  manager filed EXIT 4 of 8 times, without it 0 of 8. B's 11:31 exit came from it. The prompt line
+  "an action you want taken must be filed in recs" stays.
+
+Found and fixed in the same build:
+- **A trigger reason as of the packet.** An idea's "ARMED" reason reached the head trader after
+  the idea had died while the request was being prepared (i4 armed 10:26, request 10:28, the
+  strategist's kill landed in between). HEADER.TRIGGER now appends "[since then DEAD: …]".
+- **A rec already ruled on raised a second request** (r1 approved at 11:15, "MANAGER r1" request
+  at 11:16). The position trigger now drops reasons for recs that are no longer pending.
+- **The trade manager timed out at 90 s** (11:20, on the open trade). It gets its own 180 s
+  (`DESK_MANAGER_TIMEOUT_S`), like the lead and the risk officer.
+- POSITIONS `PEAK` is rounded to 2 decimals (it printed as 459.81894713250165).
+
+Found, not fixed: an idea's history can be out of time order. An agent's change is stamped with
+the time its call started, so i4 shows ARMED 10:26 and then DEAD 10:24 (the kill landed after
+10:26). IDEAS_ENDED and DESK_FACTS then show the earlier time.
 
 ---
 
@@ -253,7 +311,7 @@ validation.", `conductor.py:1088`).
 
 ---
 
-## Q3. Team charter in the shared prompt
+## Q3. Team charter in the shared prompt (BUILT 2 Nov)
 
 ### Problem
 
@@ -450,7 +508,7 @@ change started.
 
 ### Found during the test (not built; next candidate)
 
-- **Lead and risk officer time out at 90 s.** Live 30 Oct: the lead abstained on timeout 4 times
+- **Lead and risk officer time out at 90 s.** BUILT 2 Nov: both get their own 180 s (`DESK_LEAD_TIMEOUT_S`, `DESK_RISK_TIMEOUT_S`), like the strategist. Live 30 Oct: the lead abstained on timeout 4 times
   (09:27, 10:01, 10:08, 13:58) and the risk officer once (09:56); replay A: risk 3 times, lead
   once. A timeout wastes 90 s and produces nothing; risk sits on the entry path. Options to test:
   their own longer timeout (as D3 did for the strategist), or lower reasoning effort for these

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -113,8 +113,8 @@ def freeze(spec: dict, values: dict) -> dict[str, float]:
 
 
 def frozen_conditions(conds: list[dict], frozen: dict[str, float]) -> list[dict]:
-    """Conditions with each frozen wall anchor replaced by its strike (for the shadow book and
-    position watches, which read conditions without the idea)."""
+    """Conditions with each frozen wall anchor replaced by its strike (for the position
+    watches, which read conditions without the idea)."""
     def fix(v):
         return f"{frozen[v]:g}" if isinstance(v, str) and v in frozen else v
     return [{**c, "threshold": fix(c["threshold"])} if not (isinstance(c["feature"], str) and c["feature"] in frozen)
@@ -379,7 +379,6 @@ class Idea:
     devil: dict | None = None             # the devil's last attack: c, ref, msg, t
     position: str | None = None           # candidate id once entered
     pnl: float | None = None              # realised net P&L of that position, once closed
-    shadow: dict | None = None            # its shadow trade (desk.shadow): id, opened, mtm / pnl, reason
     frozen: dict[str, float] = field(default_factory=dict)  # wall anchors at their strike from the first build
     levels: list[list] = field(default_factory=list)        # priced levels around spot (desk.card.levels)
     card_set: dict | None = None          # the Risk Officer's card: levels as numbers, src, time limit, lots, verdict
@@ -390,6 +389,13 @@ class Idea:
 
     def candidate(self) -> Candidate | None:
         return candidate_from_dict(self.cand) if self.cand else None
+
+
+def _load(data: str) -> Idea:
+    """An idea from its stored row. Keys no longer on Idea (e.g. `shadow`, removed 2 Nov 2026)
+    are dropped, so rows saved by an older desk still load."""
+    known = {f.name for f in fields(Idea)}
+    return Idea(**{k: v for k, v in json.loads(data).items() if k in known})
 
 
 class IdeaBook:
@@ -417,7 +423,7 @@ class IdeaBook:
     def all(self, *status: str) -> list[Idea]:
         with self._lock:
             rows = self._db.execute("SELECT data FROM idea WHERE day=?", (self.day,)).fetchall()
-        ideas = sorted((Idea(**json.loads(r[0])) for r in rows), key=lambda i: int(i.id[1:]))
+        ideas = sorted((_load(r[0]) for r in rows), key=lambda i: int(i.id[1:]))
         return [i for i in ideas if not status or i.status in status]
 
     def live(self) -> list[Idea]:
@@ -426,7 +432,7 @@ class IdeaBook:
     def get(self, iid: str) -> Idea | None:
         with self._lock:
             r = self._db.execute("SELECT data FROM idea WHERE day=? AND id=?", (self.day, iid)).fetchone()
-        return Idea(**json.loads(r[0])) if r else None
+        return _load(r[0]) if r else None
 
     def save(self, idea: Idea) -> None:
         with self._lock, self._db:
@@ -646,7 +652,7 @@ class IdeaBook:
             self.save(idea)
 
     def close_window(self, now: datetime) -> list[Idea]:
-        """The entry cutoff passed: every live idea dies (its record and shadow trade stay)."""
+        """The entry cutoff passed: every live idea dies (its record stays)."""
         out = []
         with self._lock:
             for idea in self.live():

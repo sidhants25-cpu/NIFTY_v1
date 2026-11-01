@@ -13,7 +13,7 @@ The regime detector is a set of fixed if/then rules in Python (`desk/regime.py`,
 | Positioning | PUT\_SUPPORTED, CALL\_CAPPED, PINNED, UNANCHORED | Where is option open interest likely to hold price? |
 | Event risk | yes / no | Is a scheduled event due before the close? |
 
-**The regime is context, not a gate** (decided 30 Oct 2026). Trend and volatility pick a cell in the selection matrix; each trade idea shows whether its family is IN or OUT of that cell, but OUT never blocks an entry. Only event risk is a hard rule: with EVENT\_RISK no short-premium idea (S1, S2, S4) can be entered. The matrix still drives the grid, whose top candidate goes into the shadow book as the baseline the ideas must beat, so the desk keeps measuring whether the matrix adds anything. Why: the October calibration (docs/REGIME\_CALIBRATION\_2026-10.md) found the trend labels' balanced accuracy at 34-38% over three classes, close to chance, and RICH vol did not mean options were cheap to sell. Regime label changes (held 3 minutes) still wake the specialists and the trade manager and trigger a head-trader round. Positioning does not change the menu; it is evidence the analysts use.
+**The regime is context, not a gate** (decided 30 Oct 2026). Trend and volatility pick a cell in the selection matrix; each trade idea shows whether its family is IN or OUT of that cell, but OUT never blocks an entry. Only event risk is a hard rule: with EVENT\_RISK no short-premium idea (S1, S2, S4) can be entered. Why: the October calibration (docs/REGIME\_CALIBRATION\_2026-10.md) found the trend labels' balanced accuracy at 34-38% over three classes, close to chance, and RICH vol did not mean options were cheap to sell. Regime label changes (held 3 minutes) still wake the specialists and the trade manager and trigger a head-trader round. Positioning does not change the menu; it is evidence the analysts use.
 
 Every label carries the evidence that produced it (each vote and the key feature values), so the analysts can cite feature ids instead of doing any math.
 
@@ -82,7 +82,7 @@ Positioning does not change which strategies are allowed. It feeds the chain ana
 
 ## Selection matrix: from regime to strategies
 
-Trend picks the row, volatility picks the column, and the cell is the list of strategies the grid builds candidates for (the shadow book's baseline). For the strategist's ideas, which are what the head trader enters, the cell is shown as `matrix` IN or OUT: context, not a rule.
+Trend picks the row, volatility picks the column, and the cell is a list of strategies. For the strategist's ideas, which are what the head trader enters, the cell is shown as `matrix` IN or OUT: context, not a rule. (It also drove the grid, removed with the shadow book on 2 Nov 2026.)
 
 | Trend \\ Vol | CHEAP | FAIR | RICH | EXPANDING |
 | --- | --- | --- | --- | --- |

@@ -12,7 +12,7 @@ Mesh desk (read-only drill-down, and orders to the desk):
   python -m scripts.trader show feature OC.PCR_OI  # the feature through the day
   python -m scripts.trader show board --since 10:30
   python -m scripts.trader show watches
-  python -m scripts.trader show ideas              # every idea today: status, candidate, shadow trade
+  python -m scripts.trader show ideas              # every idea today: status, candidate, history
   python -m scripts.trader order chain --task "Is PUT_WALL_1 still being added to?"
   python -m scripts.trader order strategist --idea "An up-break only with fresh longs"
   python -m scripts.trader order vol --mandate "..." | --pause | --resume | --reset
@@ -95,6 +95,9 @@ def _mesh_view(r: dict, left: float) -> None:
     print(f"DESK_PLAN (the lead's working plan)  {_compact(p.get('DESK_PLAN'))}")
     b = p.get("BRIEF")
     print(f"BRIEF ({b['t']} {b['id']})  {b['text']}" if b else "BRIEF  none yet")
+    f = p.get("DESK_FACTS")
+    if f:
+        print("DESK_FACTS  " + "  ".join(f"{k}: {json.dumps(v)}" for k, v in f.items()))
     print("DEVIL  " + (json.dumps(p["DEVIL"]) if p.get("DEVIL") else "none"))
     for w in p.get("WATCHES") or []:
         print(f"WATCH  {' '.join(str(x) for x in w)}")
@@ -138,8 +141,6 @@ def _plan_and_candidates(r: dict) -> None:
         print(f"     support {i.get('support', [])}  challenge {i.get('challenge', [])}  "
               f"unanswered {i.get('unanswered', [])}  devil {_compact(i.get('devil'))}")
         print(f"     cand {_compact(i['cand'])}" if i.get("cand") else f"     no candidate: {i.get('issue')}")
-        if i.get("shadow"):
-            print(f"     shadow {_compact(i['shadow'])}")
     if not any(i.get("enterable") is True for i in p.get("IDEAS", [])):
         print("  no idea can be entered -> NO_TRADE unless you request an exit")
     print(f"full packet: {DESK_DIR / 'requests' / (r['request_id'] + '.json')}")
@@ -261,8 +262,6 @@ def cmd_show(args) -> int:
                 print(f"   cand {c['candidate_id']} x{c['lots']} max loss {c['max_loss']} today {_compact(c['today'])}")
             for t, st, note in i.history:
                 print(f"   {t} {st}: {note}")
-            if i.shadow:
-                print(f"   shadow {_compact(i.shadow)}")
             if i.pnl is not None:
                 print(f"   entered as {i.position}: net {i.pnl}")
     return 0
