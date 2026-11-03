@@ -31,7 +31,8 @@ import pandas as pd
 from desk.clock import hhmm
 from desk.db import DeskDB, open_db
 from desk.card import draft
-from desk.strategies import STRATEGY_NAMES, Candidate, Context, Leg, _cid, candidate_from_dict, evaluate, make_leg
+from desk.strategies import (STRATEGY_NAMES, Candidate, Context, Leg, _cid, agent_today, candidate_from_dict, evaluate,
+                             make_leg)
 
 if TYPE_CHECKING:
     from desk.board import Board
@@ -200,10 +201,9 @@ def profit_level(cand: Candidate) -> tuple[str, float | None]:
 
 
 def _priced(c: Candidate) -> str:
-    t, card = c.today or {}, c.card or {}
-    keys = ("POP_PCT", "PNL_SPOT_UNCHANGED", "PNL_UP_1SD", "PNL_DOWN_1SD", "SD_PTS")
-    out = (f"{c.candidate_id} per lot: net premium {c.net_premium}, expiry worst case {c.max_loss}; today "
-           + ", ".join(f"{k} {t.get(k)}" for k in keys) + f" by {t.get('FLAT_AT')}")
+    t, card = agent_today(c.today), c.card or {}
+    out = (f"{c.candidate_id} per lot: net premium {c.net_premium}, expiry worst case {c.max_loss}, "
+           f"PNL_PER_PT {t.get('PNL_PER_PT')}")
     if card:
         stop = card.get("stop_below", card.get("stop_above"))
         out += (f"; card: stop {stop} loses {card.get('loss_at_stop')} a lot, T1 {card.get('t1', card.get('t1_pnl'))} "
@@ -277,9 +277,8 @@ MENU_SHAPES = (
     ("S4", "BEAR", [("SELL", "CE", 2), ("BUY", "CE", 4)]),
     ("S5", "LONG_VOL", [("BUY", "CE", 0), ("BUY", "PE", 0)]),
 )
-MENU_TODAY = ("POP_PCT", "PNL_PER_PT", "PNL_UP_1SD", "PNL_DOWN_1SD", "TARGET", "TARGET_MOVE_PTS")
-
-
+# What arming fixes of a card; the rupees and distances are priced fresh from these.
+LOCKED_CARD = ("stop_below", "stop_above", "t1", "t2", "time_limit_min", "src")
 MENU_CARD = ("stop_below", "stop_above", "loss_at_stop", "t1", "t1_pnl", "gain_t1", "win_rate_needed", "issues")
 
 
@@ -297,9 +296,8 @@ def menu(chain: pd.DataFrame, values: dict, ctx: Context, costs: dict, expiry: s
         row = {"family": fam, "direction": direction, "legs": spec["legs"],
                "passes": why if cand is None else ("card: " + "; ".join(issues) if issues else True)}
         if cand:
-            t = cand.today or {}
             row.update({"net_premium": cand.net_premium, "max_loss": cand.max_loss,
-                        **{k: t.get(k) for k in MENU_TODAY},
+                        "PNL_PER_PT": agent_today(cand.today).get("PNL_PER_PT"),
                         "card": {k: v for k, v in (cand.card or {}).items() if k in MENU_CARD}})
         rows.append(row)
     return rows
@@ -382,6 +380,7 @@ class Idea:
     frozen: dict[str, float] = field(default_factory=dict)  # wall anchors at their strike from the first build
     levels: list[list] = field(default_factory=list)        # priced levels around spot (desk.card.levels)
     card_set: dict | None = None          # the Risk Officer's card: levels as numbers, src, time limit, lots, verdict
+    armed_at: dict | None = None          # fixed when it armed: t, anchors (so its strikes stay), card (its levels)
 
     def values(self, values: dict) -> dict:
         """The minute's values with this idea's wall anchors at their frozen strikes."""
@@ -451,12 +450,31 @@ class IdeaBook:
 
     # --- the board ------------------------------------------------------------------------
 
-    def set_card(self, iid: str, card: dict, now: datetime, msg: str | None = None) -> Idea:
-        """The Risk Officer's card for a live idea (it replaces Python's draft from the next price)."""
+    def lock_at_arming(self, iid: str, values: dict, now: datetime) -> Idea | None:
+        """The trade an armed idea offers, fixed from this minute: its strikes (each leg's anchor at
+        its value now) and its card's levels, which are priced fresh every minute from here but do not
+        move. A card written while an idea waits is out of date when it matters: 8 Oct i7 needed 49.3%
+        when written and 95.2% minutes later at arming, on a strike that had moved."""
         with self._lock:
             idea = self.get(iid)
-            if idea.status not in LIVE:
-                raise ValueError(f"{iid} is {idea.status}, not live")
+            if idea is None or idea.status != "ARMED" or idea.armed_at or not idea.cand:
+                return None
+            card = idea.cand.get("card") or {}
+            idea.armed_at = {"t": hhmm(now),
+                             "anchors": {l["at"]: v for l in idea.spec["legs"] if (v := anchor_value(l["at"], values)) is not None},
+                             "card": {k: card.get(k) for k in LOCKED_CARD if card.get(k) is not None}}
+            legs = ", ".join(f"{l['action']} {l['strike']:.0f}{l['side']}" for l in idea.cand["legs"])
+            self._note(idea, f"fixed at arming: {legs}; stop {card.get('stop_below', card.get('stop_above'))}, "
+                             f"T1 {card.get('t1', card.get('t1_pnl'))}, T2 {card.get('t2', card.get('t2_pnl'))}", now)
+            self.save(idea)
+        return idea
+
+    def set_card(self, iid: str, card: dict, now: datetime, msg: str | None = None) -> Idea:
+        """The Risk Officer's card for an armed idea (it replaces the levels fixed at arming from the next price)."""
+        with self._lock:
+            idea = self.get(iid)
+            if idea.status != "ARMED":
+                raise ValueError(f"{iid} is {idea.status}, not armed")
             idea.card_set = {**card, "at": hhmm(now), "msg": msg}
             idea.history.append([hhmm(now), idea.status, f"card by the risk officer: {card.get('verdict')}"])
             self.save(idea)
@@ -475,6 +493,8 @@ class IdeaBook:
             self.board.post("python", "OBS", f"{idea.id} {text}", now, re=idea.thread)
 
     def _move(self, idea: Idea, status: str, now: datetime, note: str, post: bool = True) -> None:
+        if idea.status == "ARMED" and status == "TRACKED":     # if it arms again, that moment gets its own card
+            idea.armed_at, idea.card_set = None, None
         idea.status, idea.since = status, hhmm(now)
         idea.history.append([hhmm(now), status, note])
         if post:

@@ -181,7 +181,7 @@ class Desk:
                         "session_left": (flat - now).total_seconds() / 60 / SESSION_MIN_PER_YEAR}
         # One lot: ideas are priced per lot and the head trader picks 1, 2 or 3 (docs/RISK_DESIGN.md).
         return Context(spot=built.spot, t_years=built.t_years, atm_iv=built.atm_iv, lot_size=lot_size,
-                       max_loss_per_trade=self.gate.expiry_cap, max_lots=1, **intraday)
+                       max_loss_per_trade=self.gate.expiry_cap, max_lots=1, move_15=built.move_15, **intraday)
 
     # --- trade ideas ------------------------------------------------------------------
 
@@ -199,7 +199,8 @@ class Desk:
             for idea in self.ideas.live():
                 # Wall anchors are fixed at their strikes from the first build (desk.ideas.freeze).
                 frozen = idea.frozen or freeze(idea.spec, built.flat)
-                values = {**built.flat, **frozen}
+                # Once armed, its strikes stay where they were at arming.
+                values = {**built.flat, **frozen, **((idea.armed_at or {}).get("anchors") or {})}
                 cand, issue = build_idea(idea.spec, built.chain, values, ctx, self.costs,
                                          f"{x.expiry:%Y-%m-%d}", streamable, self.gate.per_lot_at_stop)
                 lv = None
@@ -212,6 +213,7 @@ class Desk:
             built.market["MENU"] = idea_menu(built.chain, built.flat, ctx, self.costs, f"{x.expiry:%Y-%m-%d}",
                                              streamable, self.gate.per_lot_at_stop)
         events = self.ideas.evaluate(built.flat, now)
+        self._lock_armed(built, now)
         for idea, ev in events:
             if ev == "TARGET":
                 self._idea_target(idea, now)
@@ -228,23 +230,28 @@ class Desk:
             built.market["CLOSED_TODAY"] = closed
         return events
 
+    def _lock_armed(self, built: Built, now: datetime) -> None:
+        """Fix the trade each newly armed idea offers (its head-trader `arm` included), from this minute."""
+        for idea in self.ideas.all("ARMED"):
+            if not idea.armed_at:
+                self.ideas.lock_at_arming(idea.id, {**built.flat, **idea.frozen}, now)
+
     def card_for(self, idea, cand: Candidate, ctx: Context) -> TradeCard:
-        """The idea's Trade Card now: the Risk Officer's (its levels, with Python's draft for any it
-        left out) once it wrote one, else Python's draft; priced on `cand`."""
+        """The idea's Trade Card now, priced on `cand`. Waiting, it is Python's draft from spot now: a
+        preview. From arming, its levels are those fixed then (Idea.armed_at), with any the Risk Officer
+        changed; only the rupees and distances move."""
         draft_card = card_from_dict(cand.card) if cand.card else TradeCard(cand.direction)
-        cs = idea.card_set
-        if not cs:
+        cs, locked = idea.card_set or {}, (idea.armed_at or {}).get("card") or {}
+        if not cs and not locked:
             return draft_card
-        card = TradeCard(direction=cand.direction, by="risk", verdict=cs.get("verdict"), why=cs.get("why"),
+        card = TradeCard(direction=cand.direction, by="risk" if cs else "python", verdict=cs.get("verdict"), why=cs.get("why"),
                          lots=LOTS.get(cs.get("lots") or "", 1),
-                         time_limit_min=cs.get("time_limit_min", draft_card.time_limit_min),
+                         time_limit_min=cs.get("time_limit_min", locked.get("time_limit_min", draft_card.time_limit_min)),
                          t1_pnl=draft_card.t1_pnl, t2_pnl=draft_card.t2_pnl)
-        src = dict(draft_card.src)
         for name in ("stop_below", "stop_above", "t1", "t2"):
-            given = cs.get(name)
+            given = cs.get(name, locked.get(name))
             setattr(card, name, given if given is not None else getattr(draft_card, name))
-        src.update(cs.get("src") or {})
-        card.src = src
+        card.src = {**draft_card.src, **(locked.get("src") or {}), **(cs.get("src") or {})}
         return price(card, cand, ctx, self.costs, self.gate.per_lot_at_stop)
 
     def risk_section(self) -> dict:
@@ -388,6 +395,7 @@ class Desk:
 
     def _cards_before_request(self, conductor: Conductor, built: Built, x: Inputs, lot_size: int) -> None:
         """Every armed idea goes to the head trader with the risk officer's card, priced now."""
+        self._lock_armed(built, x.now)             # one the head trader armed since the last minute
         armed = [i.id for i in self.ideas.live() if i.status == "ARMED" and i.cand]
         if not armed:
             return

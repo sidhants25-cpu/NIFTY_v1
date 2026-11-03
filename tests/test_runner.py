@@ -649,3 +649,23 @@ def test_the_book_view_adds_up_the_open_trades(inputs):
     out.entered.lots = 2
     ask(desk, inputs, set(book))
     assert seen[-1]["BOOK"]["EXPOSURE"]["DIRECTION"] == "LONG"
+
+
+def test_after_arming_the_strikes_and_levels_stay_and_only_the_rupees_move(inputs):
+    inputs.events = []
+    desk, book = make_desk(inputs, picking_trader("NO_TRADE"))
+    ask(desk, inputs, set(book))
+    idea = desk.ideas.get("i1")
+    assert idea.status == "ARMED" and idea.armed_at
+    legs, card = idea.cand["legs"], idea.cand["card"]
+    # The market moves on: ATM steps up, spot rises. Waiting, the idea would have followed it.
+    built = desk.prepare(inputs)
+    built.flat = {**built.flat, "OC.ATM_STRIKE": built.flat["OC.ATM_STRIKE"] + 2 * built.strike_step}
+    built.spot += 30
+    desk.track_ideas(built, inputs, 65, set(book))
+    now = desk.ideas.get("i1")
+    assert [(l["strike"], l["side"]) for l in now.cand["legs"]] == [(l["strike"], l["side"]) for l in legs]
+    for k in ("stop_below", "t1", "t2"):
+        assert now.cand["card"][k] == card[k]
+    assert now.cand["card"]["t1_pts"] == pytest.approx(card["t1_pts"] - 30, abs=0.02)   # the distances are live
+    assert now.cand["card"]["gain_t1"] != card["gain_t1"]

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from desk.features import indicators as ind
+from desk.features.moves import prior_move
 
 YEAR = 252
 
@@ -27,12 +28,15 @@ class DailyBaseline:
     vix_year: pd.Series            # last YEAR daily VIX closes (empty without VIX history)
     fut_prev_close: float | None   # front future, last bar before today (None if not given)
     fut_prev_oi: float | None
+    move_15_prior: float | None = None   # the normal 15-minute move over the last sessions, points
 
 
 def daily_baseline(spot_daily: pd.DataFrame, vix_daily: pd.DataFrame | None = None,
-                   fut_before_today: pd.DataFrame | None = None) -> DailyBaseline:
+                   fut_before_today: pd.DataFrame | None = None,
+                   spot_5m_before_today: pd.DataFrame | None = None) -> DailyBaseline:
     """spot_daily / vix_daily: completed sessions, oldest first. fut_before_today: the front
-    future's intraday candles (with oi) up to the previous session."""
+    future's intraday candles (with oi) up to the previous session. spot_5m_before_today: spot's
+    5-minute candles over the last sessions, for the normal move (desk.features.moves)."""
     prev = spot_daily.iloc[-1]
     closes = spot_daily["close"].astype(float)
     rv10 = float(ind.realized_vol_cc(closes, 10).iloc[-1])
@@ -46,6 +50,7 @@ def daily_baseline(spot_daily: pd.DataFrame, vix_daily: pd.DataFrame | None = No
         vix_prev=float(vix.iloc[-1]) if len(vix) else None, vix_year=vix.iloc[-YEAR:],
         fut_prev_close=float(fut["close"].iloc[-1]) if fut is not None else None,
         fut_prev_oi=float(fut["oi"].iloc[-1]) if fut is not None else None,
+        move_15_prior=prior_move(spot_5m_before_today),
     )
 
 

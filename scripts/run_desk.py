@@ -32,6 +32,7 @@ from desk.config import access_token, load_events, load_free_float_shares, load_
 from desk.board import Board
 from desk.db import DeskDB
 from desk.features.baseline import daily_baseline
+from desk.features.moves import LOOKBACK_CAL_DAYS
 from desk.history import SnapshotLog, history_sections
 from desk.ideas import IdeaBook
 from desk.marketdata import (ChainCache, QuoteBook, candles, data_health, intraday_5m, overlay_live,
@@ -163,14 +164,19 @@ async def main() -> None:
     # Once per session, in worker threads so exit checks never wait on the network:
     # daily history, previous sessions' 5-minute candles, today's 1-minute candles so far
     # (the feed builds every minute after this), and the first option chain.
-    spot_daily, vix_daily, prev_spot_5m, prev_fut_5m = await asyncio.gather(
+    spot_daily, vix_daily, prev_spot_5m, prev_fut_5m, move_history = await asyncio.gather(
         asyncio.to_thread(candles, client, universe.index_key, "days", 1, now, 400, False),
         asyncio.to_thread(candles, client, universe.vix_key, "days", 1, now, 400, False),
         asyncio.to_thread(previous_5m, client, universe.index_key, now),
-        asyncio.to_thread(previous_5m, client, fut.instrument_key, now))
+        asyncio.to_thread(previous_5m, client, fut.instrument_key, now),
+        asyncio.to_thread(previous_5m, client, universe.index_key, now, LOOKBACK_CAL_DAYS))
     # The session's fixed numbers (previous day, CPR, realised vol, VIX history, the future's
-    # previous close and OI), computed once instead of every minute.
-    baseline = daily_baseline(spot_daily, vix_daily, prev_fut_5m)
+    # previous close and OI, the last sessions' normal move), computed once instead of every minute.
+    baseline = daily_baseline(spot_daily, vix_daily, prev_fut_5m, move_history)
+    if baseline.move_15_prior:
+        log.info("normal 15-minute move over the last sessions: %.1f points", baseline.move_15_prior)
+    else:
+        log.warning("no candles for the normal move: stops and targets fall back on implied volatility")
     seed_keys = [universe.index_key, universe.vix_key, fut.instrument_key]
     seeded = await asyncio.to_thread(seed_today, client, bars, seed_keys)
     log.info("1-minute bars seeded from REST: %s", seeded)

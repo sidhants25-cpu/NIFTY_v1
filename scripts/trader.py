@@ -140,6 +140,10 @@ def _plan_and_candidates(r: dict) -> None:
               f"target {_compact(i['target'])}")
         print(f"     support {i.get('support', [])}  challenge {i.get('challenge', [])}  "
               f"unanswered {i.get('unanswered', [])}  devil {_compact(i.get('devil'))}")
+        for t in i.get("discussion", []):
+            print(f"       {t['t']} {t['from']} {t['kind']}: {t['say']}")
+            if t.get("answer"):
+                print(f"         {t['answer']['t']} {t['answer']['from']} answered: {t['answer']['say']}")
         print(f"     cand {_compact(i['cand'])}" if i.get("cand") else f"     no candidate: {i.get('issue')}")
     if not any(i.get("enterable") is True for i in p.get("IDEAS", [])):
         print("  no idea can be entered -> NO_TRADE unless you request an exit")

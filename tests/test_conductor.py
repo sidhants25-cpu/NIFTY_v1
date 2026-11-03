@@ -42,6 +42,7 @@ class Desk:
         self.abstain: set[str] = set()
         self.lead: dict = {}
         self.ideas: list[dict] = []          # the strategist proposes these, one per call, in order
+        self.answers: str | None = "Answered."   # its answer to objections before a decision
         self.decision: dict = {"action": "NO_TRADE", "candidate_id": None, "size_choice": "NONE",
                                "thesis": "Waiting for the range.", "invalidation": "n/a"}
 
@@ -56,6 +57,12 @@ class Desk:
         if "Role: risk officer" in system:
             self.calls.append(("risk", packet))
             return risk_go(packet)
+        if "Role: strategist answering objections" in system:
+            self.calls.append(("answers", packet))
+            if self.answers is None:
+                return "{}{"
+            return json.dumps({"post": [{"k": "ANSWER", "re": o["id"], "to": o["from"], "say": self.answers}
+                                        for o in packet["OBJECTIONS"]]})
         role = next(r for r, m in MARKERS.items() if f"Role: {m}" in system)
         self.calls.append((role, packet))
         if role in self.abstain:
@@ -116,11 +123,12 @@ def test_opening_sequence_watches_and_first_decision(tmp_path):
     assert [w.status for w in c.watches.all()] == ["PROPOSED"]                    # live once the head trader approves
     [idea] = c.ideas.all()
     assert idea.status == "PROPOSED" and c.board.message(idea.thread)["k"] == "IDEA"
-    # Built by Python the next minute: the risk officer is woken to write its card.
-    assert minute(c, snaps, day, "09:21").woken == {"risk": [f"CARD {IID}: write its trade card"]}
-    assert c.ideas.get(IID).status == "TRACKED" and c.ideas.get(IID).card_set["verdict"] == "GO"
-    minute(c, snaps, day, "09:22")
-    assert c.ideas.get(IID).status == "ARMED"                                     # its trigger held two snapshots
+    # Built by Python the next minute: nobody writes a card for an idea that is only waiting.
+    assert minute(c, snaps, day, "09:21").woken == {}
+    assert c.ideas.get(IID).status == "TRACKED" and c.ideas.get(IID).card_set is None
+    # Its trigger holds two snapshots: it arms, and the risk officer is woken to check its card.
+    assert minute(c, snaps, day, "09:22").woken == {"risk": [f"CARD {IID}: write its trade card"]}
+    assert c.ideas.get(IID).status == "ARMED" and c.ideas.get(IID).card_set["verdict"] == "GO"
 
     r = minute(c, snaps, day, "09:25")
     assert r.trigger.kind == "OPENING"
@@ -380,20 +388,202 @@ def test_pacing_the_lead_runs_at_most_every_few_minutes_and_chases_only_old_ques
     assert "asked under 5 minutes ago" in c.board.rejects()[-1]["error"]
 
 
-def test_the_strategist_can_answer_a_challenge_that_left_its_inbox(tmp_path):
+def test_no_agent_is_shown_the_numbers_about_holding_to_the_flat(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")
+    minute(c, snaps, day, "09:21")                                    # built: the risk officer writes its card
+    idea = c.ideas.live()[0]
+    assert idea.cand["today"]["POP_PCT"]                              # Python keeps them
+    c.ideas.arm(idea.id, at("09:21"))
+    c.ensure_cards(MARKET, at("09:21"), [idea.id])                    # the risk officer's check
+    c.board.post("price", "ASK", "Next?", at("09:22"), to="strategist")
+    c._run_strategist({**MARKET, "MENU": []}, at("09:25"), ["ASK"])
+    c.decide(Trigger("DECISION", ["TEST"]), MARKET, {idea.id: {"enterable": True}}, set(), at("09:31"))
+    seats = {r for r, _ in d.calls}
+    assert {"strategist", "risk", "devil", "opus"} <= seats
+    for role, packet in d.calls:
+        text = json.dumps(packet)
+        for word in ("POP_PCT", "TARGET_MOVE_PTS", "PNL_SPOT_UNCHANGED", "PNL_UP_1SD"):
+            assert word not in text, (role, word)
+    rows = [p for r, p in d.calls if r == "opus"][-1]["IDEAS"]
+    assert rows[0]["cand"]["today"] == {"FLAT_AT": "15:15", "PNL_PER_PT": 7.5}
+
+
+def test_every_seat_reads_a_review_whole(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    review = ("Spot holds above VWAP. " + "The second point is the one that matters to the desk. " * 8).strip()
+    d.extra["price"] = {"rationale": review}
+    minute(c, snaps, day, "09:20")
+    assert c.board.notebook("price")["view"] == review
+    assert c.mesh.lens("chain", MARKET, [])["TAPE"]["price"][4] == review     # another seat
+    assert c.mesh.lens("price", MARKET, [])["NOTEBOOK"]["view"] == review     # its own, back to it
+    c._run_lead(MARKET, at("09:21"), ["after reviews"])
+    assert [p for r, p in d.calls if r == "lead"][-1]["TAPE"]["price"][4] == review
+    packet = c._desk_view(Trigger("DECISION", []), MARKET, [], set(), at("09:31"), None)
+    assert packet["DESK"]["price"]["view"] == review                  # the head trader
+
+
+def armed_idea_with_challenges(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")
+    minute(c, snaps, day, "09:21")
+    idea = c.ideas.live()[0]
+    c.ideas.arm(idea.id, at("09:29"))
+    ch = c.board.post("chain", "CHALLENGE", "The put wall is thinning.", at("09:29"), to="strategist", re=idea.thread)
+    sup = c.board.post("vol", "SUPPORT", "Premium is fair for this.", at("09:29"), to="strategist", re=idea.thread)
+    return c, d, idea, ch, sup
+
+
+def test_the_head_trader_reads_the_arguments_and_their_answers_before_it_rules(tmp_path):
+    c, d, idea, ch, sup = armed_idea_with_challenges(tmp_path)
+    d.answers = "Writers added at the next strike: the floor moved, it did not go."
+    c.decide(Trigger("DECISION", ["IDEA i1 ARMED"]), MARKET, offers(c.ideas), set(), at("09:31"))
+    order = d.called()
+    assert order.index("devil") < order.index("answers") < order.index("opus")
+    row = next(r for r in [p for r, p in d.calls if r == "opus"][-1]["IDEAS"] if r["id"] == idea.id)
+    talk = {t["from"]: t for t in row["discussion"]}
+    assert talk["chain"]["say"] == "The put wall is thinning." and talk["vol"]["say"] == "Premium is fair for this."
+    assert talk["chain"]["answer"]["say"] == d.answers and "answer" not in talk["vol"]
+    assert not row.get("unanswered")
+    packet = [p for r, p in d.calls if r == "opus"][-1]
+    assert packet["DEVIL"]["answer"] == [d.answers]                   # the attack, with its reply
+    assert c.ideas.get(idea.id).status == "ARMED"                     # answering cannot change the idea
+
+
+def test_an_answered_objection_no_longer_wakes_the_author(tmp_path):
+    c, d, idea, ch, sup = armed_idea_with_challenges(tmp_path)
+    d.answers = "The floor moved, it did not go."
+    c.decide(Trigger("DECISION", ["IDEA i1 ARMED"]), MARKET, offers(c.ideas), set(), at("09:31"))
+    woken = c.observe(MARKET, at("09:32")).woken.get("strategist", [])
+    assert not any("OBJECTION" in r or "CHALLENGE" in r for r in woken)
+
+
+def test_a_failed_answer_leaves_the_objection_open_and_the_round_goes_on(tmp_path):
+    c, d, idea, ch, sup = armed_idea_with_challenges(tmp_path)
+    d.answers = None                                                  # the model's reply is unusable
+    res = c.decide(Trigger("DECISION", ["IDEA i1 ARMED"]), MARKET, offers(c.ideas), set(), at("09:31"))
+    row = next(r for r in [p for r, p in d.calls if r == "opus"][-1]["IDEAS"] if r["id"] == idea.id)
+    assert res.decision.action.value == "NO_TRADE" and any(u.startswith(ch) for u in row["unanswered"])
+    assert any("not answered" in r["error"] for r in c.board.rejects("strategist"))
+
+
+def test_nothing_to_enter_means_no_answering_call(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")
+    minute(c, snaps, day, "09:21")
+    c.decide(Trigger("DECISION", ["HEARTBEAT"]), MARKET, {c.ideas.live()[0].id: {"enterable": "tracked"}}, set(), at("09:31"))
+    assert "answers" not in d.called()
+
+
+def test_a_trend_flip_with_a_trade_open_does_not_break_the_minute(tmp_path):
+    """Replay of 30 Oct, 3 Nov: observe raised at 11:25 and 11:34 and that minute's wakes and orders were lost."""
+    c, d, snaps, day = make(tmp_path)
+    position = {"S6:X": {"IDEA": "i1", "LOTS": 1, "NET_MTM": 10.0, "PEAK": 12.0}}
+    up = {**MARKET, "POSITIONS": position, "REGIME": {**MARKET["REGIME"], "TREND": "UP"}}
+    down = {**up, "REGIME": {**MARKET["REGIME"], "TREND": "DOWN"}}
+    c.board.put("opening_opus", at("09:25").isoformat())
+    ans = c.board.post("chain", "ANSWER", "The wall holds.", at("09:30"), to="manager")
+    c.observe(up, at("09:30"), {"S6:X"})
+    for t in ("09:31", "09:32", "09:33"):
+        woken = c.observe(down, at(t), {"S6:X"}).woken
+    assert any(r.startswith("REGIME REGIME.TREND") for r in woken["manager"])
+    assert f"ANSWER {ans} from chain" in woken["manager"]
+
+
+def test_a_queued_reason_is_checked_again_just_before_the_call(tmp_path):
+    """The specialists' run can take a minute; the strategist's last call may land during it, having read the message."""
+    c, d, snaps, day = make(tmp_path)
+    ch = c.board.post("vol", "CHALLENGE", "Short vol at a discount.", at("09:30"), to="strategist")
+    c._strat_wake, c._wakes = [f"OBJECTION {ch} from vol on your idea: answer it (ANSWER, re {ch})"], {"price": ["HEARTBEAT"]}
+    inner = c.analyst
+
+    def landing(system, user, schema):
+        c._mark_ids("strategist", {ch})
+        return inner(system, user, schema)
+    c.analyst = landing
+    c.work(MARKET, at("09:31"), wait_lead=True)
+    c.wait_strategist()
+    assert "price" in d.called() and "strategist" not in d.called()
+
+
+def inbox_of(packet):
+    box = packet["DESK"]["INBOX"]
+    return {m["id"]: m["say"] for th in (box if isinstance(box, list) else []) for m in th.get("msgs", [])}
+
+
+def test_the_strategist_reads_a_challenge_on_its_idea_however_busy_the_desk(tmp_path):
     c, d, snaps, day = make(tmp_path)
     d.ideas = [IDEA]
     minute(c, snaps, day, "09:20")                                   # the strategist proposes, starting a thread
     idea = c.ideas.live()[0]
     ch = c.board.post("vol", "CHALLENGE", "Short vol at a discount.", at("09:21"), to="strategist", re=idea.thread)
-    for i in range(8):                                               # the desk moves on: m-challenge leaves the inbox
+    for i in range(8):                                               # the desk moves on; the challenge stays
         c.board.post("price", "OBS", f"Note {chr(65 + i)}.", at("09:22"))
     d.extra["strategist"] = {"post": [{"k": "ANSWER", "re": ch, "say": "The trade is mostly delta."}]}
-    c._run_strategist(MARKET, at("09:23"), ["HEARTBEAT"])
+    c._run_strategist(MARKET, at("09:23"), ["HEARTBEAT"])            # not named in the wake: its idea row owes it
     p = [p for r, p in d.calls if r == "strategist"][-1]
-    assert ch not in {m["id"] for th in p["DESK"].get("INBOX", []) for m in th.get("msgs", [])}
+    assert inbox_of(p)[ch] == "Short vol at a discount."
     assert f"{ch} vol" in p["IDEAS"]["LIVE"][0]["unanswered"]
     assert [m for m in c.board.messages() if m["f"] == "strategist" and m["k"] == "ANSWER" and m["re"] == ch]
+
+
+def test_a_wake_always_comes_with_the_text_of_the_message_it_names(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    minute(c, snaps, day, "09:20")
+    ch = c.board.post("vol", "CHALLENGE", "Puts are not defended.", at("09:21"), to="chain")
+    for i in range(8):
+        c.board.post("price", "OBS", f"Note {chr(65 + i)}.", at("09:21"), to="chain")
+    assert f"CHALLENGE {ch} from vol" in minute(c, snaps, day, "09:24").woken["chain"]
+    assert inbox_of([p for r, p in d.calls if r == "chain"][-1])[ch] == "Puts are not defended."
+
+
+def test_a_reply_to_a_message_the_agent_cannot_read_is_dropped_and_logged(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    other = c.board.post("vol", "ASK", "Is this yours to see?", at("09:21"), to="chain")
+    d.extra["strategist"] = {"post": [{"k": "ANSWER", "re": other, "say": "A guess at what you said."}]}
+    c._run_strategist(MARKET, at("09:23"), ["HEARTBEAT"])
+    assert not [m for m in c.board.messages() if m["f"] == "strategist" and m["k"] == "ANSWER"]
+    assert "unknown message" in c.board.rejects("strategist")[0]["error"]
+
+
+def test_only_what_a_packet_showed_counts_as_read(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    notes = [c.board.post("vol", "OBS", f"Note {chr(65 + i)}.", at("09:21"), to="price") for i in range(8)]
+    c._run({"price": ["HEARTBEAT"]}, MARKET, at("09:22"))
+    first = set(inbox_of([p for r, p in d.calls if r == "price"][-1]))
+    assert len(first) == 6 and c._read("price") == first
+    c._run({"price": ["HEARTBEAT"]}, MARKET, at("09:23"))
+    assert set(notes) - first <= set(inbox_of([p for r, p in d.calls if r == "price"][-1]))
+    assert c._read("price") >= set(notes)
+    c.board.post("vol", "ASK", "Still there?", at("09:24"), to="breadth")
+    d.abstain = {"breadth"}
+    c._run({"breadth": ["HEARTBEAT"]}, MARKET, at("09:25"))
+    assert c._read("breadth") == set()                               # a failed reply reads nothing
+
+
+def test_nobody_is_woken_to_answer_for_an_idea_that_has_ended(tmp_path):
+    c, d, snaps, day = make(tmp_path)
+    d.ideas = [IDEA]
+    minute(c, snaps, day, "09:20")
+    idea = c.ideas.live()[0]
+    # Queued while the idea was alive, gone by the time the agents run.
+    ch = c.board.post("vol", "CHALLENGE", "Short vol at a discount.", at("09:24"), to="strategist", re=idea.thread)
+    ask = c.board.post("strategist", "ASK", "Does it still fit?", at("09:24"), to="chain", re=idea.thread)
+    woken = c.observe(MARKET, at("09:24")).woken
+    assert f"ASK {ask} from strategist" in woken["chain"] and any(ch in r for r in woken["strategist"])
+    c.ideas.kill(idea.id, at("09:24"), "strategist")
+    before = len(d.calls)
+    c.work(MARKET, at("09:24"), wait_lead=True)
+    c.wait_strategist()
+    assert "chain" not in [r for r, _ in d.calls[before:]]
+    packets = [p for r, p in d.calls[before:] if r == "strategist"]
+    assert all(not any(ch in w for w in p["DESK"]["WAKE"]) for p in packets)
+    # And a new message on its thread wakes nobody.
+    late = c.board.post("vol", "CHALLENGE", "One more thing.", at("09:25"), to="strategist", re=idea.thread)
+    assert not any(late in r for r in c.observe(MARKET, at("09:25")).woken.get("strategist", []))
 
 
 def test_an_objection_to_the_strategists_idea_wakes_it_at_once(tmp_path):
@@ -453,12 +643,13 @@ def test_the_risk_officer_sits_on_the_tape_and_answers_a_challenge_on_its_card(t
     c, d, snaps, day = make(tmp_path)
     d.ideas = [IDEA]
     minute(c, snaps, day, "09:20")                                   # the strategist proposes i1
-    minute(c, snaps, day, "09:21")                                   # built; the risk officer writes its card
+    minute(c, snaps, day, "09:21")                                   # built
+    minute(c, snaps, day, "09:22")                                   # armed; the risk officer checks its card
     card = c.ideas.get(IID).card_set
     assert card["verdict"] == "GO" and c.board.message(card["msg"])["f"] == "risk"
     assert c.mesh.lens("price", MARKET, ["PX"])["TAPE"]["risk"][0] == "ONE"     # its appetite
-    ch = c.board.post("chain", "CHALLENGE", "The stop sits on the put wall.", at("09:22"), to="risk", re=card["msg"])
-    woken = c.observe(MARKET, at("09:22")).woken
+    ch = c.board.post("chain", "CHALLENGE", "The stop sits on the put wall.", at("09:23"), to="risk", re=card["msg"])
+    woken = c.observe(MARKET, at("09:23")).woken
     assert woken["risk"] == [f"OBJECTION {ch} from chain on your card: answer it (ANSWER, re {ch})"]
 
 

@@ -28,7 +28,11 @@ def intraday(days, drift, base, with_oi=False):
 
 
 @pytest.fixture
-def inputs():
+def inputs(monkeypatch):
+    # This spot path is a straight line, so its measured move is about a point and no card built on it
+    # would mean anything: these tests take the implied-volatility fallback. The measure itself is tested
+    # in tests/test_moves.py, and its wiring below.
+    monkeypatch.setattr("desk.snapshot.normal_move", lambda prior, closes: None)
     days = ["2026-10-26", "2026-10-27", "2026-10-28"]
     rng = np.random.default_rng(0)
     daily_close = 25000 * np.exp(np.cumsum(rng.normal(0, 0.008, 300)))
@@ -99,6 +103,20 @@ def test_opening_range_flagged_until_fifteen_minutes(inputs):
         df = getattr(inputs, name)
         setattr(inputs, name, df[pd.to_datetime(df["ts"]) <= early])
     assert build(inputs, load_regime_config()).market["PX"]["OR_COMPLETE"] is False
+
+
+def test_the_normal_move_reaches_the_cards_pricing_context(inputs, monkeypatch, tmp_path):
+    from desk.card import NOISE_MIN, move_pts
+    from desk.features.moves import normal_move, prior_move
+    from desk.snapshot import _before_today, _today
+    from tests.test_runner import make_desk, picking_trader
+
+    monkeypatch.undo()                                                # the real measure, for once
+    built = build(inputs, load_regime_config())
+    expected = normal_move(prior_move(_before_today(inputs.spot_5m, NOW)), _today(inputs.spot_5m, NOW)["close"])
+    assert built.move_15 == pytest.approx(expected)
+    ctx = make_desk(inputs, picking_trader())[0].context(built, inputs, 65)
+    assert ctx.move_15 == built.move_15 and move_pts(ctx, NOISE_MIN) == pytest.approx(built.move_15)
 
 
 def test_a_baseline_computed_once_gives_the_same_snapshot(inputs):
