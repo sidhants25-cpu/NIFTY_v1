@@ -19,7 +19,7 @@ import json
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from desk.db import DeskDB, open_db
 
@@ -151,30 +151,63 @@ class Board:
                 if v is not None:
                     self._db.execute(f"UPDATE thread SET {col}=? WHERE day=? AND id=?", (v, self.day, thread))
 
-    def inbox(self, agent: str, keep: int = INBOX_MESSAGES, seen: int = 0) -> list[dict]:
-        """Open threads the agent is in, or started by an OBS or ASK to the whole desk, that have a
-        message past `seen` (the last message number the agent was shown) or a question to it
-        still unanswered: the last `keep` messages across them in full; threads with nothing in
-        that window by their state. A review's CLAIM that nobody has answered reaches the others
-        through their tape instead."""
-        threads = []
-        for t in self.threads(status="OPEN"):
+    def inbox(self, agent: str, keep: int = INBOX_MESSAGES, read: Iterable[str] = (), wanted: Iterable[str] = (),
+              closed: Iterable[str] = ()) -> list[dict]:
+        """What the agent is shown. `wanted`: messages it is being asked about, always shown in full
+        and on top of `keep`. `read`: messages it has already been shown. `closed`: threads that no
+        longer matter (ended ideas), left out unless a message on one is wanted.
+
+        Open threads the agent is in, or started by an OBS or ASK to the whole desk, with a message
+        it has not read or a question to it still unanswered; on a thread that is no longer open,
+        only unread messages addressed to it. `keep` messages across them in full,
+        most useful first: unread messages addressed to it, questions it still owes, other unread
+        messages from agents, unread notices from Python, then what it has read, newest first.
+        Threads with nothing shown appear by their state. A review's CLAIM that nobody has answered
+        reaches the others through their tape instead."""
+        read, wanted, closed = set(read), set(wanted), set(closed)
+        named = {m["thread"] for m in (self.message(i) for i in wanted) if m}
+        threads, owed = [], set()
+        for t in self.threads():
+            if t["id"] not in named and t["id"] in closed:
+                continue
             msgs = self.messages(thread=t["id"])
             root = msgs[0]
-            if root["k"] == "CLAIM" and len(msgs) == 1:
-                continue
-            if not (agent in t["members"] or (root["to"] is None and root["k"] in DESK_WIDE)):
-                continue
+            if t["id"] not in named:
+                if t["status"] != "OPEN":
+                    # The lead settling a thread ends the discussion, not the delivery: what was
+                    # sent to this agent still reaches it (nine replays: 203 answers were hidden).
+                    msgs = [m for m in msgs if m["to"] == agent and m["f"] not in (agent, "python")
+                            and m["id"] not in read]
+                    if not msgs:
+                        continue
+                elif root["k"] == "CLAIM" and len(msgs) == 1:
+                    continue
+                elif not (agent in t["members"] or (root["to"] is None and root["k"] in DESK_WIDE)):
+                    continue
             msgs = [m for m in msgs if not _own_watch_notice(m, agent)]
             if not msgs:
                 continue
             answered = {m["re"] for m in msgs if m["f"] == agent}
-            owed = any(m["to"] == agent and m["k"] in ("ASK", "CHALLENGE") and m["id"] not in answered
-                       for m in msgs)
-            if owed or int(msgs[-1]["id"][1:]) > seen:
+            due = {m["id"] for m in msgs if m["to"] == agent and m["k"] in ("ASK", "CHALLENGE")
+                   and m["id"] not in answered}
+            unread = any(m["f"] != agent and m["id"] not in read for m in msgs)
+            if t["id"] in named or due or unread:
                 threads.append((t, msgs))
-        recent = sorted((m for _, msgs in threads for m in msgs), key=lambda m: int(m["id"][1:]))[-keep:]
-        shown = {m["id"] for m in recent}
+                owed |= due
+
+        def rank(m: dict) -> int:
+            unread = m["f"] != agent and m["id"] not in read
+            if unread and m["to"] == agent and m["f"] != "python":
+                return 0
+            if m["id"] in owed:
+                return 1
+            if unread:
+                return 3 if m["f"] == "python" else 2
+            return 4
+        pool = [m for _, msgs in threads for m in msgs]
+        must = {m["id"] for m in pool if m["id"] in wanted}
+        rest = sorted((m for m in pool if m["id"] not in must), key=lambda m: (rank(m), -int(m["id"][1:])))
+        shown = must | {m["id"] for m in rest[:max(keep - len(must), 0)]}
         out = []
         for t, msgs in threads:
             entry = {"thread": t["id"], "status": t["status"]}

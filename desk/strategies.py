@@ -211,6 +211,7 @@ class Context:
     t_at_flat: float | None = None
     session_left: float | None = None
     flat_at: str | None = None
+    move_15: float | None = None    # the normal 15-minute move in points (desk.features.moves), if known
 
 
 def evaluate(cand: Candidate, ctx: Context, costs: dict) -> Candidate:
@@ -323,6 +324,17 @@ def intraday(cand: Candidate, ctx: Context) -> dict:
         for k in ("TARGET_MOVE_PTS", "STOP_MOVE_PTS"):
             out[k] = None if out[k] is None else round(out[k], 2)
     return out
+
+
+# What an agent is shown of `intraday`. A trade is managed by its card (stop, T1, T2, time limit), so
+# the numbers about holding to the flat stay in Python, which uses them for exits on trades without a
+# card: POP_PCT read about 47 for any trade and decided passes; TARGET_MOVE_PTS came from an expiry
+# rule no carded trade is managed to (docs/PHASE1_REVIEW.md, Issue 1).
+AGENT_TODAY = ("FLAT_AT", "PNL_PER_PT")
+
+
+def agent_today(today: dict | None) -> dict:
+    return {k: today[k] for k in AGENT_TODAY if k in (today or {})}
 
 
 # --- generators -----------------------------------------------------------------

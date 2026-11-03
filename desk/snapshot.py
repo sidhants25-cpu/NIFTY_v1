@@ -20,6 +20,7 @@ from desk.features import futures as fu
 from desk.features import indicators as ind
 from desk.features import options as op
 from desk.features.baseline import DailyBaseline, daily_baseline, pctl_rank
+from desk.features.moves import normal_move
 from desk.regime import Regime, Snapshot, classify
 
 EXPIRY_TIME = time(15, 30)
@@ -65,6 +66,7 @@ class Built:
     # The market packet flattened to dotted ids, once per snapshot (desk.runner.Desk.prepare sets
     # it after the live sections are added); readers take it instead of flattening again.
     flat: dict[str, Any] = field(default_factory=dict)
+    move_15: float | None = None   # the normal 15-minute move in points (desk.features.moves)
 
 
 def _today(df: pd.DataFrame, now: datetime) -> pd.DataFrame:
@@ -108,7 +110,8 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     session_start = pd.Timestamp(spot_today["ts"].iloc[0]).tz_localize(None)
     or_complete = pd.Timestamp(now) - session_start >= pd.Timedelta(minutes=15)
 
-    base = x.baseline or daily_baseline(x.spot_daily, x.vix_daily, _before_today(x.fut_5m, now))
+    base = x.baseline or daily_baseline(x.spot_daily, x.vix_daily, _before_today(x.fut_5m, now),
+                                        _before_today(x.spot_5m, now))
     cpr = base.cpr
     fut_oi = float(fut_today["oi"].iloc[-1])
     price_chg = (fut / base.fut_prev_close - 1) * 100
@@ -203,4 +206,5 @@ def build(x: Inputs, regime_cfg: dict) -> Built:
     if x.health is not None:
         market["DATA"] = x.health
     return Built(snap, regime, market, spot, atm_iv_pct / 100, forecast_vol, t_years,
-                 em["expected_move"], step, is_expiry_day, ch, forward, rate)
+                 em["expected_move"], step, is_expiry_day, ch, forward, rate,
+                 move_15=normal_move(base.move_15_prior, spot_today["close"]))

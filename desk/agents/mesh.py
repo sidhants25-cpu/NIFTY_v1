@@ -3,15 +3,16 @@
 lens()    the DESK section added to an agent's packet on every call:
             WAKE               why it was called (its heartbeat, a watch, a question, a change)
             MANDATE            the head trader's standing instruction to it, if any
-            NOTEBOOK           its own stance, conviction, hypotheses and last review time
+            NOTEBOOK           its own stance, conviction, last review (whole), hypotheses and review time
             SINCE_LAST_REVIEW  features in its sections that changed since that review, [then, now,
                                change] (change only when both are numbers)
-            TAPE               every other analyst's latest stance: [stance, conviction, time, msg id, view]
+            TAPE               every other seat's latest read: [stance, conviction, time, msg id, whole review]
             DESK_PLAN          the lead's working plan: the day so far and what the desk watches
             MY_RECORD          the agent's own calls today, each with spot (and VIX for vol) then
                                and now, so it can judge its record itself
-            INBOX              open threads it is in; each ref printed as [value then, value now,
-                               change]
+            INBOX              what its wake names, in full, then the open threads it is in, unread
+                               messages to it first (desk.board.Board.inbox); each ref printed as
+                               [value then, value now, change]
           A section the prompts point to that is empty (NOTEBOOK, TAPE, DESK_PLAN, INBOX) says so
           in words (EMPTY) rather than being left out.
 record_*  after the call: the review becomes a CLAIM on the board and updates the notebook;
@@ -25,7 +26,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterable
 
 from desk.agents.roles import STANCE
 from desk.agents.validator import flatten
@@ -37,6 +38,7 @@ log = logging.getLogger(__name__)
 CHANGES_KEPT = 20
 SKIP_IN_CHANGES = ("HIST_", "DATA", "DESK", "MENU")
 MSG_ID = re.compile(r"^m\d+$")
+WAKE_ID = re.compile(r"\bm\d+\b")
 RECORD_KEPT = 8
 # What MY_RECORD shows with each call: spot for everyone, VIX too for the vol seat.
 RECORD_FEATURES = {"vol": ("PX.SPOT", "VOL.VIX"), None: ("PX.SPOT",)}
@@ -73,13 +75,9 @@ def then_now(then: Any, now: Any) -> list:
     return [then, now]
 
 
-def _first_sentence(text: str, limit: int = 200) -> str:
-    s = text.strip().split(". ")[0].rstrip(".")
-    if len(s) <= limit:
-        return s
-    cut = s[:limit]
-    end = max(cut.rfind(", "), cut.rfind("; "), cut.rfind(" - "))
-    return (cut[:end] if end >= limit // 2 else cut[:cut.rfind(" ")]).rstrip(" ,;") + " ..."
+def wake_ids(wake: str | list[str]) -> set[str]:
+    """The board messages an agent's wake reasons name, e.g. "OBJECTION m37 from devil ..."."""
+    return set(WAKE_ID.findall(wake if isinstance(wake, str) else " ".join(wake)))
 
 
 class Mesh:
@@ -93,16 +91,20 @@ class Mesh:
     # --- what an agent sees ----------------------------------------------------------
 
     def lens(self, role: str, market: dict, sections: list[str], wake: str | list[str] = "HEARTBEAT",
-             values: dict | None = None, seen: int = 0) -> dict:
-        """`values`: the market already flattened (Built.flat), if the caller has it. `seen`: the
-        last board message number this agent was shown (its inbox skips threads it has read)."""
+             values: dict | None = None, read: Iterable[str] = (), wanted: Iterable[str] = (),
+             closed: Iterable[str] = ()) -> dict:
+        """`values`: the market already flattened (Built.flat), if the caller has it. `read`: the
+        board messages this agent has already been shown. `wanted`: messages it must see besides
+        those its wake names (an agent is never asked about a message it cannot read). `closed`:
+        threads of ended ideas, kept out of its inbox."""
         nb = self.board.notebook(role)
         now_values = values if values is not None else flatten(market)
         out: dict[str, Any] = {"WAKE": wake}
         if nb.get("mandate"):
             out["MANDATE"] = nb["mandate"]
         if nb.get("stance"):
-            out["NOTEBOOK"] = {k: nb[k] for k in ("stance", "c", "t", "hyp") if nb.get(k)}
+            # Its own last review whole, so it can build on its reasoning instead of starting again.
+            out["NOTEBOOK"] = {k: nb[k] for k in ("stance", "c", "t", "view", "hyp") if nb.get(k)}
             changes = self._changes(nb.get("review"), sections)
             if changes:
                 out["SINCE_LAST_REVIEW"] = changes
@@ -125,7 +127,7 @@ class Mesh:
             out["DROPPED"] = dropped
         out["DESK_PLAN"] = self.board.desk_plan() or EMPTY["DESK_PLAN"]
         inbox = []
-        for th in self.board.inbox(role, seen=seen):
+        for th in self.board.inbox(role, read=read, wanted=wake_ids(wake) | set(wanted), closed=closed):
             for m in th.get("msgs", []):
                 m["t"] = m["t"][11:16]
                 refs = {}
@@ -160,18 +162,22 @@ class Mesh:
 
     @staticmethod
     def visible_ids(lens: dict, ideas: list[dict] = ()) -> set[str]:
-        """Board message ids the agent was shown, the only ones it may reply to: its inbox (with
-        the messages those reply to), the tape, and the threads and unanswered challenges of the
-        idea rows in its packet. Run5: the strategist answered vol's challenge on i6 four times,
-        each dropped because the challenge had left its 6-message inbox while its idea row still
-        listed it as unanswered."""
-        inbox = lens.get("INBOX") if isinstance(lens.get("INBOX"), list) else []
+        """Board message ids the agent may reply to, because it can read them: messages shown in its
+        inbox, the tape, and the thread of each idea row in its packet (the row shows the idea). A
+        message named but not shown is not here: 2 Nov replays, 158 strategist answers to text it
+        was never given were accepted and counted as answered. The inbox now shows what an agent
+        is asked about, so its reply can be to the real text."""
         tape = lens.get("TAPE") if isinstance(lens.get("TAPE"), dict) else {}
-        ids = {m[k] for th in inbox for m in th.get("msgs", []) for k in ("id", "re") if m.get(k)}
-        ids |= {th["thread"] for th in inbox}
+        ids = Mesh.shown_ids(lens)
         ids |= {row[3] for row in tape.values() if row[3]}
-        ids |= Mesh.idea_ids(ideas)
+        ids |= {i["thread"] for i in ideas if i.get("thread")}
         return {i for i in ids if MSG_ID.match(i)}
+
+    @staticmethod
+    def shown_ids(lens: dict) -> set[str]:
+        """The messages whose text is in this packet's inbox: what the agent has now read."""
+        inbox = lens.get("INBOX") if isinstance(lens.get("INBOX"), list) else []
+        return {m["id"] for th in inbox for m in th.get("msgs", []) if m.get("id")}
 
     @staticmethod
     def idea_ids(ideas: list[dict]) -> set[str]:
@@ -194,7 +200,7 @@ class Mesh:
         nb.pop("failure", None)
         nb.update({"stance": stance, "c": view["conviction"], "t": now.strftime("%H:%M"),
                    "at": now.isoformat(timespec="seconds"), "review": snap,
-                   "msg": mid, "view": _first_sentence(view["rationale"])})
+                   "msg": mid, "view": view["rationale"]})
         nb["log"] = (nb.get("log", []) + [[now.strftime("%H:%M"), stance, view["conviction"], snap]])[-RECORD_KEPT:]
         if view.get("hypotheses") is not None:
             nb["hyp"] = [[h["text"], h["kill_ref"]] for h in view["hypotheses"]]

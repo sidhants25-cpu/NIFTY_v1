@@ -356,6 +356,12 @@ class ManagerReply(AnalystBase):
                              description="messages: ASK a specialist whether a thesis is alive, ANSWER, OBS")
 
 
+class ObjectionReply(Strict):
+    """The strategist's answers to the objections on its armed idea, just before the head trader decides."""
+    post: list[Note] = Field(default_factory=list, max_length=6,
+                             description="one ANSWER for each objection: k ANSWER, re its id, to its author")
+
+
 class Action(str, Enum):
     ENTER = "ENTER"
     NO_TRADE = "NO_TRADE"

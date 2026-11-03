@@ -96,8 +96,8 @@ def test_build_rejections_carry_the_reason_and_pythons_numbers(costs):
     far = spec("S4", "BULL", [("SELL", "PE", "OC.PUT_WALLS.PUT_WALL_1", -4), ("BUY", "PE", "OC.PUT_WALLS.PUT_WALL_1", -6)])
     cand, ok = build(far, chain, VALUES, c, costs, "2026-11-03")
     assert ok is None and cand.strategy == "S4" and cand.lots == 1
-    # The VWAP stop (20 points away) is inside the noise: the idea builds, its card says why it cannot be entered.
-    assert narrow.card["issues"][0].startswith("stop 25480 is 20.00 points away")
+    # The VWAP invalidation (20 points away) is inside the noise: the card's stop comes from the normal move.
+    assert narrow.card["src"]["stop"] == "noise" and not narrow.card.get("issues")
 
 
 def test_the_menu_prices_each_standard_shape_as_its_idea_would_be_built(costs):
@@ -108,7 +108,8 @@ def test_the_menu_prices_each_standard_shape_as_its_idea_would_be_built(costs):
     assert call["legs"] == [{"action": "BUY", "side": "CE", "at": "OC.ATM_STRIKE", "steps": 0}]
     # A row that passes is exactly the idea built from its legs; one that fails says why.
     cand, why = build(spec("S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)]), chain, VALUES, ctx(), costs, "2026-11-03")
-    assert call["passes"] is True and call["max_loss"] == cand.max_loss and call["POP_PCT"] == cand.today["POP_PCT"]
+    assert call["passes"] is True and call["max_loss"] == cand.max_loss and call["PNL_PER_PT"] == cand.today["PNL_PER_PT"]
+    assert not {"POP_PCT", "TARGET", "TARGET_MOVE_PTS", "PNL_UP_1SD"} & set(call)     # not how a trade is managed
     assert call["card"]["loss_at_stop"] > 0 and call["card"]["win_rate_needed"] > 0     # its stop at the normal move
     strict = menu(chain, VALUES, ctx(), costs, "2026-11-03", per_lot_limit=500)
     assert strict[0]["passes"].startswith("card: a lot loses") and "net_premium" in strict[0]
@@ -398,7 +399,7 @@ def test_the_strategist_proposes_is_bounced_over_the_cap_and_is_woken_by_a_rejec
     assert obs.woken["strategist"] == ["IDEA_REJECTED i2: today.POP_PCT 21.4 is under the floor 30.0"]
     assert c.ideas.untold("strategist") == []                                    # told once
     c.ideas.built("i2", None, "x", at("10:08"))
-    assert c._strategist_wakes(at("14:31"), True, {"SC.UP": ("ARMED", "ACTIVE")}, 0, False) == []   # never after the cutoff
+    assert c._strategist_wakes(at("14:31"), True, {"SC.UP": ("ARMED", "ACTIVE")}, [], False) == []   # never after the cutoff
 
 
 def test_an_armed_idea_goes_first_and_names_an_unanswered_challenge(tmp_path):
@@ -550,7 +551,7 @@ def test_an_ideas_target_not_in_profit_closes_nothing_and_tells_the_trade_manage
     assert not desk.broker.closed and out.entered.lots == 3 and not out.entered.card["live"]["t1"]
     assert built.market["POSITIONS"][cid]["TARGET_HELD"]
     assert any("not taken as T1" in h[2] for h in desk.ideas.get("i1").history)
-    wakes = desk.conductor._manager_wakes(built.market, inputs.now, 0, {})
+    wakes = desk.conductor._manager_wakes(built.market, inputs.now, [], {})
     assert any(w.startswith(f"TARGET {cid}") for w in wakes)
 
 
@@ -639,3 +640,29 @@ def test_wall_anchors_are_fixed_at_their_strikes_from_the_first_build(tmp_path):
     assert frozen_conditions(idea.spec["invalidation"], idea.frozen)[0]["threshold"] == "25400"
     assert frozen_conditions(idea.spec["target"], idea.frozen)[0]["threshold"] == "25700"
     assert any("walls fixed at" in m["say"] for m in book.board.messages(thread=idea.thread)) or idea.thread is None
+
+
+def test_arming_fixes_the_trade_and_a_lapse_lets_it_go():
+    import tempfile
+    from pathlib import Path
+
+    from desk.agents.validator import flatten
+    from tests.test_agents import IDEA, MARKET, NOW, armed
+
+    book = IdeaBook(Path(tempfile.mkdtemp()) / "desk.db", NOW.date())
+    waiting = book.propose("strategist", IDEA, NOW)
+    with pytest.raises(ValueError, match="not armed"):
+        book.set_card(waiting.id, {"verdict": "GO"}, NOW)           # no card is written while it waits
+    book.kill(waiting.id, NOW, "strategist")
+    idea = armed(book, NOW)
+    locked = book.lock_at_arming(idea.id, flatten(MARKET), NOW)
+    wall = flatten(MARKET)["OC.PUT_WALLS.PUT_WALL_1"]
+    assert locked.armed_at["anchors"] == {"OC.PUT_WALLS.PUT_WALL_1": wall}
+    assert book.lock_at_arming(idea.id, {**flatten(MARKET), "OC.PUT_WALLS.PUT_WALL_1": 1.0}, NOW) is None   # once
+    assert book.get(idea.id).armed_at == locked.armed_at
+    book.set_card(idea.id, {"verdict": "GO", "lots": "ONE"}, NOW)
+    below = flatten({**MARKET, "PX": {**MARKET["PX"], "SPOT": MARKET["PX"]["VWAP"] - 1}})
+    for _ in range(book.arm_min):
+        book.evaluate(below, NOW)
+    gone = book.get(idea.id)
+    assert gone.status == "TRACKED" and gone.armed_at is None and gone.card_set is None

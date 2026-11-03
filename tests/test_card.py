@@ -32,13 +32,27 @@ def test_the_pricer_values_a_trade_at_any_spot_level(costs):
     assert 40 < move_pts(c, 15) < 45 and move_pts(c, 60) == pytest.approx(2 * move_pts(c, 15))
 
 
-def test_a_bull_card_takes_its_stop_from_the_ideas_invalidation_and_flags_noise(costs):
+def test_a_bull_card_takes_its_stop_from_the_ideas_invalidation_when_it_is_beyond_the_noise(costs):
     cand, s = built(costs, "S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)])
-    card = draft(cand, s, VALUES, ctx(), costs, per_lot_limit=3000)
-    assert card.stop_below == VALUES["PX.VWAP"] and card.src["stop"] == "PX.VWAP" and card.time_limit_min == 30
+    far = {**VALUES, "PX.VWAP": 25440.0}
+    card = draft(cand, s, far, ctx(), costs, per_lot_limit=3000)
+    assert card.stop_below == 25440.0 and card.src["stop"] == "PX.VWAP" and card.time_limit_min == 30
     assert card.t1 > SPOT and card.t2 > card.t1 and 0 < card.loss_at_stop < card.gain_t1 < card.gain_t2
     assert card.win_rate_needed == round(100 * card.loss_at_stop / (card.loss_at_stop + card.gain_t1), 1)
-    # VWAP is 20 points under spot: inside the normal 15-minute move, so the plan fails.
+    assert card.issues == []
+
+
+def test_an_ideas_level_too_close_by_now_gives_way_to_the_normal_move(costs):
+    cand, s = built(costs, "S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)],
+                    target=[{"feature": "PX.SPOT", "op": ">", "threshold": "25510"}])
+    card = draft(cand, s, VALUES, ctx(), costs, per_lot_limit=3000)       # VWAP 20 points under spot, target 10 over it
+    assert card.src["stop"] == "noise" and card.stop_below == pytest.approx(SPOT - 1.5 * card.noise_pts, abs=0.01)
+    assert card.src["t1"] == "normal move" and card.t1 - SPOT > card.noise_pts and card.issues == []
+
+
+def test_a_stop_a_seat_chooses_inside_the_noise_still_fails_the_plan(costs):
+    cand, _ = built(costs, "S6", "BULL", [("BUY", "CE", "OC.ATM_STRIKE", 0)])
+    card = price(TradeCard(direction="BULL", stop_below=25480.0, t1=25560.0), cand, ctx(), costs, 3000)
     assert card.issues == [f"stop 25480 is 20.00 points away, inside the normal 15-minute move of {card.noise_pts:g}"]
 
 

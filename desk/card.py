@@ -80,7 +80,10 @@ def card_from_dict(d: dict) -> TradeCard:
 # --- the pricer ------------------------------------------------------------------------
 
 def move_pts(ctx: Context, minutes: float) -> float:
-    """The normal move (one standard deviation) of spot over `minutes` of trading."""
+    """The normal move (one standard deviation) of spot over `minutes` of trading: measured from the
+    market (desk.features.moves), or from implied volatility only if no measure is available."""
+    if ctx.move_15:
+        return ctx.move_15 * math.sqrt(minutes / NOISE_MIN)
     return ctx.spot * ctx.atm_iv * math.sqrt(minutes / SESSION_MIN_PER_YEAR)
 
 
@@ -126,9 +129,11 @@ def draft(cand: Candidate, spec: dict, values: dict, ctx: Context, costs: dict,
     if d in DIRECTIONAL:
         sgn = 1 if d == "BULL" else -1
         bad, good = ("<", ">") if d == "BULL" else (">", "<")
-        stops = [(v, s) for v, s in _spot_levels(spec.get("invalidation"), values, bad) if (spot - v) * sgn > 0]
+        # The idea's levels are used if they still make sense from here: written earlier, they can have
+        # been passed or come too close (8 Oct i7 armed 7.78 points from its T1, 96.44 from its stop).
+        stops = [(v, s) for v, s in _spot_levels(spec.get("invalidation"), values, bad) if (spot - v) * sgn >= noise]
         stop, ssrc = max(stops, key=lambda x: x[0] * sgn) if stops else (spot - sgn * STOP_NOISE_MULT * noise, "noise")
-        targets = [(v, s) for v, s in _spot_levels(spec.get("target"), values, good) if (v - spot) * sgn > 0]
+        targets = [(v, s) for v, s in _spot_levels(spec.get("target"), values, good) if (v - spot) * sgn >= noise]
         t1, tsrc = min(targets, key=lambda x: x[0] * sgn) if targets else (spot + sgn * hold, "normal move")
         card.t1, card.t2 = round(t1, 2), round(t1 + sgn * max(abs(t1 - spot), hold), 2)
         card.src = {"stop": ssrc, "t1": tsrc, "t2": "T1 again"}

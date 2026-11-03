@@ -61,20 +61,73 @@ def test_inbox_skips_unanswered_claims_and_keeps_last_messages(tmp_path):
     assert {t["thread"] for t in b.inbox("chain")} == {"m1", obs}
     for i in range(7):
         b.post("vol", "OBS", f"note {i}", at("10:10"), re=obs)
-    box = {t["thread"]: t for t in b.inbox("chain", keep=6)}
+    box = {t["thread"]: t for t in b.inbox("price", keep=6)}
     assert "msgs" not in box["m1"] and len(box[obs]["msgs"]) == 6   # older thread shown by its summary
     assert box["m1"]["topic"] == "Puts defended." and "topic" not in box[obs]
+    box = {t["thread"]: t for t in b.inbox("chain", keep=6)}
+    assert [m["k"] for m in box["m1"]["msgs"]] == ["CHALLENGE"]     # what is addressed to it stays in
 
 
 def test_inbox_drops_threads_already_read_unless_a_question_is_owed(tmp_path):
     b = board(tmp_path)
     obs = b.post("vol", "OBS", "VIX turning up.", at("10:00"))
     ask = b.post("price", "ASK", "Do puts hold?", at("10:01"), to="chain")
-    assert {t["thread"] for t in b.inbox("chain", seen=2)} == {ask}       # read, but still owes an answer
-    b.post("chain", "ANSWER", "Yes.", at("10:02"), to="price", re=ask)
-    assert b.inbox("chain", seen=3) == []
-    assert [t["thread"] for t in b.inbox("price", seen=2)] == [ask]       # the asker sees the answer once
-    assert b.inbox("price", seen=3) == [] and [t["thread"] for t in b.inbox("price", seen=0)] == [obs, ask]
+    assert {t["thread"] for t in b.inbox("chain", read={obs, ask})} == {ask}   # read, but still owes an answer
+    ans = b.post("chain", "ANSWER", "Yes.", at("10:02"), to="price", re=ask)
+    assert b.inbox("chain", read={obs, ask}) == []
+    assert [t["thread"] for t in b.inbox("price", read={obs, ask})] == [ask]   # the asker sees the answer once
+    assert b.inbox("price", read={obs, ask, ans}) == []
+    assert [t["thread"] for t in b.inbox("price")] == [obs, ask]
+
+
+def test_inbox_shows_a_named_message_whatever_else_is_waiting(tmp_path):
+    b = board(tmp_path)
+    ch = b.post("devil", "CHALLENGE", "The stop is noise.", at("10:00"), to="strategist")
+    for i in range(10):
+        b.post("vol", "OBS", f"note {i}", at("10:01"), to="strategist")
+    shown = [m["id"] for t in b.inbox("strategist", keep=6, wanted=[ch]) for m in t.get("msgs", [])]
+    assert ch in shown and len(shown) == 6
+    b.set_thread(ch, status="SETTLED")                                # even on a thread the lead settled
+    assert ch in [m["id"] for t in b.inbox("strategist", wanted=[ch], read=[ch]) for m in t.get("msgs", [])]
+
+
+def test_settling_a_thread_does_not_hide_what_was_sent_to_the_agent(tmp_path):
+    b = board(tmp_path)
+    ask = b.post("strategist", "ASK", "Does the wall hold?", at("10:00"), to="chain")
+    ans = b.post("chain", "ANSWER", "It holds.", at("10:01"), to="strategist", re=ask)
+    other = b.post("vol", "SUPPORT", "Agreed, chain.", at("10:02"), to="chain", re=ans)
+    b.set_thread(ask, status="SETTLED")
+    assert [m["id"] for t in b.inbox("strategist") for m in t.get("msgs", [])] == [ans]   # not vol's note to chain
+    assert b.inbox("strategist", read=[ans]) == []                    # once read, a settled thread stays quiet
+    assert b.inbox("price") == []                                     # and nobody else is pulled in
+    assert [m["id"] for t in b.inbox("chain", read=[ask]) for m in t.get("msgs", [])] == [other]
+    assert b.inbox("strategist", closed=[ask]) == []                  # an ended idea's thread stays out
+
+
+def test_inbox_puts_what_is_addressed_to_the_agent_before_noise(tmp_path):
+    b = board(tmp_path)
+    ask = b.post("chain", "ASK", "Does the VWAP break hold?", at("10:00"), to="price")
+    for i in range(8):
+        b.post("python", "OBS", f"i1 note {i}", at("10:01"))
+    agent = b.post("vol", "OBS", "VIX turning up.", at("10:02"))
+    shown = [m["id"] for t in b.inbox("price", keep=2) for m in t.get("msgs", [])]
+    assert shown == [ask, agent]                                      # Python's notes wait
+
+
+def test_inbox_keeps_a_message_unread_until_it_has_been_shown(tmp_path):
+    b = board(tmp_path)
+    notes = [b.post("vol", "OBS", f"note {i}", at("10:00"), to="price") for i in range(8)]
+    first = [m["id"] for t in b.inbox("price", keep=6) for m in t.get("msgs", [])]
+    assert len(first) == 6
+    second = [m["id"] for t in b.inbox("price", keep=6, read=first) for m in t.get("msgs", [])]
+    assert set(notes) - set(first) <= set(second)                     # the other two come next
+
+
+def test_inbox_leaves_out_threads_of_ended_ideas(tmp_path):
+    b = board(tmp_path)
+    idea = b.post("strategist", "IDEA", "i1 BREAKOUT_UP", at("10:00"))
+    assert [t["thread"] for t in b.inbox("price")] == [idea]
+    assert b.inbox("price", closed={idea}) == []
 
 
 

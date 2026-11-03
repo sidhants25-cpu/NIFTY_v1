@@ -74,9 +74,11 @@ desk/history.py             per-minute snapshot log (data/desk/snapshots/) and t
 desk/replay.py              replays a day's tick log through the same bar builder
 desk/features/              indicators, options analytics (local Black-76 IV + greeks; chain_summary shared with the
                             morning brief), futures, breadth, baseline (the session's fixed numbers, computed once)
+desk/features/moves.py      the normal 15-minute move, measured from the last sessions and today (implied vol only prices options)
 desk/regime.py              rule-based regime labels with evidence (config/regime.yaml)
 desk/costs.py               Dhan charges per order (brokerage, STT, exchange, SEBI, stamp, GST) from config/costs.yaml
-desk/strategies.py          candidate trades: payoff, POP, breakevens and sizing, all net of charges
+desk/strategies.py          candidate trades: payoff, POP, breakevens and sizing, all net of charges; agents see
+                            only `agent_today` of the numbers about holding to the flat
 desk/ideas.py               trade ideas: legs anchored to feature ids built into priced candidates, conditions and
                             lifecycle (PROPOSED, TRACKED, ARMED, ENTERED, CLOSED; REJECTED, DEAD), caps
 desk/risk.py                hard risk gate and kill switches
@@ -158,11 +160,14 @@ its value in the snapshot the author saw, and shown to readers as `[value then, 
 
 - Each analyst review is posted as a CLAIM and updates the analyst's notebook: stance, conviction,
   up to 3 hypotheses each with the feature that would kill it, and the snapshot it reviewed.
-- Every analyst call gets a `DESK` section: why it was called, its notebook, its features that
-  changed since its last review, the other analysts' stances (the tape), the lead's summary, and
-  its inbox (open threads it is in, last 6 messages in full).
+- Every analyst call gets a `DESK` section: why it was called, its notebook (with its own last review),
+  its features that changed since its last review, the other seats' stances and whole latest
+  reviews (the tape), the lead's summary, and
+  its inbox. Anything its wake asks it to respond to is always in the inbox in full. The rest is the
+  open threads it is in, up to 6 messages: unread ones addressed to it first, and nothing from ideas
+  that have ended. A message counts as read only once a packet has shown it in an accepted reply.
 - An analyst may add up to 2 posts to its reply (ask another agent, answer, support or challenge a
-  message by id). Posts are validated like the view: known ids only, no invented numbers. A
+  message by id). Posts are validated like the view: only messages it can read, no invented numbers. A
   thread takes at most 3 questions an hour. A reply that fails twice is dropped and logged.
 - Short feature ids are resolved instead of rejected (`BR.PCT_ADVANCING` → `BR_SUMMARY.PCT_ADVANCING`).
 
@@ -231,6 +236,11 @@ What the head trader can enter comes from the desk's own reasoning, not a delta 
   invalidation kills it the same way. A rejection is posted on the idea's thread with the
   numbers, and the strategist may revise once. Specialists SUPPORT or CHALLENGE ideas on their
   threads; the lead's brief has an IDEAS line.
+- Before the head trader rules on an enterable idea, the strategist answers what is open on it: the
+  devil's attack and any unanswered challenge. That call can only answer, not kill or change the idea.
+  The head trader reads each seat's latest support or challenge in full, with its answer.
+- **When an idea arms,** Python fixes its strikes and its card's levels from that minute (until then the card is a
+  preview that moves with spot). The risk officer is called only now, to check them. If the idea lapses, both go.
 - An **armed idea** goes to the front of the head trader's queue (with any unanswered challenge
   from the specialist who owns its trigger). ENTER takes its id (`decide --idea i3`). Once
   entered, it is managed by its Trade Card (docs/RISK_DESIGN.md); its invalidation puts exit
